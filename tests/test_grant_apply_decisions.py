@@ -519,7 +519,7 @@ def test_deterministic_resolver_preserves_database_id_and_rotates_revision(
     sqlite3.connect(main).close()
     identity_before = _seed_source_identity(main)
 
-    monkeypatch.setattr(grant_resolver, "build_org_index", lambda _conn: object())
+    monkeypatch.setattr(grant_resolver, "build_org_index", lambda _conn, *, enable_fuzzy: object())
     monkeypatch.setattr(
         grant_resolver,
         "process",

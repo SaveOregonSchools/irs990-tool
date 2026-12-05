@@ -1,0 +1,445 @@
+import csv
+import hashlib
+import json
+import sqlite3
+from contextlib import closing
+from types import SimpleNamespace
+
+import pytest
+
+import grant_ai_assist_v1 as ai
+import grant_ai_batch_worker as worker
+import grant_candidate_reuse as reuse
+import audit_grant_review_archive as archive_audit
+import plan_grant_update as planner
+import rebuild_irs990_slim_clean as loader
+import resolve_grant_recipients as resolver
+import stage_grant_update as stage
+
+
+@pytest.fixture(autouse=True)
+def restore_sidecar_configuration(monkeypatch):
+    for name in ("GRANT_WORK_DB_PATH", "GRANT_WORK_SIDECAR_ENABLED", "ORG_IDENTITY_TABLE",
+                 "ORG_TOKEN_TABLE", "ORG_IDENTITY_FTS_TABLE", "SIG_TABLE", "SIG_GRANT_TABLE",
+                 "CAND_TABLE", "CAND_RUN_TABLE"):
+        monkeypatch.setattr(ai, name, getattr(ai, name))
+
+
+def workspace(root, updated=False):
+    root.mkdir()
+    main, work = root / "main.db", root / "work.db"
+    ai.configure_grant_work_sidecar(str(main), str(work))
+    with closing(ai.connect(str(main))) as conn:
+        ai.create_identity_schema(conn, create_fts=False)
+        ai.create_signature_schema(conn)
+        # Reverse the row IDs on release two, including ties in every lookup.
+        identities = [
+            ("111111111", "North Harbor", "1 Sea RD"),
+            ("111111111", "Harbor North", "1 Sea RD"),
+            ("222222222", "Copper Valley", ""),
+            ("333333333", "Fixed Entity", ""),
+            ("777777777", "Fixed Entity", ""),
+        ]
+        if updated:
+            identities += [("555555555", "North Harbor", "77 Shore"), ("888888888", "Indigo Pine", "")]
+            identities.reverse()
+        else:
+            identities.append(("444444444", "Former Entity", ""))
+        for ein, name, street in identities:
+            row = ai.make_identity_row(ein=ein, legal_name=name, street=street, city="SALEM", state="OR",
+                                       zip_value="97301", source="bmf_name", source_rank=20, source_detail="fixture")
+            ai.insert_identity_batch(conn, [row])
+        ai.create_identity_indexes(conn, include_fts_rebuild=False)
+        recipients = {"unchanged": "Fixed Entity", "ambiguous": "North Harbor",
+                      "removed": "Former Entity", "old_empty": "Periwinkle", "tokens": "Indigo Pines",
+                      "token_keep": "Copper Valleys", "address": "Harbor View", "same_hash": "No Longer"}
+        if updated:
+            recipients.update(added="New Recipient", same_hash="Fixed Entity")
+        for ix, (key, name) in enumerate(recipients.items(), 1):
+            street = "77 Shore" if key == "address" else ""
+            sig = ai.SigAgg(key, "", name, ai.normalize_name(name), street, ai.normalize_address(street),
+                            "SALEM", "OR", "97301", "US", grant_count=1, total_amount=500 if updated else 100)
+            ai.insert_signature_batch(conn, [sig], [(key, ix)])
+    return main, work
+
+
+def generate(db, mode, *flags):
+    main, work = db
+    ai.configure_grant_work_sidecar(str(main), str(work))
+    scope = ["--full-refresh"] if mode == "fast" else ["--queue-status", "no_candidates"]
+    args = ai.build_parser().parse_args(["generate-candidates", "--db", str(main), "--work-db", str(work),
+                                         "--candidate-mode", mode, "--commit-every", "2", *scope, *map(str, flags)])
+    ai.cmd_generate_candidates(args)
+
+
+def snapshot(db):
+    with closing(sqlite3.connect(db)) as conn:
+        columns = ",".join("c." + k for k in reuse.CANDIDATE_COLUMNS)
+        candidates = list(conn.execute(f"SELECT {columns}, i.identity_key FROM grant_recipient_ai_candidate c "
+                                       "JOIN org_identity i ON c.identity_id=i.identity_id ORDER BY signature_hash,candidate_rank"))
+        queues = list(conn.execute("SELECT signature_hash,candidate_count,ai_queue_status,candidate_generation_phase "
+                                   "FROM grant_recipient_signature ORDER BY signature_hash"))
+        return candidates, queues
+
+
+def test_changed_release_equals_full_refresh_and_reuses_empty_results(tmp_path, monkeypatch):
+    prior = workspace(tmp_path / "old")
+    target = workspace(tmp_path / "incremental", updated=True)
+    reference = workspace(tmp_path / "full", updated=True)
+    for db in (prior, reference):
+        for mode in ("fast", "balanced"):
+            generate(db, mode, "--stable-order")
+    before = snapshot(prior[1])
+    looked_up = []
+    original = ai.get_candidate_identity_rows
+    def spy(conn, signature, **options):
+        looked_up.append((signature["signature_hash"], options["candidate_mode"]))
+        return original(conn, signature, **options)
+    monkeypatch.setattr(ai, "get_candidate_identity_rows", spy)
+    for mode in ("fast", "balanced"):
+        generate(target, mode, "--reuse-work-db", prior[1])
+    actual = snapshot(target[1])
+    assert actual == snapshot(reference[1])
+    assert before == snapshot(prior[1])
+    assert not {"unchanged", "old_empty", "token_keep"}.intersection(key for key, _ in looked_up)
+    assert {("added", "fast"), ("tokens", "balanced"), ("removed", "fast"),
+            ("ambiguous", "fast"), ("address", "fast"), ("same_hash", "fast")} <= set(looked_up)
+    assert ("tokens", "fast") not in looked_up
+    assert dict((key, count) for key, count, *_ in actual[1])["tokens"] > 0
+    assert dict((key, count) for key, count, *_ in actual[1])["old_empty"] == 0
+    old_ids = [row[3] for row in before[0] if row[0] == "unchanged"]
+    new_ids = [row[3] for row in actual[0] if row[0] == "unchanged"]
+    assert old_ids and old_ids != new_ids
+
+
+def test_candidate_reuse_rejects_stale_evidence_before_touching_target(tmp_path):
+    prior, target = workspace(tmp_path / "old"), workspace(tmp_path / "new")
+    for mode in ("fast", "balanced"):
+        generate(prior, mode)
+    with pytest.raises(ValueError, match="stable-order"):
+        generate(target, "fast", "--reuse-work-db", prior[1])
+    for mode in ("fast", "balanced"):
+        generate(prior, mode, "--stable-order")
+    with pytest.raises(ValueError, match="settings"):
+        generate(target, "fast", "--reuse-work-db", prior[1], "--min-candidate-score", "99")
+    with pytest.raises(ValueError, match="separate"):
+        generate(prior, "fast", "--reuse-work-db", prior[1])
+    with closing(sqlite3.connect(prior[1])) as conn:
+        conn.execute("UPDATE grant_recipient_ai_candidate SET candidate_name='stale'")
+        conn.commit()
+    with pytest.raises(ValueError, match="candidate rows have changed"):
+        generate(target, "fast", "--reuse-work-db", prior[1])
+    with closing(sqlite3.connect(target[1])) as conn:
+        assert not conn.execute("SELECT 1 FROM sqlite_schema WHERE name='grant_recipient_ai_candidate'").fetchone()
+
+
+def test_balanced_refuses_identity_change_after_fast(tmp_path):
+    target = workspace(tmp_path / "stage")
+    generate(target, "fast", "--stable-order")
+    with closing(sqlite3.connect(target[1])) as conn:
+        conn.execute("UPDATE org_identity_token SET state='WA' WHERE state='OR'")
+        conn.commit()
+    with pytest.raises(RuntimeError, match="identity_sha256"):
+        generate(target, "balanced", "--stable-order")
+
+
+def test_staged_reviews_retain_provenance_and_park_changed_evidence(tmp_path):
+    prior = workspace(tmp_path / "old")
+    target = workspace(tmp_path / "stage", updated=True)
+    for mode in ("fast","balanced"):
+        generate(prior, mode, "--stable-order")
+    ai.configure_grant_work_sidecar(*map(str, prior))
+    with closing(ai.connect(str(prior[0]))) as conn:
+        ai.create_decision_schema(conn)
+        payload = {"decision": "SELECT_CANDIDATE", "candidate_id": "C1", "confidence": 1,
+                   "confidence_label": "high", "reason_codes": ["fixture"], "explanation": "Reviewed.",
+                   "needs_human_review": False}
+        for key in ("unchanged","ambiguous","removed"):
+            sig = conn.execute(f"SELECT * FROM {ai.SIG_TABLE} WHERE signature_hash=?", (key,)).fetchone()
+            candidates = ai.candidates_for_signature(conn, key, 20)
+            input_obj = ai.build_ai_input(sig, candidates)
+            args = ai.build_parser().parse_args(["adjudicate", "--model", "reviewed-fixture"])
+            args.temperature, args.top_p = 0, 0.9
+            row = ai.decision_row_tuple(key, input_obj, candidates, payload, ai.validate_ai_output(payload, candidates, sig, 0), args)
+            ai.insert_decision(conn, row)
+        conn.commit()
+    clone_fixture(prior[0], target[0])
+    with closing(sqlite3.connect(target[0])) as conn:
+        conn.execute("CREATE TABLE grant_recipient_resolved(grant_id INTEGER PRIMARY KEY)")
+        conn.executemany("INSERT INTO grant_recipient_resolved VALUES(?)", [(i,) for i in range(1,10)])
+        conn.commit()
+    for mode in ("fast","balanced"):
+        generate(target, mode, "--reuse-work-db", prior[1])
+    source_bytes = hashlib.sha256(prior[0].read_bytes()).digest()
+    flags = ["migrate-reviewed-decisions", "--staged-update", "--source-db", str(prior[0]),
+             "--db", str(target[0]), "--work-db", str(target[1])]
+    def run(label, *extra):
+        return ai.main(flags + ["--audit-csv", str(tmp_path / (label+".csv")),
+                                "--quarantine-jsonl", str(tmp_path / (label+".jsonl")), *extra])
+    assert run("preview") == 0
+    with closing(sqlite3.connect(target[0])) as conn:
+        assert conn.execute("SELECT count(*) FROM grant_recipient_ai_decision").fetchone() == (3,)
+        conn.execute("UPDATE grant_recipient_ai_decision SET explanation='independent edit' WHERE signature_hash='removed'")
+        conn.commit()
+    assert run("conflict", "--apply") == 1
+    with closing(sqlite3.connect(target[0])) as conn:
+        conn.execute("UPDATE grant_recipient_ai_decision SET explanation='Reviewed.' WHERE signature_hash='removed'")
+        conn.commit()
+    assert run("release", "--apply") == 0
+    held = [json.loads(line) for line in (tmp_path / "release.jsonl").read_text().splitlines()]
+    assert {r["signature_hash"] for r in held} == {"ambiguous", "removed"}
+    assert all(r["source_decision"]["input_json"] for r in held)
+    stable = "SELECT signature_hash,model,prompt_hash,input_json,output_json,created_at,auto_accept FROM grant_recipient_ai_decision"
+    with closing(sqlite3.connect(prior[0])) as src, closing(sqlite3.connect(target[0])) as dest:
+        assert dest.execute(stable).fetchall() == src.execute(stable + " WHERE signature_hash='unchanged'").fetchall()
+    assert hashlib.sha256(prior[0].read_bytes()).digest() == source_bytes
+
+
+def test_late_worker_decision_must_match_current_packet(tmp_path):
+    main, work = workspace(tmp_path / "stage")
+    generate((main, work), "fast")
+    with closing(ai.connect(str(main))) as conn:
+        sig = conn.execute(f"SELECT * FROM {ai.SIG_TABLE} WHERE signature_hash='unchanged'").fetchone()
+        packet = ai.build_ai_input(sig, ai.candidates_for_signature(conn, "unchanged", 20))
+    decisions, audit = tmp_path / "worker.jsonl", tmp_path / "audit.csv"
+    record = {"signature_hash": "unchanged", "input_sha256": worker.packet_input_sha256(packet),
+              "output": {"decision": "SELECT_CANDIDATE", "candidate_id": "C1", "confidence": 1,
+                         "confidence_label": "high", "reason_codes": [], "explanation": "Exact name.",
+                         "needs_human_review": False}}
+    flags = ["import-adjudication-decisions", "--db", str(main), "--work-db", str(work), "--in-file",
+             str(decisions), "--audit-csv", str(audit), "--require-input-fingerprint", "--regenerate"]
+    decisions.write_text(json.dumps(record), encoding="utf-8")
+    assert ai.main(flags) == 0
+    with closing(sqlite3.connect(main)) as conn:
+        original = conn.execute("SELECT * FROM grant_recipient_ai_decision").fetchall()
+        assert len(original) == 1
+    with closing(sqlite3.connect(work)) as conn:
+        conn.execute("UPDATE grant_recipient_ai_candidate SET ein='987654321' WHERE signature_hash='unchanged' AND candidate_id='C1'")
+        conn.commit()
+    for reason in ("packet_input_changed", "missing_packet_fingerprint"):
+        assert ai.main(flags) == 0
+        with audit.open(encoding="utf-8-sig") as fh:
+            assert next(csv.DictReader(fh))["validation_error"] == reason
+        with closing(sqlite3.connect(main)) as conn:
+            assert conn.execute("SELECT * FROM grant_recipient_ai_decision").fetchall() == original
+        record.pop("input_sha256", None)
+        decisions.write_text(json.dumps(record), encoding="utf-8")
+
+
+def test_optional_ai_threshold_and_retry(tmp_path, monkeypatch):
+    main, work = workspace(tmp_path / "stage")
+    generate((main, work), "fast")
+    with closing(sqlite3.connect(work)) as conn:
+        conn.execute("UPDATE grant_recipient_signature SET total_amount=1000, grant_count=2 WHERE signature_hash='unchanged'")
+        conn.commit()
+    with closing(sqlite3.connect(main)) as conn:
+        ai.create_decision_schema(conn)
+    common = ["--db", str(main), "--work-db", str(work)]
+    packets, decisions = tmp_path / "packets", tmp_path / "decisions"
+    assert ai.main(["export-adjudication-batches", *common, "--min-total-amount", "1000", "--out-dir", str(packets)]) == 0
+    calls = []
+    def model(packet, args):
+        calls.append(packet["signature_hash"])
+        if len(calls) == 1:
+            raise TimeoutError("fixture model unavailable")
+        return {"decision": "SELECT_CANDIDATE", "candidate_id": "C1", "confidence": 1,
+                "confidence_label": "high", "reason_codes": [], "explanation": "Reviewed.",
+                "needs_human_review": False}, 0
+    monkeypatch.setattr(worker, "call_with_candidate_id_retries", model)
+    flags = ["--input-dir", str(packets), "--output-dir", str(decisions), "--stop-on-error", "--error-retries", "0"]
+    with pytest.raises(RuntimeError, match="Adjudication failed"):
+        worker.main(flags)
+    with closing(sqlite3.connect(main)) as conn:
+        assert not conn.execute("SELECT 1 FROM grant_recipient_ai_decision").fetchone()
+    assert worker.main(flags) == worker.main(flags) == 0
+    assert ai.main(["import-adjudication-decision-dir", *common, "--in-dir", str(decisions),
+                    "--audit-dir", str(tmp_path / "audits"), "--require-input-fingerprint", "--fail-on-invalid"]) == 0
+    assert calls == ["unchanged", "unchanged"]
+    with closing(sqlite3.connect(main)) as conn:
+        assert conn.execute("SELECT signature_hash,selected_candidate_id FROM grant_recipient_ai_decision").fetchall() == [("unchanged", "C1")]
+
+
+def test_archive_reconciliation_separates_changed_evidence_from_unverified_repeats(tmp_path):
+    main, work = workspace(tmp_path / "stage")
+    for mode in ("fast", "balanced"):
+        generate((main, work), mode)
+    archive = tmp_path / "imports" / "ai_decisions_fixture"
+    archive.mkdir(parents=True)
+    reviewed = ["unchanged", "ambiguous", "token_keep", "removed", "old_empty", "absent", "unchanged"]
+    records = [{"signature_hash": key, "output": {"decision": "NO_MATCH" if n else "HUMAN_REVIEW"}}
+               for n, key in enumerate(reviewed)]
+    (archive / "decisions_000001.jsonl").write_text("\n".join(json.dumps(r) for r in records), encoding="utf-8")
+    with closing(ai.connect(str(main))) as conn:
+        ai.create_decision_schema(conn)
+        conn.execute("INSERT INTO grant_recipient_ai_decision(signature_hash, model) VALUES ('removed','rule:fixture')")
+        conn.commit()
+        same = ai.candidate_set_fingerprint(ai.candidates_for_signature(conn, "unchanged", 20))
+    previous = tmp_path / "previous.csv"
+    with previous.open("w", newline="") as f:
+        writer = csv.writer(f)
+        writer.writerow(("signature_hash","source_candidate_set_hash","derived_source_candidate_set_hash","status","reasons"))
+        writer.writerow(("unchanged",same,same,"quarantined","candidate_set_changed"))
+        writer.writerow(("ambiguous","different","different","quarantined","candidate_set_changed"))
+    report = tmp_path / "archive.csv"
+    result = archive_audit.audit(main, work, archive.parent, review_audit=previous, csv_path=report, min_total_amount=100)
+    assert result["distinct_signatures"] == 6 and result["records"] == 7 and result["multiple_outputs"] == 1
+    assert result["changed_candidates_requeue"] == result["changed_candidates_at_or_above_minimum"] == 1
+    assert result["held_for_archive_review"] == 2
+    with report.open(encoding="utf-8-sig") as f:
+        items = {r["signature_hash"]: r for r in csv.DictReader(f)}
+    assert items["unchanged"]["archive_disposition"] == "original_candidate_set_returned"
+    assert items["token_keep"]["hold_for_archive_review"] == "1"
+    assert items["ambiguous"]["hold_for_archive_review"] == "0"
+    flags = ["export-adjudication-batches","--db",str(main),"--work-db",str(work),
+             "--out-dir",str(tmp_path / "export"),"--review-holds-csv",str(report)]
+    assert ai.main(flags) == 0
+    packets = (tmp_path / "export" / "adjudication_packets_000001.jsonl").read_text(encoding="utf-8").splitlines()
+    exported = {json.loads(p)["signature_hash"] for p in packets}
+    assert "ambiguous" in exported and not {"unchanged", "token_keep", "removed"}.intersection(exported)
+
+
+def clone_fixture(source, destination):
+    with closing(sqlite3.connect(source)) as old, closing(sqlite3.connect(destination)) as new:
+        old.backup(new)
+
+
+def raw_main(path):
+    with closing(sqlite3.connect(path)) as conn:
+        loader.build_schema(conn)
+        conn.executemany("INSERT INTO returns (filing_id,ein,tax_year,return_type,org_name) VALUES (?,?,2024,'990',?)",
+                         [("grantor", "999999999", "Award Maker"), ("one", "111111111", "Original Recipient")])
+        conn.executemany("INSERT INTO grants (id,filing_id,business_name_line1_txt,cash_grant_amt) VALUES (?,?,?,?)",
+                         [(1, "grantor", "Original Recipient", 200), (2, "grantor", "Copper Path", 30),
+                          (3, "one", "Unchanged Example", 100), (4, "one", "Removed Grant", 5)])
+        loader.rebuild_canonical(conn)
+        loader.build_views_indexes(conn)
+        ai.create_decision_schema(conn)
+        conn.commit()
+
+
+def test_selective_first_pass_matches_full_after_amendment_and_removal(tmp_path, monkeypatch):
+    old, new, full = [tmp_path / name for name in ("prior.db", "stage.db", "reference.db")]
+    raw_main(old)
+    resolver.main(["--db", str(old), "--full-refresh", "--track-updates"])
+    clone_fixture(old, new)
+    with closing(sqlite3.connect(new)) as conn:
+        conn.executemany("INSERT INTO returns (filing_id,ein,tax_year,return_type,org_name,dba_name) VALUES (?,?,2024,'990',?,?)",
+                         [("z_amended", "999999999", "Award Maker", ""), ("two", "222222222", "Original Recipient", "Copper Path")])
+        conn.execute("DELETE FROM grants WHERE id=4")
+        conn.execute("INSERT INTO grants(id,filing_id,business_name_line1_txt) VALUES(5,'z_amended','Copper Path')")
+        loader.rebuild_canonical(conn)
+    clone_fixture(new, full)
+    resolver.main(["--db", str(full), "--full-refresh"])
+    scored = []
+    original = resolver.resolve_one
+    def record(row, *args, **kwargs):
+        scored.append(row["grant_id"])
+        return original(row, *args, **kwargs)
+    monkeypatch.setattr(resolver, "resolve_one", record)
+    resolver.main(["--db", str(new), "--update-from", str(old), "--batch-size", "1"])
+    assert scored == [1, 2, 5]
+    query = f"SELECT {','.join(resolver.FIELDNAMES[:-1])} FROM grant_recipient_resolved ORDER BY grant_id"
+    with closing(sqlite3.connect(new)) as conn, closing(sqlite3.connect(full)) as ref:
+        assert conn.execute(query).fetchall() == ref.execute(query).fetchall()
+        assert conn.execute("SELECT tax_year FROM grant_recipient_resolved WHERE grant_id=1").fetchone() == (None,)
+        assert conn.execute("SELECT resolved_ein FROM grant_recipient_resolved WHERE grant_id=2").fetchone() == ("222222222",)
+    # A replaced prior input must fail even after a previously staged upsert.
+    broken = tmp_path / "broken.db"
+    clone_fixture(old, broken)
+    with closing(sqlite3.connect(old)) as conn:
+        conn.execute("UPDATE grants SET cash_grant_amt=999 WHERE id=1")
+        conn.commit()
+    with closing(sqlite3.connect(broken)) as conn:
+        before = conn.execute(query).fetchall()
+    with pytest.raises(ValueError, match="Prior grants have changed"):
+        resolver.main(["--db", str(broken), "--update-from", str(old), "--batch-size", "1"])
+    with closing(sqlite3.connect(broken)) as conn:
+        assert conn.execute(query).fetchall() == before
+
+
+def bmf_files(directory, entries):
+    directory.mkdir()
+    for ix in range(1, 5):
+        with (directory / f"eo{ix}.csv").open("w", newline="", encoding="utf-8") as fh:
+            writer = csv.writer(fh)
+            writer.writerow(("EIN","NAME","SORT_NAME","STREET","CITY","STATE","ZIP","STATUS"))
+            if ix == 1:
+                writer.writerows(entries)
+
+
+def test_impact_preview_xml_bmf_and_no_change(tmp_path):
+    main, work = workspace(tmp_path / "pair")
+    generate((main, work), "fast")
+    generate((main, work), "balanced")
+    old, new = tmp_path / "old_bmf", tmp_path / "new_bmf"
+    present = ("123456789","Other Name","","","SALEM","OR","97301")
+    bmf_files(old, [(*present, "active")])
+    bmf_files(new, [(*present, "changed"), ("555555555","New Name","Periwinkle","","SALEM","OR","97301","active")])
+    with closing(sqlite3.connect(main)) as conn:
+        conn.row_factory = sqlite3.Row
+        loader.build_schema(conn)
+        ai.create_decision_schema(conn)
+        conn.execute("ATTACH DATABASE ? AS work", (str(work),))
+        conn.execute("INSERT INTO grant_recipient_ai_decision(signature_hash,model) VALUES ('old_empty','external:fixture')")
+        bmf = planner.plan(conn, bmf_before=old, bmf_after=new)
+        assert bmf["bmf_regions"]["eo1.csv"]["changed_matching_eins"] == 1
+        assert bmf["historical_first_pass_grants_to_check"] == 0
+        assert bmf["previously_empty_among_these"] == bmf["nonrule_decisions_among_these"] == 1
+        assert planner.plan(conn, bmf_before=old, bmf_after=old)["existing_signatures_with_changed_identity_keys"] == 0
+        xml = tmp_path / "xml"
+        xml.mkdir()
+        (xml / "123_public.xml").write_text(
+            "<Return><ReturnHeader><ReturnTypeCd>990</ReturnTypeCd><TaxYr>2024</TaxYr><Filer><EIN>999999998</EIN>"
+            "<BusinessName><BusinessNameLine1Txt>Fixed Entity</BusinessNameLine1Txt></BusinessName></Filer></ReturnHeader>"
+            "<ReturnData><IRS990/><IRS990ScheduleI><RecipientTable><CashGrantAmt>75</CashGrantAmt></RecipientTable>"
+            "</IRS990ScheduleI></ReturnData></Return>", encoding="utf-8")
+        conn.execute("INSERT INTO grants(id,filing_id,business_name_line1_txt) VALUES(1,'other','Fixed Entity')")
+        combined = planner.plan(conn, [xml], old, new)
+        assert combined["new_grant_rows"] == combined["historical_first_pass_grants_to_check"] == 1
+        assert combined["existing_signatures_with_changed_identity_keys"] > bmf["existing_signatures_with_changed_identity_keys"]
+
+
+def test_staged_release_bootstrap_then_incremental(tmp_path, monkeypatch):
+    # Run the real maintenance commands on tiny databases. All BMF inputs are local.
+    monkeypatch.setenv("PYTHON_DOTENV_DISABLED", "1")
+    prior, baseline, next_main = [tmp_path / name for name in ("legacy.db","baseline.db","next.db")]
+    prior_work, work, next_work = [tmp_path / name for name in ("legacy-work.db","work.db","next-work.db")]
+    raw_main(prior)
+    sqlite3.connect(prior_work).close()
+    clone_fixture(prior, baseline)
+    bmf = tmp_path / "bmf"
+    archive = tmp_path / "imports"
+    archive.mkdir()
+    bmf_files(bmf, [("888888888","Copper Path","","","","OR","","active")])
+    def flags(old, old_work, target, target_work, directory):
+        return ["--prior-db", str(old), "--prior-work-db", str(old_work), "--db", str(target),
+                "--work-db", str(target_work), "--bmf-dir", str(bmf), "--run-dir", str(directory), "--archive-root", str(archive)]
+    first = flags(prior, prior_work, baseline, work, tmp_path / "seed")
+    assert stage.main(first + ["--bootstrap"]) == 0
+    assert not work.exists() and not (tmp_path / "seed").exists()
+    # The production reserve is exercised separately, with a simulated small volume.
+    assert stage.main(first + ["--bootstrap","--execute","--min-free-gib","0","--ai","--ai-min-total-amount","1000000"]) == 0
+    empty = json.loads((tmp_path / "seed" / "run-state.json").read_text())
+    assert empty["eligible_packets"] == 0 and "ai" not in empty["completed_seconds"]
+    clone_fixture(baseline, next_main)
+    with closing(sqlite3.connect(next_main)) as conn:
+        conn.execute("INSERT INTO grants (id,filing_id,business_name_line1_txt,cash_grant_amt) VALUES (5,'grantor','Copper Path',501)")
+        conn.commit()
+    second = flags(baseline, work, next_main, next_work, tmp_path / "second")
+    assert stage.main(second + ["--execute","--min-free-gib","0"]) == 0
+    state = json.loads((tmp_path / "second" / "run-state.json").read_text())
+    assert state["verified"] and "ai" not in state["completed_seconds"]
+    assert "reused=" in (tmp_path / "second" / "matching.log").read_text(encoding="utf-8")
+    with closing(sqlite3.connect(next_work)) as conn:
+        assert conn.execute("SELECT grant_count,total_amount FROM grant_recipient_signature WHERE recipient_name='Copper Path'").fetchone() == (2, 531)
+    assert stage.main(second + ["--execute","--min-free-gib","0","--resume"]) == 0
+    configured = [(name, cmd) for name, cmd in stage.commands(stage.arguments(second + ["--ai","--ai-min-total-amount","500"]))]
+    export = dict(configured)["export_ai"]
+    assert export[export.index("--min-total-amount") + 1] == "500.0"
+    assert "--regenerate" not in export and "--stop-on-error" in dict(configured)["ai"]
+
+
+def test_low_disk_refuses_before_staging(tmp_path, monkeypatch):
+    monkeypatch.setattr(stage.shutil, "disk_usage", lambda path: SimpleNamespace(free=202*stage.GIB))
+    with pytest.raises(RuntimeError, match="200 GiB"):
+        stage.check_space([tmp_path], 200)

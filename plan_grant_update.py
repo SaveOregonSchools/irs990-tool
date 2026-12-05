@@ -1,0 +1,147 @@
+"""Preview the matching impact of a local IRS XML append or EO BMF replacement."""
+
+from __future__ import annotations
+
+import argparse
+from collections import Counter
+from contextlib import closing
+import hashlib
+import itertools
+import json
+from pathlib import Path
+import sqlite3
+
+import common
+from grant_candidate_reuse import LookupChanges, add_identity
+import grant_ai_assist_v1 as enhanced
+import rebuild_irs990_slim_clean as loader
+import resolve_grant_recipients as resolver
+from grant_resolver_updates import grant_hits
+
+
+def file_digest(path):
+    with path.open("rb") as stream:
+        digest = hashlib.sha256()
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def bmf_groups(path):
+    """Compare the regional publisher files in EIN order using bounded memory."""
+    previous = ""
+    for ein, rows in itertools.groupby(enhanced.iter_bmf_dicts(path), key=lambda r: enhanced.digits9(r["EIN"])):
+        if not ein or ein < previous:
+            raise ValueError(f"{path.name} has an invalid EIN or is out of EIN order")
+        previous = ein
+        yield ein, [tuple(enhanced.clean_text(row.get(k)) for k in
+                          ("NAME", "SORT_NAME", "STREET", "CITY", "STATE", "ZIP")) for row in rows]
+
+
+def compare_bmf(old_dir, new_dir, changes):
+    report = {}
+    for filename in enhanced.BMF_FILES:
+        old_path, new_path = old_dir / filename, new_dir / filename
+        old_hash, new_hash = file_digest(old_path), file_digest(new_path)
+        changed_eins = 0
+        if old_hash != new_hash:
+            old, new = iter(bmf_groups(old_path)), iter(bmf_groups(new_path))
+            left, right = next(old, None), next(new, None)
+            while left is not None or right is not None:
+                ein = min(item[0] for item in (left, right) if item is not None)
+                before, after = [], []
+                if left is not None and left[0] == ein:
+                    before = left[1]
+                    left = next(old, None)
+                if right is not None and right[0] == ein:
+                    after = right[1]
+                    right = next(new, None)
+                if before != after:
+                    changed_eins += 1
+                    for name, alias, street, city, state, zipcode in before + after:
+                        if name:
+                            add_identity(changes, enhanced, ein, (name, alias), street, city, state, zipcode)
+        report[filename] = {"before_sha256": old_hash, "after_sha256": new_hash,
+                            "changed_matching_eins": changed_eins}
+    return report
+
+
+def plan(conn, xml_dirs=(), bmf_before=None, bmf_after=None):
+    if bool(bmf_before) != bool(bmf_after):
+        raise ValueError("Supply both the installed and proposed BMF directories.")
+    first, second = LookupChanges(), LookupChanges()
+    canonical_filings = set()
+    new_grants = 0
+    for path in xml_dirs:
+        if not path.is_dir():
+            raise ValueError(f"XML directory does not exist: {path}")
+    files, xml = loader.select_xml_files(xml_dirs, True, conn)
+    for filename in files:
+        filing = loader.extract_file(filename)
+        if "error" in filing:
+            raise ValueError(filing["error"])
+        h = filing["header"]
+        names = h["org_name"], h["dba_name"]
+        if resolver.clean_text(h["org_name"]):
+            for keys, matcher in ((first, resolver), (second, enhanced)):
+                add_identity(keys, matcher, h["ein"], names, h["us_address_line1"],
+                             h["city"], h["state"], h["zip"])
+        canonical_filings.update(row[0] for row in conn.execute(
+            "SELECT filing_id FROM canonical_by_ein_year WHERE ein=? AND tax_year=?", (h["ein"], h["tax_year"])
+        ))
+        new_grants += len(filing["grants"])
+    bmf = compare_bmf(bmf_before, bmf_after, second) if bmf_before else {}
+
+    # Check every previously resolved status, including strong matches. A new
+    # identity can destroy uniqueness. The guided first pass has fuzzy disabled.
+    old_grants = 0
+    if first.eins or canonical_filings:
+        sql, params = resolver.grant_sql(False, None, None)
+        for row in conn.execute(sql, params):
+            if row["filing_id"] in canonical_filings or grant_hits(first, row):
+                old_grants += 1
+
+    counts = Counter()
+    if second.eins:
+        for row in conn.execute("""
+            SELECT signature_hash, reported_ein, recipient_name_norm, street_norm, city, state, zip5,
+                   candidate_generation_phase, candidate_count
+            FROM work.grant_recipient_signature
+        """):
+            if second.affects_signature(row):
+                counts["signatures"] += 1
+                if row["candidate_count"] == 0:
+                    counts["previously_empty"] += 1
+                decision = conn.execute("SELECT model FROM grant_recipient_ai_decision WHERE signature_hash=?",
+                                        (row["signature_hash"],)).fetchone()
+                if decision is not None:
+                    counts["rule_decisions" if (decision[0] or "").startswith("rule:") else "nonrule_decisions"] += 1
+    return {"xml": xml, "new_grant_rows": new_grants, "bmf_regions": bmf,
+            "historical_first_pass_grants_to_check": old_grants,
+            "existing_signatures_with_changed_identity_keys": counts["signatures"],
+            "previously_empty_among_these": counts["previously_empty"],
+            "rule_decisions_among_these": counts["rule_decisions"],
+            "nonrule_decisions_among_these": counts["nonrule_decisions"]}
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--db", type=Path, default=common.DB_PATH)
+    parser.add_argument("--work-db", type=Path, default=common.GRANT_WORK_DB_PATH)
+    parser.add_argument("--xml-dir", type=Path, action="append", default=[])
+    parser.add_argument("--bmf-before", type=Path)
+    parser.add_argument("--bmf-after", type=Path)
+    args = parser.parse_args(argv)
+    if not args.xml_dir and not args.bmf_after:
+        parser.error("Specify local XML directories or a BMF before/after pair.")
+    with closing(sqlite3.connect(args.db.resolve().as_uri() + "?mode=ro", uri=True)) as conn:
+        conn.row_factory = sqlite3.Row
+        conn.execute("ATTACH DATABASE ? AS work", (args.work_db.resolve().as_uri() + "?mode=ro",))
+        conn.execute("PRAGMA query_only=ON")
+        conn.execute("BEGIN")
+        conn.execute("SELECT (SELECT count(*) FROM main.sqlite_schema), (SELECT count(*) FROM work.sqlite_schema)")
+        print(json.dumps(plan(conn, args.xml_dir, args.bmf_before, args.bmf_after), indent=2))
+
+
+if __name__ == "__main__":
+    main()

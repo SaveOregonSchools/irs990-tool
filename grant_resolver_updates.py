@@ -1,0 +1,142 @@
+"""Certify first-pass matches and selectively refresh them in a staged main database."""
+
+from contextlib import closing
+import hashlib
+import json
+
+from grant_candidate_reuse import LookupChanges, add_identity, add_to_digest
+import resolve_grant_recipients as resolver
+
+
+TABLE = "grant_resolver_checkpoint"
+IDENTITIES = resolver.ORG_INPUT_SQL + " ORDER BY r.filing_id"
+GRANTS = resolver.grant_sql(False, None, None)[0]
+OUTPUT = f"SELECT {','.join(resolver.FIELDNAMES)} FROM {resolver.RESOLVED_TABLE} ORDER BY grant_id"
+
+
+def policy(args):
+    # Bump when changing first-pass normalization, ranking, or source semantics.
+    fields = ("bad_ein_name_threshold", "accepted_ein_name_threshold", "address_unique_min_name_score",
+              "address_name_threshold", "address_name_margin")
+    return json.dumps(["nonfuzzy_v1", [getattr(args, field) for field in fields]])
+
+
+def digest_rows(conn, sql, digest):
+    for row in conn.execute(sql):
+        add_to_digest(digest, tuple(row))
+        yield row
+
+
+def fingerprint(conn, sql):
+    digest = hashlib.sha256()
+    for _ in digest_rows(conn, sql, digest):
+        pass
+    return digest.hexdigest()
+
+
+def save_checkpoint(conn, args, identity_hash, grant_hash):
+    conn.execute(f"""CREATE TABLE IF NOT EXISTS {TABLE} (
+        id INTEGER PRIMARY KEY CHECK(id=1), policy TEXT NOT NULL, identities TEXT NOT NULL,
+        grants TEXT NOT NULL, resolved TEXT NOT NULL)""")
+    conn.execute(f"INSERT OR REPLACE INTO {TABLE} VALUES (1,?,?,?,?)",
+                 (policy(args), identity_hash, grant_hash, fingerprint(conn, OUTPUT)))
+    conn.commit()
+
+
+def certify_full_run(conn, args):
+    conn.execute("BEGIN IMMEDIATE")
+    save_checkpoint(conn, args, fingerprint(conn, IDENTITIES), fingerprint(conn, GRANTS))
+
+
+def paired_rows(old_conn, new_conn, sql, key, old_digest, new_digest):
+    old_rows, new_rows = digest_rows(old_conn, sql, old_digest), digest_rows(new_conn, sql, new_digest)
+    old, new = next(old_rows, None), next(new_rows, None)
+    while old is not None or new is not None:
+        if new is None or (old is not None and old[key] < new[key]):
+            yield old, None
+            old = next(old_rows, None)
+        elif old is None or new[key] < old[key]:
+            yield None, new
+            new = next(new_rows, None)
+        else:
+            yield old, new
+            old, new = next(old_rows, None), next(new_rows, None)
+
+
+def grant_hits(changes, row):
+    return changes.exact_hit(
+        resolver.digits9(row["recipient_ein"]),
+        resolver.normalize_name(resolver.join_name(row["business_name_line1_txt"], row["business_name_line2_txt"])),
+        resolver.normalize_address(row["recipient_address1"]),
+        resolver.clean_text(row["recipient_city"]).upper(), resolver.clean_text(row["recipient_state"]).upper(),
+        resolver.zip5(row["recipient_zip"]),
+    )
+
+
+def update_from(conn, args):
+    with closing(resolver.connect(args.update_from, readonly=True)) as prior:
+        prior.execute("PRAGMA query_only=ON")
+        prior.execute("BEGIN")
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            _update_locked(conn, prior, args)
+        except BaseException:
+            conn.rollback()
+            raise
+
+
+def _update_locked(conn, prior, args):
+    if not prior.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?", (TABLE,)).fetchone():
+        raise ValueError("Prior release needs a completed --full-refresh --track-updates baseline.")
+    checkpoint = prior.execute(f"SELECT * FROM {TABLE} WHERE id=1").fetchone()
+    if checkpoint is None or checkpoint["policy"] != policy(args):
+        raise ValueError("Prior resolution policy or checkpoint differs from this run.")
+    output_hash = fingerprint(conn, OUTPUT)
+    if output_hash != checkpoint["resolved"]:
+        # A crash can follow the database commit but precede the runner's
+        # progress marker. Only accept an independently certified current stage.
+        current = conn.execute(f"SELECT * FROM {TABLE} WHERE id=1").fetchone()
+        if (current is not None and current["policy"] == policy(args) and current["resolved"] == output_hash
+                and fingerprint(conn, IDENTITIES) == current["identities"] and fingerprint(conn, GRANTS) == current["grants"]):
+            conn.rollback()
+            print("Staged first-pass resolution already matches its current inputs.", flush=True)
+            return
+        raise ValueError("Staged resolved grants differ from the prior certified output.")
+
+    old_identity, new_identity = hashlib.sha256(), hashlib.sha256()
+    changes = LookupChanges()
+    for old, new in paired_rows(prior, conn, IDENTITIES, "filing_id", old_identity, new_identity):
+        if old != new:
+            for row in (old, new):
+                if row is not None:
+                    add_identity(changes, resolver, row["ein"], (row["org_name"], row["dba_name"]),
+                                 row["us_address_line1"], row["city"], row["state"], row["zip"])
+    if old_identity.hexdigest() != checkpoint["identities"]:
+        raise ValueError("Prior return identities have changed since certification.")
+
+    old_grants, new_grants = hashlib.sha256(), hashlib.sha256()
+    index = None
+    batch = []
+    kept = rescored = removed = 0
+    for old, new in paired_rows(prior, conn, GRANTS, "grant_id", old_grants, new_grants):
+        if new is None:
+            conn.execute(f"DELETE FROM {resolver.RESOLVED_TABLE} WHERE grant_id=?", (old["grant_id"],))
+            removed += 1
+        elif new != old or (changes.eins and grant_hits(changes, new)):
+            if index is None:
+                index = resolver.build_org_index(conn, enable_fuzzy=False)
+            batch.append(resolver.resolve_with_options(new, index, args))
+            rescored += 1
+            if len(batch) >= args.batch_size:
+                resolver.insert_batch(conn, batch, upsert=True, commit=False)
+                batch.clear()
+        else:
+            kept += 1
+    if old_grants.hexdigest() != checkpoint["grants"]:
+        raise ValueError("Prior grants have changed since certification.")
+    if batch:
+        resolver.insert_batch(conn, batch, upsert=True, commit=False)
+    if removed or rescored:
+        resolver.rotate_risk_source_revision(conn)
+    save_checkpoint(conn, args, new_identity.hexdigest(), new_grants.hexdigest())
+    print(f"First-pass grants: retained={kept:,}, resolved={rescored:,}, removed={removed:,}", flush=True)

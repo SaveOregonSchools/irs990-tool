@@ -1881,44 +1881,31 @@ def _delete_multirow_children(conn: sqlite3.Connection, filing_id: str) -> None:
         conn.execute(f'DELETE FROM "{table}" WHERE filing_id = ?', (filing_id,))
 
 
-def existing_filing_keys(conn: sqlite3.Connection) -> Tuple[set, set]:
-    filing_ids = set()
-    object_ids = set()
-    try:
-        for (filing_id,) in conn.execute("SELECT filing_id FROM returns"):
-            if filing_id:
-                filing_ids.add(filing_id)
-                object_ids.add(object_id_from_filing_id(filing_id))
-    except sqlite3.OperationalError:
-        pass
-    return filing_ids, object_ids
-
-
 def select_xml_files(xml_dirs: Sequence[Path], append_only: bool, conn: sqlite3.Connection) -> Tuple[List[str], Dict[str, int]]:
-    existing_ids, existing_object_ids = existing_filing_keys(conn) if append_only else (set(), set())
-    selected: List[str] = []
-    seen_input_object_ids = set()
-    stats = {
-        'total': 0,
-        'selected': 0,
-        'skipped_existing': 0,
-        'skipped_duplicate_input': 0,
-    }
+    first_files: Dict[str, str] = {}
+    occurrences: Dict[str, int] = {}
     for xml_dir in xml_dirs:
         for fp in iter_xml_files(xml_dir):
-            stats['total'] += 1
-            stem = Path(fp).stem
-            object_id = object_id_from_filing_id(stem)
-            if append_only and (stem in existing_ids or object_id in existing_object_ids):
-                stats['skipped_existing'] += 1
-                continue
-            if object_id in seen_input_object_ids:
-                stats['skipped_duplicate_input'] += 1
-                continue
-            seen_input_object_ids.add(object_id)
-            selected.append(fp)
-            stats['selected'] += 1
-    return selected, stats
+            object_id = object_id_from_filing_id(Path(fp).stem)
+            first_files.setdefault(object_id, fp)
+            occurrences[object_id] = occurrences.get(object_id, 0) + 1
+
+    # Keep only incoming IDs in memory. Historical stems can have mixed-case
+    # suffixes and surrounding whitespace, so use the same normalizer on both.
+    skipped_existing = 0
+    if append_only and first_files and conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='returns'").fetchone():
+        for (filing_id,) in conn.execute("SELECT filing_id FROM returns"):
+            object_id = object_id_from_filing_id(filing_id)
+            if filing_id and first_files.pop(object_id, None) is not None:
+                skipped_existing += occurrences[object_id]
+                if not first_files:
+                    break
+    selected = list(first_files.values())
+    total = sum(occurrences.values())
+    return selected, {
+        'total': total, 'selected': len(selected), 'skipped_existing': skipped_existing,
+        'skipped_duplicate_input': total - skipped_existing - len(selected),
+    }
 
 
 def _manifest_relative_path(value: Any) -> str:

@@ -161,9 +161,12 @@ import urllib.request
 from collections import Counter, defaultdict
 from dataclasses import dataclass, asdict
 from difflib import SequenceMatcher
+from functools import lru_cache
+from itertools import zip_longest
 from pathlib import Path
 from typing import Any, Dict, Iterable, Iterator, List, Optional, Sequence, Tuple
 
+from grant_ai_batch_worker import packet_input_sha256
 from risk_source_identity import rotate_risk_source_revision
 
 DEFAULT_PROJECT_DIR = os.getenv("IRS_PROJECT_DIR", str(Path(__file__).resolve().parent))
@@ -287,7 +290,7 @@ def connect(
     require_existing_work_db: bool = False,
 ) -> sqlite3.Connection:
     if readonly:
-        uri = f"file:{db_path}?mode=ro"
+        uri = Path(db_path).expanduser().resolve().as_uri() + "?mode=ro"
         conn = sqlite3.connect(uri, uri=True)
     elif require_existing_db:
         existing_db = _require_existing_database_file(db_path, "Main")
@@ -638,6 +641,7 @@ def is_distinctive_exact_name_no_geo(
     return True
 
 
+@lru_cache(maxsize=16384)
 def ratio(a: str, b: str) -> float:
     if not a or not b:
         return 0.0
@@ -1657,6 +1661,8 @@ def _candidate_run_config(args: argparse.Namespace) -> Tuple[str, str, str]:
         "token_limit": int(getattr(args, "token_limit", 50)),
         "no_fts": bool(getattr(args, "no_fts", False)),
     }
+    if getattr(args, "stable_order", False):
+        config.update(stable_order=True, identity_sha256=args.identity_sha256)
     scope_json = json.dumps(scope, sort_keys=True, separators=(",", ":"))
     config_json = json.dumps(config, sort_keys=True, separators=(",", ":"))
     fingerprint = "CANDCFG_" + hashlib.sha256(config_json.encode("utf-8")).hexdigest()
@@ -1697,7 +1703,7 @@ def _start_candidate_generation_run(
             or clean_text(latest["run_status"]) != "completed"
             or clean_text(latest["workflow_phase"]) != "fast_full"
             or clean_text(latest["generator_version"]) != CANDIDATE_GENERATION_VERSION
-            or int(latest["signature_count"] or -1) != signature_count
+            or latest["signature_count"] != signature_count
             or clean_text(latest["signature_fingerprint"]) != signature_fingerprint
         ):
             raise RuntimeError(
@@ -1705,6 +1711,11 @@ def _start_candidate_generation_run(
                 "completed current-version unfiltered fast --full-refresh run. "
                 "Rerun fast with --full-refresh before balanced mode."
             )
+        fast_config = json.loads(latest["config_json"])
+        config = json.loads(config_json)
+        for field in ("stable_order", "identity_sha256", "max_candidates", "min_candidate_score"):
+            if fast_config.get(field) != config.get(field):
+                raise RuntimeError(f"Fast and balanced candidate runs disagree on {field}.")
         base_fast_run_id = clean_text(latest["run_id"])
 
     run_id = _new_candidate_run_id()
@@ -1911,6 +1922,7 @@ def get_candidate_identity_rows(
     use_fts: bool = False,
     token_limit: int = 50,
     enough_candidates: int = 8,
+    stable_order: bool = False,
 ) -> List[sqlite3.Row]:
     """Return org_identity rows that might match one recipient signature.
 
@@ -1936,32 +1948,46 @@ def get_candidate_identity_rows(
     if mode not in {"fast", "balanced", "broad"}:
         mode = "fast"
 
-    queries: List[Tuple[str, Sequence[Any]]] = []
     base_cols = f"SELECT * FROM {ORG_IDENTITY_TABLE} WHERE "
+
+    def lookup(predicate, values, limit):
+        tie_break = ", identity_key" if stable_order else ""
+        sql = base_cols + predicate + " ORDER BY source_rank, tax_year DESC" + tie_break + " LIMIT ?"
+        return identity_rows_by_sql(conn, sql, [*values, limit])
+
+    # A complete national pool can answer every narrower name query in the
+    # same total order. Legacy ordering guarantees that only for singletons.
+    name_rows = lookup("name_norm=?", [name_norm], 75) if name_norm else []
+    complete_name_pool = len(name_rows) <= 1 or (stable_order and len(name_rows) < 75)
+
+    def add_name_subset(columns, values, limit):
+        if complete_name_pool:
+            # Preserve each predicate's own cutoff (50 or 75).
+            subset = [row for row in name_rows if all(row[col] == val for col, val in zip(columns, values))]
+            _add_rows(rows, subset[:limit])
+        else:
+            predicate = "name_norm=? AND " + " AND ".join(col + "=?" for col in columns)
+            _add_rows(rows, lookup(predicate, [name_norm, *values], limit))
 
     # Cheap, high-signal lookups. These are backed by org_identity indexes and
     # are normally safe to run for every signature.
     if reported_ein:
-        queries.append((base_cols + "ein=? ORDER BY source_rank, tax_year DESC LIMIT 75", [reported_ein]))
+        _add_rows(rows, lookup("ein=?", [reported_ein], 75))
     if name_norm and street_norm and z5:
-        queries.append((base_cols + "name_norm=? AND street_norm=? AND zip5=? ORDER BY source_rank, tax_year DESC LIMIT 50", [name_norm, street_norm, z5]))
+        add_name_subset(("street_norm", "zip5"), (street_norm, z5), 50)
     if name_norm and street_norm and city and state:
-        queries.append((base_cols + "name_norm=? AND street_norm=? AND city=? AND state=? ORDER BY source_rank, tax_year DESC LIMIT 50", [name_norm, street_norm, city, state]))
+        add_name_subset(("street_norm", "city", "state"), (street_norm, city, state), 50)
     if name_norm and z5:
-        queries.append((base_cols + "name_norm=? AND zip5=? ORDER BY source_rank, tax_year DESC LIMIT 50", [name_norm, z5]))
+        add_name_subset(("zip5",), (z5,), 50)
     if name_norm and city and state:
-        queries.append((base_cols + "name_norm=? AND city=? AND state=? ORDER BY source_rank, tax_year DESC LIMIT 50", [name_norm, city, state]))
+        add_name_subset(("city", "state"), (city, state), 50)
     if street_norm and z5:
-        queries.append((base_cols + "street_norm=? AND zip5=? ORDER BY source_rank, tax_year DESC LIMIT 100", [street_norm, z5]))
+        _add_rows(rows, lookup("street_norm=? AND zip5=?", [street_norm, z5], 100))
     if street_norm and city and state:
-        queries.append((base_cols + "street_norm=? AND city=? AND state=? ORDER BY source_rank, tax_year DESC LIMIT 100", [street_norm, city, state]))
+        _add_rows(rows, lookup("street_norm=? AND city=? AND state=?", [street_norm, city, state], 100))
     if name_norm and state:
-        queries.append((base_cols + "name_norm=? AND state=? ORDER BY source_rank, tax_year DESC LIMIT 75", [name_norm, state]))
-    if name_norm:
-        queries.append((base_cols + "name_norm=? ORDER BY source_rank, tax_year DESC LIMIT 75", [name_norm]))
-
-    for sql, params in queries:
-        _add_rows(rows, identity_rows_by_sql(conn, sql, params))
+        add_name_subset(("state",), (state,), 75)
+    _add_rows(rows, name_rows)
 
     if mode == "fast":
         return list(rows.values())
@@ -1990,13 +2016,14 @@ def get_candidate_identity_rows(
         JOIN {ORG_IDENTITY_TABLE} oi ON oi.identity_id = tok.identity_id
         WHERE tok.token IN ({ph}) {geo_clause}
         GROUP BY oi.identity_id
-        ORDER BY token_hits DESC, oi.source_rank ASC, oi.tax_year DESC
+        ORDER BY token_hits DESC, oi.source_rank ASC, oi.tax_year DESC{", oi.identity_key" if stable_order else ""}
         LIMIT {int(token_limit)}
         """
         try:
             _add_rows(rows, conn.execute(sql, params))
         except sqlite3.Error:
-            pass
+            if stable_order:
+                raise
 
     if mode != "broad" or not use_fts:
         return list(rows.values())
@@ -2332,12 +2359,27 @@ def iter_signatures_for_candidate_run(
 
 
 def cmd_generate_candidates(args: argparse.Namespace) -> None:
-    conn = connect(args.db, readonly=False, exclusive=True)
+    prior_path = getattr(args, "reuse_work_db", None)
+    stable = bool(prior_path or getattr(args, "stable_order", False))
+    conn = previous = None
     run_id = ""
     processed = 0
+    reused = 0
     with_candidates = 0
     started = time.time()
     try:
+        if stable:
+            import grant_candidate_reuse as reuse
+
+            if not GRANT_WORK_SIDECAR_ENABLED or _candidate_run_workflow_phase(args) == "custom":
+                raise ValueError("Candidate reuse requires a separate work database and the standard full fast or balanced no_candidates phase.")
+            main = _require_existing_database_file(args.db, "Target main")
+            work = _require_existing_database_file(GRANT_WORK_DB_PATH, "Target work")
+            if main.samefile(work):
+                raise ValueError("Target main and work databases must be distinct.")
+            if prior_path:
+                previous = reuse.open_baseline(prior_path, (main, work))
+        conn = connect(args.db, readonly=False, exclusive=True, require_existing_db=stable, require_existing_work_db=stable)
         if not table_exists(conn, ORG_IDENTITY_TABLE):
             raise RuntimeError(f"Missing {ORG_IDENTITY_TABLE}. Run build-identity first.")
         if not table_exists(conn, SIG_TABLE):
@@ -2346,6 +2388,18 @@ def cmd_generate_candidates(args: argparse.Namespace) -> None:
             raise ValueError("--commit-every must be at least 1.")
         if int(getattr(args, "status_update_every", 0) or 0) < 0:
             raise ValueError("--status-update-every cannot be negative.")
+        if stable:
+            # Keep the staged inputs fixed across the generator's batch commits.
+            conn.execute(f"PRAGMA {GRANT_WORK_SCHEMA}.locking_mode=EXCLUSIVE")
+            conn.execute("BEGIN IMMEDIATE")
+            args.stable_order = True
+            args.identity_sha256, old_hash, changes = reuse.compare_identities(conn, previous)
+            if previous is not None:
+                fast, balanced = _require_candidate_generation_run_chain(previous)
+                _require_candidate_generation_consistency(previous, fast, balanced)
+                config = json.loads(_candidate_run_config(args)[1])
+                if old_hash != reuse.verify_baseline(previous, fast, balanced, config):
+                    raise ValueError("Prior identity or token rows have changed since certification.")
 
         # A non-full pass needs the candidate table for its exact NOT EXISTS
         # scope. A full pass must first invalidate provenance, then drop it.
@@ -2403,36 +2457,26 @@ def cmd_generate_candidates(args: argparse.Namespace) -> None:
             100000,
         )
         staged_since_status_update = 0
-        for sig in iter_signatures_for_candidate_run(
-            conn,
-            run_id,
-            batch_size=int(args.commit_every),
-        ):
-            identity_rows = get_candidate_identity_rows(
-                conn,
-                sig,
-                candidate_mode=mode,
-                use_fts=use_fts,
-                token_limit=args.token_limit,
-                enough_candidates=args.enough_candidates,
-            )
-            candidates = best_candidates_by_ein(
-                sig,
-                identity_rows,
-                args.max_candidates,
-                args.min_candidate_score,
-            )
-            insert_candidate_rows(
-                conn,
-                sig["signature_hash"],
-                candidates,
-                delete_existing=delete_existing,
-                update_signature=False,
-            )
+        signatures = iter_signatures_for_candidate_run(conn, run_id, batch_size=int(args.commit_every))
+        if previous is None:
+            jobs = ((sig, None) for sig in signatures)
+        else:
+            jobs = reuse.reuse_candidates(conn, previous, changes, signatures, mode)
+        for sig, cand_count in jobs:
+            if cand_count is None:
+                identity_rows = get_candidate_identity_rows(
+                    conn, sig, candidate_mode=mode, use_fts=use_fts, token_limit=args.token_limit,
+                    enough_candidates=args.enough_candidates, stable_order=stable,
+                )
+                candidates = best_candidates_by_ein(sig, identity_rows, args.max_candidates, args.min_candidate_score)
+                insert_candidate_rows(conn, sig["signature_hash"], candidates,
+                                      delete_existing=delete_existing, update_signature=False)
+                cand_count = len(candidates)
+            else:
+                reused += 1
             processed += 1
-            cand_count = len(candidates)
             staged_count_rows.append((sig["signature_hash"], cand_count))
-            if candidates:
+            if cand_count:
                 with_candidates += 1
             if processed % args.commit_every == 0:
                 staged_since_status_update += len(staged_count_rows)
@@ -2515,12 +2559,16 @@ def cmd_generate_candidates(args: argparse.Namespace) -> None:
             raise RuntimeError(
                 f"Candidate run {run_id} could not be marked completed exactly once."
             )
+        if stable and workflow_phase == "balanced_no_candidates":
+            fast, balanced = _require_candidate_generation_run_chain(conn)
+            _require_candidate_generation_consistency(conn, fast, balanced)
+            reuse.record_receipt(conn, run_id, args.identity_sha256)
         conn.commit()
         elapsed = max(1.0, time.time() - started)
         print(
             f"Candidate generation complete: run={run_id}, "
             f"{processed:,} signatures, {with_candidates:,} with candidates "
-            f"at {processed/elapsed:,.0f}/sec",
+            f"at {processed/elapsed:,.0f}/sec; reused={reused:,}, scored={processed-reused:,}",
             flush=True,
         )
     except BaseException as exc:
@@ -2534,7 +2582,10 @@ def cmd_generate_candidates(args: argparse.Namespace) -> None:
             )
         raise
     finally:
-        conn.close()
+        if conn is not None:
+            conn.close()
+        if previous is not None:
+            previous.close()
 
 
 
@@ -2601,6 +2652,17 @@ def iter_signatures_for_adjudication(conn: sqlite3.Connection, args: argparse.Na
     params: List[Any] = []
     if not args.regenerate:
         clauses.append(f"NOT EXISTS (SELECT 1 FROM {DECISION_TABLE} d WHERE d.signature_hash = s.signature_hash)")
+    if getattr(args, "review_holds_csv", None):
+        conn.execute("CREATE TEMP TABLE IF NOT EXISTS archive_review_hold (signature_hash TEXT PRIMARY KEY) WITHOUT ROWID")
+        conn.execute("DELETE FROM temp.archive_review_hold")
+        with open(args.review_holds_csv, newline="", encoding="utf-8-sig") as report:
+            reader = csv.DictReader(report)
+            if not {"signature_hash", "hold_for_archive_review"}.issubset(reader.fieldnames or ()):
+                raise ValueError("Archive review report is missing its signature or hold column.")
+            conn.executemany("INSERT INTO temp.archive_review_hold VALUES (?)", (
+                (row["signature_hash"],) for row in reader if row["hold_for_archive_review"] == "1"
+            ))
+        clauses.append("NOT EXISTS (SELECT 1 FROM temp.archive_review_hold h WHERE h.signature_hash=s.signature_hash)")
     if args.state:
         clauses.append("s.state=?")
         params.append(args.state.upper())
@@ -3908,6 +3970,7 @@ def cmd_adjudicate(args: argparse.Namespace) -> None:
         if out_fh is not None:
             out_fh.flush()
             out_fh.close()
+        conn.close()
     print(f"AI adjudication complete: {processed:,} signatures", flush=True)
 
 
@@ -4389,6 +4452,8 @@ def cmd_import_adjudication_decision_dir(args: argparse.Namespace) -> None:
         child = argparse.Namespace(
             db=args.db,
             in_file=str(path),
+            require_input_fingerprint=getattr(args, "require_input_fingerprint", False),
+            fail_on_invalid=getattr(args, "fail_on_invalid", False),
             source_model=args.source_model,
             regenerate=args.regenerate,
             dry_run=args.dry_run,
@@ -4436,6 +4501,10 @@ def cmd_import_adjudication_decisions(args: argparse.Namespace) -> None:
     started = time.time()
     try:
         for record in iter_external_decision_records(in_path):
+            # The evidence check and the decision write share a snapshot. An
+            # updater cannot rerank a candidate between validation and insert.
+            if not conn.in_transaction:
+                conn.execute("BEGIN" if args.dry_run else "BEGIN IMMEDIATE")
             processed += 1
             sig_hash, output = external_output_from_record(record)
             if not sig_hash:
@@ -4453,13 +4522,24 @@ def cmd_import_adjudication_decisions(args: argparse.Namespace) -> None:
                 skipped_existing += 1
                 continue
             cands = candidates_for_signature(conn, sig_hash, args.max_candidates)
-            validation = validate_ai_output(output, cands, sig, args.auto_accept_threshold)
             input_obj = build_ai_input(sig, cands)
+            if "input_sha256" in record or getattr(args, "require_input_fingerprint", False):
+                if record.get("input_sha256") != packet_input_sha256(input_obj):
+                    invalid_missing += 1
+                    reason = "packet_input_changed" if "input_sha256" in record else "missing_packet_fingerprint"
+                    if audit_writer:
+                        audit_writer.writerow([sig_hash, output.get("decision"), output.get("candidate_id"),
+                                               "", "", "", 0, "skipped", reason, True, "", row_args.model, ""])
+                    continue
+            validation = validate_ai_output(output, cands, sig, args.auto_accept_threshold)
             row = decision_row_tuple(sig_hash, input_obj, cands, output, validation, row_args)
             if audit_writer:
                 audit_writer.writerow([
                     row[0], row[1], row[2], row[3], row[4], row[5], row[10], row[11], row[12], row[9], row[8], row[13], row[14]
                 ])
+            if getattr(args, "fail_on_invalid", False) and validation["validation_status"] != "ok":
+                invalid_missing += 1
+                continue
             if not args.dry_run:
                 insert_decision(conn, row)
                 inserted += 1
@@ -4473,8 +4553,11 @@ def cmd_import_adjudication_decisions(args: argparse.Namespace) -> None:
     finally:
         if audit_fh:
             audit_fh.flush(); audit_fh.close()
+        conn.close()
     mode = "validated only (dry run)" if args.dry_run else "inserted"
     print(f"External decision import complete: processed={processed:,}; {mode}={inserted:,}; skipped_existing={skipped_existing:,}; missing/invalid_input={invalid_missing:,}", flush=True)
+    if getattr(args, "fail_on_invalid", False) and invalid_missing:
+        raise ValueError(f"{invalid_missing} decision packet(s) require review. See the import audit.")
 
 
 # ---------------------------------------------------------------------------
@@ -4883,7 +4966,7 @@ def _require_candidate_generation_run_chain(
                 + recovery
             )
 
-    for shared_field in ("max_candidates", "min_candidate_score"):
+    for shared_field in ("max_candidates", "min_candidate_score", "stable_order", "identity_sha256"):
         if configs[0].get(shared_field) != configs[1].get(shared_field):
             raise RuntimeError(
                 f"Fast and balanced candidate runs disagree on {shared_field}." + recovery
@@ -5257,6 +5340,31 @@ def _source_signature_hash_from_input(row: sqlite3.Row) -> str:
     return clean_text(signature.get("signature_hash"))
 
 
+def _review_evidence(packet: dict) -> dict:
+    """Ignore changes in grant volume while preserving evidence about identity."""
+    if not isinstance(packet.get("grant_recipient_signature"), dict) or not isinstance(packet.get("first_pass"), dict):
+        return {}
+    signature = dict(packet["grant_recipient_signature"])
+    signature.pop("grant_count", None)
+    signature.pop("total_amount", None)
+    first = dict(packet.get("first_pass") or {})
+    for field in ("statuses", "methods"):
+        if isinstance(first.get(field), dict):
+            first[field] = sorted(first[field])
+    return {**packet, "grant_recipient_signature": signature, "first_pass": first}
+
+
+def _verify_staged_decision_copy(source, target):
+    """Permit reclassification only on a fresh stage copied from this exact source."""
+    if target.execute(f"SELECT 1 FROM {SIG_TABLE} WHERE ai_queue_status='adjudicated' LIMIT 1").fetchone():
+        raise ValueError("Staged update requires freshly generated candidate queues.")
+    sql = f"SELECT {','.join(DECISION_COLUMNS)} FROM {DECISION_TABLE} ORDER BY signature_hash"
+    if target.execute(f"SELECT 1 FROM {DECISION_TABLE} LIMIT 1").fetchone():
+        for old, copied in zip_longest(source.execute(sql), target.execute(sql)):
+            if old != copied:
+                raise ValueError("Staged decisions differ from the read-only source. Preserve and reconcile the independent reviews.")
+
+
 def _fetch_migration_batch_context(
     conn: sqlite3.Connection,
     signature_hashes: Sequence[str],
@@ -5502,6 +5610,7 @@ def cmd_migrate_reviewed_decisions(args: argparse.Namespace) -> None:
     started = time.time()
     try:
         source_conn = _connect_main_readonly(source_path)
+        source_conn.execute("BEGIN")
         if not table_exists(source_conn, DECISION_TABLE):
             raise RuntimeError(f"Source database is missing {DECISION_TABLE}: {source_path}")
         _require_columns(source_conn, DECISION_TABLE, DECISION_COLUMNS)
@@ -5566,6 +5675,14 @@ def cmd_migrate_reviewed_decisions(args: argparse.Namespace) -> None:
         decision_table_exists = table_exists(target_conn, DECISION_TABLE)
         if decision_table_exists:
             _require_columns(target_conn, DECISION_TABLE, DECISION_COLUMNS)
+        staged_update = getattr(args, "staged_update", False)
+        if staged_update and decision_table_exists:
+            _verify_staged_decision_copy(source_conn, target_conn)
+            if args.apply:
+                # The prior version holds every original row. In this same
+                # transaction restore only the reviews validated below.
+                target_conn.execute(f"DELETE FROM {DECISION_TABLE}")
+            decision_table_exists = False
         _require_adjudicated_decision_integrity(target_conn, decision_table_exists)
         if args.apply:
             _ensure_decision_schema_in_transaction(target_conn)
@@ -5617,6 +5734,10 @@ def cmd_migrate_reviewed_decisions(args: argparse.Namespace) -> None:
                 source_input_signature = _source_signature_hash_from_input(source)
                 if source_input_signature and source_input_signature != signature_hash:
                     reasons.append("source_input_signature_mismatch")
+                if staged_update and signature is not None:
+                    old_packet = _json_dict(source["input_json"]) or {}
+                    if _review_evidence(old_packet) != _review_evidence(build_ai_input(signature, current_candidates)):
+                        reasons.append("review_evidence_changed_or_incomplete")
                 if clean_text(source["validation_status"]) != "ok":
                     reasons.append("source_validation_not_ok")
                 if decision not in {"SELECT_CANDIDATE", "KEEP_REPORTED_EIN", "NO_MATCH", "AMBIGUOUS", "HUMAN_REVIEW"}:
@@ -8797,6 +8918,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser("generate-candidates", help="Generate candidate EINs for signatures from org_identity")
     add_common_db(p)
+    p.add_argument("--stable-order", action="store_true", help="Use deterministic cutoff ties and certify a staging baseline for later reuse")
+    p.add_argument("--reuse-work-db", help="Reuse unaffected positive and empty candidate sets from a certified prior work database (read-only)")
     p.add_argument("--full-refresh", action="store_true", help="Drop/rebuild candidate table")
     p.add_argument("--regenerate", action="store_true", help="Regenerate candidates even if they already exist")
     p.add_argument("--state", default=None)
@@ -8963,6 +9086,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser("export-adjudication-batches", help="Export remaining adjudication packets into many JSONL batch files for Linux/Ollama processing")
     add_common_db(p)
+    p.add_argument("--review-holds-csv", help="Exclude archive-only decisions awaiting reconciliation in this release's archive audit")
     p.add_argument("--out-dir", default="exports/ai_packets", help="Directory for packet JSONL batch files")
     p.add_argument("--prefix", default="adjudication_packets", help="Filename prefix; files are PREFIX_000001.jsonl, etc.")
     p.add_argument("--manifest", default=None, help="Manifest JSON path. Default: OUT_DIR/PREFIX_manifest.json")
@@ -8993,6 +9117,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser("import-adjudication-decisions", help="Import externally adjudicated JSONL/JSON/CSV decisions, validate, and store them")
     add_common_db(p)
+    p.add_argument("--fail-on-invalid", action="store_true", help="Keep invalid decisions out of the database and fail the job after writing the audit")
+    p.add_argument("--require-input-fingerprint", action="store_true",
+                   help="Audit and skip legacy worker results without a packet input SHA-256.")
     p.add_argument("--in-file", required=True, help="Decision file from external adjudication: JSONL, JSON, or CSV")
     p.add_argument("--source-model", default="external:chatgpt", help="Model/source label stored in grant_recipient_ai_decision.model")
     p.add_argument("--regenerate", action="store_true", help="Overwrite existing decisions for imported signatures")
@@ -9008,6 +9135,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser("import-adjudication-decision-dir", help="Import all decision files from a directory, validating each file with the existing importer")
     add_common_db(p)
+    p.add_argument("--fail-on-invalid", action="store_true", help="Keep invalid decisions out of the database and fail the job after writing the audit")
+    p.add_argument("--require-input-fingerprint", action="store_true",
+                   help="Audit and skip legacy worker results without a packet input SHA-256.")
     p.add_argument("--in-dir", required=True, help="Directory containing decision JSONL/JSON/CSV files returned by the AI worker")
     p.add_argument("--glob", default="decisions_*.jsonl", help="File glob inside --in-dir")
     p.add_argument("--source-model", default="external:linux-ollama", help="Model/source label stored in grant_recipient_ai_decision.model")
@@ -9030,6 +9160,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
     add_common_db(p)
     p.add_argument("--source-db", required=True, help="Read-only source/backup main SQLite DB containing reviewed decisions")
+    p.add_argument("--staged-update", action="store_true",
+                   help="Rebuild a fresh stage's decision layer from verified source reviews and quarantine changed evidence")
     p.add_argument(
         "--apply",
         action="store_true",
