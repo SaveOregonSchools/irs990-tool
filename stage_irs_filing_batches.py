@@ -2,16 +2,22 @@
 
 import argparse
 import hashlib
+import inspect
 import json
 import math
 import os
 import shutil
 import sqlite3
+import sys
 import tempfile
 import zipfile
 from concurrent.futures import ProcessPoolExecutor
 from contextlib import closing, nullcontext
 from pathlib import Path, PurePosixPath
+from xml.parsers import expat
+
+import grant_filer_names
+import rebuild_irs990_slim_clean
 
 from check_irs_filing_index import now, request_index
 from inspect_irs_filing_batches import (
@@ -40,6 +46,9 @@ def receipt(path):
     c.execute("""CREATE TABLE IF NOT EXISTS files (object_id TEXT PRIMARY KEY, archive_member TEXT NOT NULL,
         xml_sha256 TEXT NOT NULL, xml_bytes INTEGER NOT NULL, crc32 INTEGER NOT NULL, extracted_at TEXT NOT NULL,
         disposition TEXT, preflight_json TEXT)""")
+    c.execute("""CREATE TABLE IF NOT EXISTS preflight_versions (
+        extractor TEXT NOT NULL, object_id TEXT NOT NULL, disposition TEXT NOT NULL, audit_json TEXT NOT NULL,
+        PRIMARY KEY (extractor, object_id)) WITHOUT ROWID""")
     c.commit()
     return c
 
@@ -135,12 +144,29 @@ def write_member(archive, item, path, scratch):
     return sha
 
 
+def extractor_version():
+    sources = (rebuild_irs990_slim_clean, grant_filer_names)
+    versions = [file_digest(Path(module.__file__)) for module in sources]
+    versions.extend((inspect.getsource(preflight), str(sys.version_info[:3]), expat.EXPAT_VERSION))
+    return hashlib.sha256(json.dumps(versions).encode()).hexdigest()
+
+
 def preflight(c, folder, members, workers, reserve):
-    """Run the app's real extractor; its warnings and rejected rows stay in the receipt."""
+    """Certify one extractor version from local XML and preserve any earlier results."""
+    version = extractor_version()
+    saved = meta(c)
+    count = c.execute("SELECT count(*) FROM files").fetchone()[0]
+    if saved.get("preflight_extractor") == version:
+        totals = dict(c.execute("SELECT disposition,count(*) FROM files GROUP BY disposition"))
+        if totals == saved.get("preflight_totals") and None not in totals:
+            return totals
+    check_space([folder], reserve)
     pool = ProcessPoolExecutor(max_workers=workers) if workers > 1 else nullcontext()
     with pool as executor:
         while batch := c.execute(
-            "SELECT object_id,archive_member FROM files WHERE disposition IS NULL LIMIT 250"
+            """SELECT f.object_id,f.archive_member FROM files f LEFT JOIN preflight_versions p
+               ON p.extractor=? AND p.object_id=f.object_id WHERE p.object_id IS NULL LIMIT 250""",
+            (version,),
         ).fetchall():
             check_space([folder], reserve)
             paths = [str(folder / PurePosixPath(r["archive_member"]).name) for r in batch]
@@ -161,10 +187,40 @@ def preflight(c, folder, members, workers, reserve):
                 else:
                     disposition = "preflight_with_caveats" if audit["caveats"] else "preflight_ok"
                 c.execute(
-                    "UPDATE files SET disposition=?,preflight_json=? WHERE object_id=?",
-                    (disposition, json.dumps(audit, sort_keys=True), r["object_id"]),
+                    "INSERT INTO preflight_versions VALUES (?,?,?,?)",
+                    (version, r["object_id"], disposition, json.dumps(audit, sort_keys=True)),
                 )
             c.commit()
+    if extractor_version() != version:
+        c.execute("DELETE FROM preflight_versions WHERE extractor=?", (version,))
+        c.commit()
+        raise ValueError("The XML extractor changed during preflight. Rerun against the staged files.")
+    totals = dict(
+        c.execute(
+            "SELECT disposition,count(*) FROM preflight_versions WHERE extractor=? GROUP BY disposition",
+            (version,),
+        )
+    )
+    if sum(totals.values()) != count:
+        raise ValueError("Incomplete filing preflight.")
+    previous = saved.get("preflight_extractor", "unversioned")
+    if previous != version:
+        c.execute(
+            """INSERT OR IGNORE INTO preflight_versions SELECT ?,object_id,disposition,preflight_json
+            FROM files WHERE disposition IS NOT NULL AND preflight_json IS NOT NULL""",
+            (previous,),
+        )
+    c.execute(
+        """UPDATE files SET (disposition,preflight_json)=(SELECT p.disposition,p.audit_json
+        FROM preflight_versions p WHERE p.extractor=? AND p.object_id=files.object_id)""",
+        (version,),
+    )
+    c.execute("DELETE FROM preflight_versions WHERE extractor=?", (version,))
+    store(c, "preflight_extractor", version)
+    store(c, "preflight_verified_at", now())
+    store(c, "preflight_totals", totals)
+    c.commit()
+    return totals
 
 
 def stage_batch(batch, state, archive_dir, out, workers, reserve):
@@ -193,9 +249,10 @@ def stage_batch(batch, state, archive_dir, out, workers, reserve):
         if "completed_at" in saved:
             if len(existing) != saved["file_count"]:
                 raise ValueError("Incomplete acquisition receipt.")
+            preflight(c, folder, state["members"], workers, reserve)
             if partial.exists() and saved.get("temporary_zip_sha256") == file_digest(partial):
                 partial.unlink()
-            return {**saved, "status": "previously_staged", "archive_transfer_bytes_this_run": 0}
+            return {**meta(c), "status": "previously_staged", "archive_transfer_bytes_this_run": 0}
         report = saved.get("inspection") or inspect_batch(batch, state, archive_dir)
         if (
             "inspection" in saved
@@ -278,14 +335,12 @@ def stage_batch(batch, state, archive_dir, out, workers, reserve):
         c.commit()
         if current - existing.keys():
             raise ValueError("Some missing filings did not reach staging.")
-        preflight(c, folder, members, workers, reserve)
-        totals = dict(c.execute("SELECT disposition,count(*) FROM files GROUP BY disposition"))
+        totals = preflight(c, folder, members, workers, reserve)
         if None in totals or sum(totals.values()) != len(existing):
             raise ValueError("Incomplete filing preflight.")
         for key, value in (
             ("completed_at", now()),
             ("file_count", len(existing)),
-            ("preflight_totals", totals),
             ("temporary_zip_sha256", sha if archive == partial else None),
         ):
             store(c, key, value)

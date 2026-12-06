@@ -5,6 +5,7 @@ import hashlib
 import json
 import re
 import sqlite3
+import zipfile
 from collections import Counter, defaultdict
 from contextlib import closing
 from datetime import datetime, timezone
@@ -95,18 +96,26 @@ def probe(open_url, url, path, size, sha=None, validators=None, *, zipped=False,
             etag=response.headers.get("ETag"),
             last_modified=response.headers.get("Last-Modified"),
         )
+    etag = validators.get("etag")
+    same_strong_tag = bool(etag and not etag.startswith("W/") and etag == result["etag"])
     if total is not None and size is not None and size != total:
+        if same_strong_tag:
+            raise ValueError("Provider changed the byte length under the same strong ETag")
         return {**result, "status": "changed", "basis": "different_byte_length"}
     complete = (
         len(sample) == total if total is not None else response.status == 200 and len(sample) < PROBE + 1
     )
     if complete and sha:
         same = hashlib.sha256(sample).hexdigest() == sha
+        if not same and same_strong_tag:
+            raise ValueError("Provider changed the body under the same strong ETag")
         return {**result, "status": "unchanged" if same else "changed", "basis": "complete_sha256"}
     if path and path.is_file():
         with path.open("rb") as f:
             local_prefix = f.read(len(sample))
         if local_prefix != sample and (not sha or file_digest(path) == sha):
+            if same_strong_tag:
+                raise ValueError("Provider changed the verified prefix under the same strong ETag")
             return {
                 **result,
                 "status": "changed",
@@ -119,25 +128,48 @@ def probe(open_url, url, path, size, sha=None, validators=None, *, zipped=False,
             and (not sha or file_digest(path) == sha)
         ):
             return {**result, "status": "unchanged", "basis": "complete_local_bytes"}
+    if same_strong_tag and total is not None and size == total:
+        return {**result, "status": "unchanged", "basis": "matching_strong_etag_and_length"}
     return {**result, "status": "inconclusive", "basis": "matching_prefix_or_incomplete_comparison"}
 
 
 def check_bmf(bmf, inspect):
+    group = {}
+    acquired = None
+    receipt = bmf / "manifest.json"
+    if receipt.is_file():
+        manifest = json.loads(receipt.read_bytes())
+        group = {r["name"]: r for r in manifest["files"]}
+        if len(group) != len(manifest["files"]) or set(group) != set(BMF_FILES):
+            raise ValueError("Incomplete BMF acquisition manifest")
+        acquired = manifest["acquired_at"]
     for name in sorted(BMF_FILES):
         path = bmf / name
+        url = "https://www.irs.gov/pub/irs-soi/" + name
+        size = path.stat().st_size if path.is_file() else None
+        saved = group.get(name, {})
+        if saved and (
+            saved["url"] != url or saved["bytes"] != size or saved["sha256"] != file_digest(path)
+        ):
+            raise ValueError(f"BMF acquisition receipt differs from {name}")
+        expected = saved.get("expected", {})
         inspect(
             "eo_bmf",
             name,
-            "https://www.irs.gov/pub/irs-soi/" + name,
+            url,
             path,
-            path.stat().st_size if path.is_file() else None,
+            size,
+            acquired,
+            saved.get("sha256"),
+            {"etag": expected.get("ETag"), "last_modified": expected.get("Last-Modified")},
         )
+    return []
 
 
-def check_screening(root, screening_cache, inspect):
+def check_screening(root, screening_cache, inspect, database=None):
     filenames = {PUBLIC_FILES[k][1]: group for group, keys in GROUP_FILE_KEYS.items() for k in keys}
     seen = set()
-    with closing(readonly(root / "screening_data.db")) as c:
+    with closing(readonly(database or root / "screening_data.db")) as c:
         for row in c.execute(
             "SELECT dataset_key,components_json FROM screening_dataset ORDER BY dataset_key"
         ):
@@ -171,20 +203,36 @@ def check_screening(root, screening_cache, inspect):
     ]
 
 
-def check_fac(root, inspect, opener):
-    with closing(readonly(root / "fac_audits.db")) as c:
+def check_fac(root, inspect, opener, database=None, revision_file=None):
+    revisions = json.loads(revision_file.read_bytes())["files"] if revision_file else {}
+    with closing(readonly(database or root / "fac_audits.db")) as c:
         for url in CURRENT_DOWNLOAD_URLS:
             row = c.execute(
                 "SELECT * FROM fac_source_files WHERE source_url=? AND source_era='current'", (url,)
             ).fetchone()
+            name = url.rsplit("/", 1)[-1]
+            revision = revisions.get(name, {})
+            validators = {}
+            if (
+                revision
+                and row
+                and revision["source_url"] == url
+                and revision["sha256"] == row["sha256"]
+                and revision["bytes"] == row["size_bytes"]
+            ):
+                validators = {
+                    "etag": '"' + revision["provider_etag"].strip('"') + '"',
+                    "last_modified": revision.get("provider_last_modified"),
+                }
             inspect(
                 "fac_current",
-                url.rsplit("/", 1)[-1],
+                name,
                 url,
                 Path(row["source_path"]) if row else None,
                 row["size_bytes"] if row else None,
                 row["imported_at_utc"] if row else None,
                 row["sha256"] if row else None,
+                validators,
             )
         archived = c.execute("""SELECT DISTINCT archive_sha1 FROM fac_source_files
             WHERE source_era='historic' AND official_sha1_verified=1 AND archive_sha1 IS NOT NULL""").fetchall()
@@ -210,13 +258,51 @@ def check_fac(root, inspect, opener):
         return [historical]
 
 
-def check_olms(root, olms_zips, inspect, opener):
+def olms_archive(year, zip_path, receipts, imported):
+    receipt_path = receipts / (year + ".json") if receipts else None
+    if receipt_path and receipt_path.is_file():
+        saved = json.loads(receipt_path.read_bytes())
+        members = {n: h for n, h in saved["members"].items() if n.lower().endswith(".txt")}
+        if (
+            saved["source"] != OLMS
+            or saved["year"] != int(year)
+            or members != imported
+            or not re.fullmatch(r"[0-9a-f]{64}", saved["archive_sha256"])
+            or saved["zip_bytes"] <= 0
+        ):
+            raise ValueError("Annual acquisition receipt differs from the installed DOL import")
+        local = zip_path if zip_path.is_file() and zip_path.stat().st_size == saved["zip_bytes"] else None
+        return local, saved["zip_bytes"], saved["archive_sha256"]
+    if not zip_path.is_file():
+        return None, None, None
+    with zipfile.ZipFile(zip_path) as archive:
+        files = [i for i in archive.infolist() if i.filename.lower().endswith(".txt")]
+        if len(files) != len(imported) or {i.filename for i in files} != imported.keys():
+            raise ValueError("Annual archive membership differs from the installed DOL import")
+        for item in files:
+            with archive.open(item) as src:
+                digest = hashlib.sha256()
+                for chunk in iter(lambda: src.read(1024**2), b""):
+                    digest.update(chunk)
+            if digest.hexdigest() != imported[item.filename]:
+                raise ValueError("Annual archive contents differ from the installed DOL import")
+    return zip_path, zip_path.stat().st_size, file_digest(zip_path)
+
+
+def check_olms(root, olms_zips, inspect, opener, database=None, receipts=None):
     # Use the public yearly-download form and the filenames it supplies for this session.
-    with closing(readonly(root / "olms.db")) as c:
-        years = dict(
-            c.execute("""SELECT s.source_year,max(r.completed_at) FROM import_sources s JOIN import_runs r USING(import_run_id)
-                     WHERE r.status LIKE 'COMPLETED%' GROUP BY s.source_year""")
-        )
+    with closing(readonly(database or root / "olms.db")) as c:
+        years = {
+            year: (run, at)
+            for year, run, at in c.execute("""SELECT y.source_year,r.import_run_id,r.completed_at
+            FROM import_years y JOIN import_runs r USING(import_run_id)
+            WHERE r.status LIKE 'COMPLETED%' ORDER BY r.import_run_id""")
+        }
+        installed = defaultdict(dict)
+        for year, run, data, data_sha, meta, meta_sha in c.execute("""SELECT source_year,import_run_id,
+                data_filename,data_sha256,meta_filename,meta_sha256 FROM import_sources"""):
+            if year in years and run == years[year][0]:
+                installed[year].update({data: data_sha, meta: meta_sha})
     with opener.open(OLMS, timeout=30) as r:
         r.read(1024)
     with opener.open(
@@ -235,15 +321,24 @@ def check_olms(root, olms_zips, inspect, opener):
         if int(year) not in years:
             notes.append(dict(family="olms", asset=year, source_url=OLMS, status="not_in_release"))
             continue
-        path = olms_zips / (year + ".zip")
+        try:
+            path, size, sha = olms_archive(
+                year, olms_zips / (year + ".zip"), receipts, installed[int(year)]
+            )
+        except (OSError, zipfile.BadZipFile, ValueError, KeyError, TypeError) as exc:
+            notes.append(
+                dict(family="olms", asset=year, source_url=OLMS, status="unavailable", detail=str(exc))
+            )
+            continue
         fetch = OLMS + "GetYearlyFileServlet?" + urlencode({"report": choices[year]})
         inspect(
             "olms",
             year,
             OLMS,
             path,
-            path.stat().st_size if path.is_file() else None,
-            years[int(year)],
+            size,
+            years[int(year)][1],
+            sha,
             fetch=fetch,
             zipped=True,
             headers={"Referer": OLMS},
@@ -255,7 +350,18 @@ def check_olms(root, olms_zips, inspect, opener):
     return notes
 
 
-def scan(root, screening_cache, bmf, olms_zips):
+def scan(
+    root,
+    screening_cache,
+    bmf,
+    olms_zips,
+    *,
+    screening_db=None,
+    fac_db=None,
+    olms_db=None,
+    fac_revision=None,
+    olms_receipts=None,
+):
     opener = build_opener(HTTPCookieProcessor(CookieJar()), HTTPSHandler(context=compatible_tls_context()))
     results = []
 
@@ -301,11 +407,11 @@ def scan(root, screening_cache, bmf, olms_zips):
             )
         results.append(item)
 
-    check_bmf(bmf, inspect)
     for family, check, args in (
-        ("screening", check_screening, (root, screening_cache, inspect)),
-        ("fac", check_fac, (root, inspect, opener)),
-        ("olms", check_olms, (root, olms_zips, inspect, opener)),
+        ("eo_bmf", check_bmf, (bmf, inspect)),
+        ("screening", check_screening, (root, screening_cache, inspect, screening_db)),
+        ("fac", check_fac, (root, inspect, opener, fac_db, fac_revision)),
+        ("olms", check_olms, (root, olms_zips, inspect, opener, olms_db, olms_receipts)),
     ):
         try:
             results.extend(check(*args))
@@ -329,8 +435,20 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     for flag in ("db-dir", "screening-cache", "bmf-dir", "olms-zips", "report-dir"):
         p.add_argument("--" + flag, required=True, type=Path)
+    for flag in ("screening-db", "fac-db", "olms-db", "fac-revision", "olms-receipts"):
+        p.add_argument("--" + flag, type=Path)
     args = p.parse_args()
-    report = scan(args.db_dir, args.screening_cache, args.bmf_dir, args.olms_zips)
+    report = scan(
+        args.db_dir,
+        args.screening_cache,
+        args.bmf_dir,
+        args.olms_zips,
+        screening_db=args.screening_db,
+        fac_db=args.fac_db,
+        olms_db=args.olms_db,
+        fac_revision=args.fac_revision,
+        olms_receipts=args.olms_receipts,
+    )
     args.report_dir.mkdir(parents=True, exist_ok=True)
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
     path = args.report_dir / f"reference-check-{stamp}.json"

@@ -128,6 +128,37 @@ def test_index_or_archive_disagreement_needs_review(tmp_path, monkeypatch):
         inspect.inspect_batch(BATCH, source(), tmp_path)
 
 
+def test_changed_extractor_rechecks_local_xml_and_preserves_the_previous_audit(tmp_path, monkeypatch):
+    originals, out = tmp_path / "archives", tmp_path / "staging"
+    originals.mkdir()
+    calls = serve(monkeypatch, archive_bytes())
+    monkeypatch.setattr(acquire, "extractor_version", lambda: "first")
+    audit = dict(status="ok", ein="123456789", return_type="990", recognized_forms=["990"], caveats=[])
+    monkeypatch.setattr(acquire, "preflight_file", lambda _: audit)
+    initial = acquire.stage_batch(BATCH, source(), originals, out, 1, 0)
+    calls.clear()
+    monkeypatch.setattr(acquire, "extractor_version", lambda: "second")
+
+    def interrupted(_):
+        raise RuntimeError("interrupted local preflight")
+
+    monkeypatch.setattr(acquire, "preflight_file", interrupted)
+    with pytest.raises(RuntimeError, match="interrupted"):
+        acquire.stage_batch(BATCH, source(held=[OID]), originals, out, 1, 0)
+    receipt = out / ".acquisition" / BATCH / "receipt.sqlite"
+    with sqlite3.connect(receipt) as c:
+        assert acquire.meta(c)["preflight_extractor"] == "first"
+        assert c.execute("SELECT disposition FROM files").fetchone()[0] == "preflight_ok"
+    monkeypatch.setattr(acquire, "preflight_file", lambda _: dict(audit, caveats=[{"code": "new_warning"}]))
+    second = acquire.stage_batch(BATCH, source(held=[OID]), originals, out, 1, 0)
+    assert not calls and initial["completed_at"] == second["completed_at"]
+    assert second["preflight_extractor"] == "second"
+    assert second["preflight_totals"] == {"preflight_with_caveats": 1}
+    with sqlite3.connect(receipt) as c:
+        old = c.execute("SELECT extractor,disposition,audit_json FROM preflight_versions").fetchone()
+        assert old[:2] == ("first", "preflight_ok") and '"caveats": []' in old[2]
+
+
 def test_partial_transfer_uses_the_verified_revision_and_byte_offset(tmp_path, monkeypatch):
     data = archive_bytes()
     calls = serve(monkeypatch, data)
