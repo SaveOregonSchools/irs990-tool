@@ -30,7 +30,7 @@ def now():
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
-def ledger_connection(path, protected):
+def ledger_connection(path, protected, *, application_id=APP_ID, label="IRS filing discovery ledger"):
     path = path.resolve()
     for item in protected:
         if not item:
@@ -41,8 +41,8 @@ def ledger_connection(path, protected):
                 raise ValueError("The discovery ledger must be separate from every input.")
     if path.exists() and path.stat().st_size:
         with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as check:
-            if check.execute("PRAGMA application_id").fetchone()[0] != APP_ID:
-                raise ValueError("The destination is not an IRS filing discovery ledger.")
+            if check.execute("PRAGMA application_id").fetchone()[0] != application_id:
+                raise ValueError(f"The destination is not an {label}.")
     conn = sqlite3.connect(path, timeout=5, uri=True)
     conn.row_factory = sqlite3.Row
     return conn
@@ -203,7 +203,7 @@ def inspect_asset(conn, stack, index, year, remote, monitor, attempt):
     return source, mode, head, stored, dict(previous_sha256=old[0] if old else None, added=added, changed=changed, removed=removed)
 
 
-def compare_coverage(conn, source, inventory, root, monitor):
+def compare_coverage(conn, source, inventory, roots, monitor):
     filters = ",".join("?" for _ in PREFLIGHT_SUPPORTED_RETURN_TYPES)
     forms = sorted(PREFLIGHT_SUPPORTED_RETURN_TYPES)
     # The filing_id range uses the normal BINARY index even for legacy mixed-case suffixes.
@@ -226,18 +226,19 @@ def compare_coverage(conn, source, inventory, root, monitor):
         for (oid,) in result:
             if oid in wanted:
                 status[oid] = "inventory_record_only"
-    if root and wanted:
+    if roots and wanted:
         def fail(error):
             raise error
         seen = set()
-        for folder, _, names in os.walk(root, onerror=fail, followlinks=False):
-            monitor()
-            for name in names:
-                match = XML_FILENAME_RE.fullmatch(name)
-                if match and match["object_id"] in wanted:
-                    oid = match["object_id"]
-                    status[oid] = "multiple_local_copies_review" if oid in seen else "extracted_on_disk"
-                    seen.add(oid)
+        for root in roots:
+            for folder, _, names in os.walk(root, onerror=fail, followlinks=False):
+                monitor()
+                for name in names:
+                    match = XML_FILENAME_RE.fullmatch(name)
+                    if match and match["object_id"] in wanted:
+                        oid = match["object_id"]
+                        status[oid] = "multiple_local_copies_review" if oid in seen else "extracted_on_disk"
+                        seen.add(oid)
     conn.execute("DELETE FROM open_objects WHERE source=?", (source,))
     conn.executemany("INSERT INTO open_objects VALUES (?,?,?)",
                      ((source,oid,tag) for oid,tag in status.items() if tag != "loaded"))
@@ -247,7 +248,7 @@ def compare_coverage(conn, source, inventory, root, monitor):
     return dict(sorted(batches.items())), dict(Counter(status.values()))
 
 
-def check(db, index, ledger, year, remote=False, inventory=None, root=None, min_free_gib=200):
+def check(db, index, ledger, year, remote=False, inventory=None, root=None, min_free_gib=200, *, extra_roots=()):
     if not math.isfinite(min_free_gib) or min_free_gib < 0 or not (2000 <= year <= 9999):
         raise ValueError("Invalid reserve or index year.")
     if not remote and index is None:
@@ -255,8 +256,12 @@ def check(db, index, ledger, year, remote=False, inventory=None, root=None, min_
     for file in (db,index,inventory):
         if file and not file.is_file():
             raise FileNotFoundError(file)
-    if root and not root.is_dir():
-        raise NotADirectoryError(root)
+    locations = {p.resolve() for p in (root, *extra_roots) if p is not None}
+    for location in locations:
+        if not location.is_dir():
+            raise NotADirectoryError(location)
+    # Count a file once when the selected archive and staging paths overlap.
+    roots = sorted(p for p in locations if locations.isdisjoint(p.parents))
     def monitor():
         check_space([ledger.parent],min_free_gib)
     monitor()
@@ -273,12 +278,14 @@ def check(db, index, ledger, year, remote=False, inventory=None, root=None, min_
             # Serialize refreshes while reading the attached sources in a single snapshot.
             conn.execute("UPDATE attempts SET status='in_progress' WHERE id=?", (attempt,))
             source, mode, headers, meta, delta = inspect_asset(conn,stack,index,year,remote,monitor,attempt)
-            batches, counts = compare_coverage(conn,source,inventory,root,monitor)
+            batches, counts = compare_coverage(conn,source,inventory,roots,monitor)
             result = dict(checked_at=now(), source=source, index_status=mode, sha256=meta["sha256"], index_bytes=meta["bytes"],
                           index_first_verified_at=meta["obtained_at"], index_transfer_bytes=meta["bytes"] if mode=="read_provider_index" else 0,
                           rows_without_object_id=meta["skipped_rows"], remote_headers=headers, change=delta,
                           supported_objects=counts, batches=batches, database=str(db.resolve()),
-                          scanned_extracted_root=str(root.resolve()) if root else None, archive_downloads=0)
+                          inventory_database=str(inventory.resolve()) if inventory else None,
+                          scanned_extracted_root=str(root.resolve()) if root else None,
+                          scanned_extracted_roots=[str(p) for p in roots], archive_downloads=0)
             check_id = conn.execute("INSERT INTO checks(checked_at,source,summary_json) VALUES (?,?,?)",
                                     (result["checked_at"],source,json.dumps(result,sort_keys=True))).lastrowid
             conn.execute("UPDATE attempts SET finished_at=?,status='complete',check_id=? WHERE id=?", (now(),check_id,attempt))
@@ -300,10 +307,11 @@ def main():
     parser.add_argument("--check-remote", action="store_true", help="Check the annual provider CSV. Never opens a filing ZIP.")
     parser.add_argument("--ledger", type=Path, required=True)
     parser.add_argument("--inventory-db", type=Path)
-    parser.add_argument("--xml-root", type=Path, help="Also look for indexed object IDs in the extracted tree by filename")
+    parser.add_argument("--xml-root", type=Path, action="append", default=[], help="Extracted XML directory, repeat for a separate staging tree")
     parser.add_argument("--min-free-gib", type=float, default=200)
     a = parser.parse_args()
-    print(json.dumps(check(a.db,a.index,a.ledger,a.year,a.check_remote,a.inventory_db,a.xml_root,a.min_free_gib),indent=2))
+    print(json.dumps(check(a.db,a.index,a.ledger,a.year,a.check_remote,a.inventory_db,
+                           next(iter(a.xml_root),None),a.min_free_gib,extra_roots=a.xml_root[1:]),indent=2))
 
 
 if __name__ == "__main__":

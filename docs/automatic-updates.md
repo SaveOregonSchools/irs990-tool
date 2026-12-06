@@ -1,6 +1,6 @@
 # Automatic updates and grant matching
 
-The grant stage can update a versioned staging pair using the prior release as a read-only reference. The IRS index check reports filing coverage by object ID and batch. Unattended scheduling and release publication are described below. The existing web import keeps its established full-refresh workflow.
+The grant stage can update a versioned staging pair using the prior release as a read-only reference. Scheduled discovery checks the IRS indexes, BMF, screening sources, FAC and OLMS and records the result for each provider. The IRS coverage report tracks object IDs across the published database and extracted XML directories. The existing web import keeps its established full-refresh workflow.
 
 ## Source inventory and update boundaries
 
@@ -98,8 +98,28 @@ A different byte length or a different verified prefix establishes an asset chan
 
 ## Scheduling and publication
 
-A Windows Task Scheduler job every **14 days** is a reasonable first cadence for discovery. A monthly calendar trigger can use the same job. Run it outside Flask with one active update per installation, a catch-up check after downtime and separate last-checked and last-successful-release times for every provider.
+Run the same discovery command interactively or from Windows Task Scheduler. Supply the existing IRS ledger and include each retained or staged XML tree. The command opens the installed data for reading. It writes the annual-index ledger and a small history database.
 
-The IRS annual index has a discovery ledger and each acquired XML batch has a member receipt. The other bulk sources have discovery reports and importer-specific receipts. A scheduled release still needs a coordinator to persist provider and release IDs, validation and publication times, the retained input locations and the relationship between all artifacts in each published release. Record `extracted, archive discarded` when member coverage establishes that history. Backfill existing holdings from the XML tree, inventory and database before enabling acquisition.
+```powershell
+python check_source_updates.py --state-dir $sourceChecks --irs-ledger $discoveryLedger `
+  --db $publishedMain --inventory-db $xmlInventory --xml-root $existingIrsFiles --xml-root $newFilingDirectory `
+  --db-dir $installedDatabaseDirectory --screening-cache $screeningCache --bmf-dir $installedBmf `
+  --olms-zips $localDolArchives
+```
+
+The default checks the current and preceding IRS index years. Set `--since-year` to the earliest year to keep watching for revisions. Reference sources accept the same sidecar and acquisition-receipt overrides as the individual checker. A shared state directory permits one active discovery run. Completed source observations survive a later provider failure or an interrupted run.
+
+For a **14-day** cadence, choose a weekly trigger that repeats every two weeks. A monthly trigger can invoke the same command. Use the full virtual-environment Python path as the program, the absolute script path as the first argument and a quoted `"@C:\path to\discovery.args"` as the second. Put one option or value per line in the arguments file and use absolute paths. Enable “Run task as soon as possible after a scheduled start is missed” and “Do not start a new instance.” Task Scheduler receives exit code 2 if a provider was unavailable and code 0 after a completed check, including one that found pending changes or evidence requiring review.
+
+`source-checks.sqlite` records each run and each provider's check time, status and original observations. For example, this read-only query retrieves the latest observation for each monitored source.
+
+```sql
+SELECT o.source, o.checked_at, o.status, o.details_json
+FROM observations o
+WHERE o.run_id = (SELECT max(i.run_id) FROM observations i WHERE i.source = o.source)
+ORDER BY o.source;
+```
+
+The IRS annual index has a discovery ledger and each acquired XML batch has a member receipt. The other bulk sources have discovery reports and importer-specific receipts. A scheduled publication workflow still needs to associate each installed release with its validated input and artifact receipts, store its publication time and handle coordinated rollback. An extracted batch receipt can establish coverage after deliberate archive disposal. Backfill existing holdings from the XML tree, inventory and database before enabling acquisition.
 
 At each check, compare provider metadata with the ledger, stage only changed assets, validate schemas and member counts, and review unexplained corrections, large deletions and conflicting identities. Rebuild only dependent products. Retain the last published version and separate failure state if a provider, extraction or verification fails. Publish a verified main/work pair together, refresh dependent caches and the risk network for that revision, smoke-test representative web queries, and retain the prior version for the rollback window. Track changed rows, represented dollars, held reviews, remaining AI workload, elapsed time and peak disk use in the release report.

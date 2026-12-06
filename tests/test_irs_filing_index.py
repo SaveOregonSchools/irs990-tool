@@ -69,6 +69,21 @@ class Response(io.BytesIO):
         self.headers = {"ETag":'"release"', "Content-Length":str(len(data))}
 
 
+def test_separate_staging_tree_and_overlapping_roots(tmp_path):
+    db, index, inv, root = setup_files(tmp_path)
+    stage = tmp_path / "staging"
+    nested = stage / "july"
+    nested.mkdir(parents=True)
+    (nested / (IDS[6] + "_public.xml")).touch()
+    (stage / (IDS[2] + ".xml")).touch()
+    result = discovery.check(db, index, tmp_path / "ledger", 2026, inventory=inv,
+                             root=root, extra_roots=[stage, nested, root], min_free_gib=0)
+    assert result["supported_objects"].get("unlocated", 0) == 0
+    assert result["supported_objects"]["extracted_on_disk"] == 1
+    assert result["supported_objects"]["multiple_local_copies_review"] == 2
+    assert set(result["scanned_extracted_roots"]) == {str(root.resolve()), str(stage.resolve())}
+
+
 def test_provider_changes_read_only_the_new_index_and_existing_size_stays_local(tmp_path, monkeypatch):
     db, index, _, _ = setup_files(tmp_path)
     ledger = tmp_path / "discovery.db"
