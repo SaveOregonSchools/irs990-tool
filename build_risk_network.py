@@ -1884,12 +1884,16 @@ def validate_completed_sidecar(
                 + ", ".join(missing_indexes)
             )
 
+        # Both filing IDs have ordered indexes. SQLite can compare their keys
+        # without reading each edge payload or looking up a filing for every edge.
         orphan_edge = conn.execute(
-            """SELECT e.edge_id
-               FROM risk_network_edge AS e
-               LEFT JOIN risk_network_filing_state AS state
-                 ON state.filing_id=e.filing_id
-               WHERE state.filing_id IS NULL
+            """WITH missing(filing_id) AS (
+                   SELECT filing_id FROM risk_network_edge
+                   EXCEPT SELECT filing_id FROM risk_network_filing_state
+                   ORDER BY filing_id LIMIT 1
+               )
+               SELECT e.edge_id FROM missing
+               CROSS JOIN risk_network_edge AS e ON e.filing_id=missing.filing_id
                LIMIT 1"""
         ).fetchone()
         if orphan_edge is not None:

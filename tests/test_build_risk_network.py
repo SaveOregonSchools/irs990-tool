@@ -857,7 +857,14 @@ def test_full_snapshot_requires_truncated_wal(tmp_path):
                 )
 
 
-def test_completed_sidecar_validation_rejects_hub_metadata_drift(tmp_path):
+@pytest.mark.parametrize(
+    ("assignment", "error"),
+    [
+        ("hub_degree=hub_degree+1", "inconsistent hub metadata"),
+        ("filing_id='missing-fixture-filing'", "edge without filing state"),
+    ],
+)
+def test_completed_sidecar_validation_rejects_inconsistent_edge(tmp_path, assignment, error):
     source = tmp_path / "source.db"
     sidecar = tmp_path / "risk.db"
     _create_source(source)
@@ -867,14 +874,14 @@ def test_completed_sidecar_validation_rejects_hub_metadata_drift(tmp_path):
     )
     with closing(sqlite3.connect(sidecar)) as conn:
         conn.execute(
-            "UPDATE risk_network_edge SET hub_degree=hub_degree+1 WHERE edge_id=(SELECT edge_id FROM risk_network_edge LIMIT 1)"
+            f"UPDATE risk_network_edge SET {assignment} WHERE edge_id=(SELECT edge_id FROM risk_network_edge LIMIT 1)"
         )
         conn.commit()
     with closing(network.connect_source_readonly(source)) as conn:
         snapshot = network.begin_source_snapshot(
             conn, source, require_checkpointed=False
         )
-    with pytest.raises(RuntimeError, match="inconsistent hub metadata"):
+    with pytest.raises(RuntimeError, match=error):
         network.validate_completed_sidecar(
             sidecar,
             expected_filings=result["filings"],
