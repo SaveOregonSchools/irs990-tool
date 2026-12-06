@@ -33,6 +33,7 @@ import xml.etree.ElementTree as ET
 
 from common import DB_PATH, configured_xml_root
 import grant_filer_names
+import grant_filed_payees
 from risk_source_identity import (
     RiskSourceIdentity,
     ensure_risk_source_identity,
@@ -653,7 +654,11 @@ CREATE TABLE IF NOT EXISTS grants (
   non_cash_assistance_amt NUMERIC,
   non_cash_assistance_desc TEXT,
   valuation_method_used_desc TEXT,
-  purpose_of_grant_txt TEXT
+  purpose_of_grant_txt TEXT,
+  filed_payee_source TEXT,
+  recipient_person_nm TEXT,
+  filed_payee_group TEXT,
+  filed_payee_ordinal INTEGER
 );
 """,
 """
@@ -1175,6 +1180,7 @@ INDEXES = [
     'CREATE INDEX IF NOT EXISTS idx_sched_r_unrelated_filing ON irs990_schedule_r_unrelated_org_txbl_partnership_grp(filing_id);',
     'CREATE INDEX IF NOT EXISTS idx_grants_filing_id ON grants(filing_id);',
     'CREATE INDEX IF NOT EXISTS idx_grants_recipient_ein ON grants(recipient_ein);',
+    'CREATE INDEX IF NOT EXISTS idx_grants_filed_payee ON grants(id) WHERE filed_payee_source IS NOT NULL;',
     'CREATE INDEX IF NOT EXISTS idx_grants_filing_recipient ON grants(filing_id, recipient_ein);',
     'CREATE INDEX IF NOT EXISTS idx_grants_recipient_filing ON grants(recipient_ein, filing_id);',
     'CREATE INDEX IF NOT EXISTS idx_grants_state_norm ON grants(COALESCE(us_state_abbreviation_cd, foreign_province_or_state_nm));',
@@ -1650,7 +1656,7 @@ def extract_file(file_path: str) -> Dict[str, Any]:
     }
 
     grants = []
-    for g in find_groups(root, GROUP_TAGS['grants']):
+    for ordinal, g in enumerate(find_groups(root, GROUP_TAGS['grants']), 1):
         row = {
             'filing_id': filing_id,
             'filer_ein': hdr['ein'],
@@ -1684,7 +1690,9 @@ def extract_file(file_path: str) -> Dict[str, Any]:
             'valuation_method_used_desc': descendants_text_first(g, ['ValuationMethodUsedDesc']),
             'purpose_of_grant_txt': descendants_text_first(g, ['PurposeOfGrantTxt', 'GrantOrContributionPurposeTxt']),
         }
-        if should_keep_grant_row(g, row):
+        evidence = grant_filed_payees.group_evidence(g, row, ordinal)
+        if should_keep_grant_row(g, row) or evidence.get('recipient_person_nm'):
+            row.update(evidence)
             grants.append(row)
 
     contractors = []
@@ -1815,6 +1823,7 @@ def build_schema(conn: sqlite3.Connection) -> None:
 
 
 SCHEMA_MIGRATIONS = {
+    'grants': grant_filed_payees.SCHEMA,
     'irs990_pf_root': [
         ('website_address_txt', 'TEXT'),
         ('legislative_political_acty_ind', 'TEXT'),
@@ -2423,6 +2432,14 @@ def load_data(
         return 0
 
     grant_filer_names.create_schema(conn)
+    grant_columns = (
+        'filing_id', 'filer_ein', 'filer_name', 'recipient_ein', 'business_name_line1_txt', 'business_name_line2_txt',
+        'us_address_line1_txt', 'us_address_line2_txt', 'us_city_nm', 'us_state_abbreviation_cd', 'us_zip_cd',
+        'foreign_address_line1_txt', 'foreign_city_nm', 'foreign_province_or_state_nm', 'foreign_postal_cd',
+        'foreign_country_cd', 'ircsection_desc', 'cash_grant_amt', 'non_cash_assistance_amt', 'non_cash_assistance_desc',
+        'valuation_method_used_desc', 'purpose_of_grant_txt', *grant_filed_payees.COLUMNS,
+    )
+    grant_insert = f"INSERT INTO grants ({','.join(grant_columns)}) VALUES ({','.join('?' for _ in grant_columns)})"
     def persist(row, *, replacing=False):
         h = row['header']
         grant_filer_names.store(conn, h, replacing=replacing)
@@ -2465,9 +2482,7 @@ def load_data(
         ins_singleton('irs990_ez_books_in_care_of_detail', ['address_line1_txt','city_nm','state_abbreviation_cd','zipcd','phone_num','person_nm'])
 
         for r in row['grants']:
-            ins("""INSERT INTO grants (
-                filing_id,filer_ein,filer_name,recipient_ein,business_name_line1_txt,business_name_line2_txt,us_address_line1_txt,us_address_line2_txt,us_city_nm,us_state_abbreviation_cd,us_zip_cd,foreign_address_line1_txt,foreign_city_nm,foreign_province_or_state_nm,foreign_postal_cd,foreign_country_cd,ircsection_desc,cash_grant_amt,non_cash_assistance_amt,non_cash_assistance_desc,valuation_method_used_desc,purpose_of_grant_txt
-            ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""", [r.get(k) for k in ['filing_id','filer_ein','filer_name','recipient_ein','business_name_line1_txt','business_name_line2_txt','us_address_line1_txt','us_address_line2_txt','us_city_nm','us_state_abbreviation_cd','us_zip_cd','foreign_address_line1_txt','foreign_city_nm','foreign_province_or_state_nm','foreign_postal_cd','foreign_country_cd','ircsection_desc','cash_grant_amt','non_cash_assistance_amt','non_cash_assistance_desc','valuation_method_used_desc','purpose_of_grant_txt']])
+            ins(grant_insert, [r.get(k) for k in grant_columns])
 
         for r in row['irs990_contractor_compensation_grp']:
             ins("""INSERT INTO irs990_contractor_compensation_grp (

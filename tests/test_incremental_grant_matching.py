@@ -621,6 +621,57 @@ def test_first_pass_ein_hold_survives_retries_and_reopens_after_withdrawal(tmp_p
         assert c.execute("SELECT resolved_ein FROM grant_recipient_resolved WHERE grant_id=1").fetchone() == ("111111111",)
 
 
+def test_filed_payee_hold_blocks_an_organization_at_the_same_address(tmp_path):
+    old, target, full, later = [tmp_path / n for n in ("old.db", "target.db", "full.db", "later.db")]
+    raw_main(old)
+    with closing(sqlite3.connect(old)) as c:
+        c.execute("UPDATE returns SET us_address_line1='1 Sea Rd', city='SALEM',state='OR',zip='97301' WHERE filing_id='one'")
+        c.execute("""INSERT INTO grants(id,filing_id,us_address_line1_txt,us_city_nm,us_state_abbreviation_cd,us_zip_cd,cash_grant_amt)
+                     VALUES(5,'grantor','1 Sea Rd','SALEM','OR','97301',100)""")
+        assert grant_resolver_updates.exclusion_fingerprint(c) == evidence.digest([])
+        c.commit()
+    resolver.main(["--db", str(old), "--full-refresh", "--track-updates"])
+    clone_fixture(old, target)
+    folder = tmp_path / "xml"
+    folder.mkdir()
+    address = "<RecipientUSAddress><AddressLine1Txt>1 Sea Rd</AddressLine1Txt><CityNm>SALEM</CityNm><StateAbbreviationCd>OR</StateAbbreviationCd><ZIPCd>97301</ZIPCd></RecipientUSAddress>"
+    groups = "".join("<GrantOrContributionPdDurYrGrp>"+label+address+"<Amt>500</Amt></GrantOrContributionPdDurYrGrp>" for label in (
+        "<RecipientPersonNm>Filed Person</RecipientPersonNm>", "", "<RecipientBusinessName><BusinessNameLine1Txt>Original Recipient</BusinessNameLine1Txt></RecipientBusinessName>"))
+    (folder / "new.xml").write_text("<Return><ReturnHeader><ReturnTypeCd>990PF</ReturnTypeCd><TaxYr>2025</TaxYr><Filer><EIN>999999999</EIN><BusinessName><BusinessNameLine1Txt>Maker</BusinessNameLine1Txt></BusinessName></Filer></ReturnHeader><ReturnData><IRS990PF>"+groups+"</IRS990PF></ReturnData></Return>")
+    with closing(sqlite3.connect(target)) as c:
+        loader.load_data(c, [folder], workers=1, chunksize=1, commit_every=1)
+        loader.rebuild_canonical(c)
+        c.commit()
+    clone_fixture(target, full)
+    resolver.main(["--db", str(target), "--update-from", str(old)])
+    resolver.main(["--db", str(target), "--update-from", str(old)])
+    resolver.main(["--db", str(full), "--full-refresh", "--track-updates"])
+    for path in (target, full):
+        with closing(sqlite3.connect(path)) as c:
+            c.row_factory = sqlite3.Row
+            values = [tuple(row) for row in c.execute("SELECT grant_id,resolved_ein,match_status,match_method FROM grant_recipient_resolved WHERE grant_id>=5 ORDER BY grant_id")]
+            assert values[0][1] == values[3][1] == "111111111"
+            assert values[1][1:] == ("", "filed_payee_review", "filed_person_name_only")
+            assert values[2][1:] == ("", "filed_payee_review", "filed_payee_unidentified")
+            options = ai.build_parser().parse_args(["build-signatures"])
+            assert {row["grant_id"] for row in ai.iter_signature_source_rows(c, options)}.isdisjoint({6,7})
+            ai._create_applied_table(c, ai.APPLIED_TABLE)
+            c.execute(f"INSERT INTO {ai.APPLIED_TABLE} VALUES (6,'stale','111111111','Wrong',1,'SELECT','fixture','today')")
+            ai._create_final_view(c)
+            assert not c.execute(f"SELECT final_resolved_ein FROM {ai.FINAL_VIEW} WHERE grant_id=6").fetchone()[0]
+            with pytest.raises(ValueError, match="Filed payee"):
+                ai._check_filed_grant_exclusions(c)
+            c.rollback()
+    clone_fixture(target, later)
+    with closing(sqlite3.connect(later)) as c:
+        c.execute("UPDATE grants SET filed_payee_source=NULL,recipient_person_nm=NULL,filed_payee_group=NULL,filed_payee_ordinal=NULL WHERE id=6")
+        c.commit()
+    resolver.main(["--db", str(later), "--update-from", str(target)])
+    with closing(sqlite3.connect(later)) as c:
+        assert c.execute("SELECT resolved_ein FROM grant_recipient_resolved WHERE grant_id=6").fetchone() == ("111111111",)
+        assert c.execute("SELECT resolved_ein FROM grant_recipient_resolved WHERE grant_id=7").fetchone() == ("",)
+
+
 def test_selective_first_pass_matches_full_after_amendment_and_removal(tmp_path, monkeypatch):
     old, new, full = [tmp_path / name for name in ("prior.db", "stage.db", "reference.db")]
     raw_main(old)

@@ -54,6 +54,8 @@ If a ranked candidate set changes and later returns, the updater can revalidate 
 
 For newly imported XML, both grant matchers read the two lines of the filer's legal name together. A separate alias requires a DBA filing field or an explicit DBA label in the filed name. Older rows keep their recorded names until their XML establishes the distinction. The first incremental update from a legacy checkpoint compares the names that actually produced the old matches with the newly verified names. Changes to either name bring affected historical grants back into matching.
 
+When a newly imported paid-grant group supplies a person-name field, the raw grant retains the filed label, its XML tag, the group type and its ordinal within the filing. A paid group with neither a reported EIN nor a business name receives a grant-specific organization-matching hold. This includes unnamed paid groups. Its amount and purpose stay available, and the person label stays separate from the business name. A shared address cannot assign an organization EIN to that grant. The enhanced matcher also leaves it out of the AI queue. A different grant at the same address can still qualify. Older records acquire this protection when their filed payee evidence is populated. The incremental checkpoint detects additions, changes and removal of that evidence.
+
 ## Check the annual IRS index
 
 `check_irs_filing_index.py` compares an existing annual CSV or a changed provider index with the selected release, the XML inventory and an optional scan of extracted filenames. The check reads the source databases in read-only mode. It records the result in a separate discovery ledger.

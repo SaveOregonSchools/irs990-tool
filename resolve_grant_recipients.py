@@ -50,6 +50,7 @@ Enable fuzzy fallback conservatively:
 from __future__ import annotations
 
 import argparse
+import grant_filed_payees
 import csv
 import os
 import re
@@ -424,10 +425,12 @@ def candidate_to_fields(c: Optional[OrgCandidate]) -> Tuple[str, str, str, str, 
 def resolve_one(row: sqlite3.Row, idx: OrgIndex, enable_fuzzy: bool, fuzzy_threshold: float,
                 bad_ein_name_threshold: float, accepted_ein_name_threshold: float,
                 address_unique_min_name_score: float, address_name_threshold: float,
-                address_name_margin: float) -> MatchResult:
+                address_name_margin: float, *, filed_reason: str = "") -> MatchResult:
     grant_id = int(row["grant_id"])
     reported_ein = digits9(row["recipient_ein"])
     recipient_name = join_name(row["business_name_line1_txt"], row["business_name_line2_txt"])
+    if filed_reason and (recipient_name or clean_text(row["recipient_ein"])):
+        raise ValueError(f"Filed payee hold contradicts the recipient fields for grant {grant_id}.")
     name_norm = normalize_name(recipient_name)
     city = clean_text(row["recipient_city"]).upper()
     state = clean_text(row["recipient_state"]).upper()
@@ -489,7 +492,7 @@ def resolve_one(row: sqlite3.Row, idx: OrgIndex, enable_fuzzy: bool, fuzzy_thres
     # is known at an exact street+ZIP or street+city/state, accept it unless the
     # name is wildly different. If multiple EINs share the address, use the
     # address to narrow candidates and require a clear best name winner.
-    if cand is None and addr_norm:
+    if cand is None and addr_norm and not filed_reason:
         address_pools: List[Tuple[str, Sequence[OrgCandidate], float]] = []
         if z5:
             address_pools.append(("address_zip_unique", idx.by_addr_zip.get((addr_norm, z5), []), 0.90))
@@ -595,8 +598,10 @@ def resolve_one(row: sqlite3.Row, idx: OrgIndex, enable_fuzzy: bool, fuzzy_thres
             status = "reported_ein_not_found_name_matched"
 
     if cand is None:
-        method = method or "none"
-        status = "unresolved"
+        method = filed_reason or method or "none"
+        status = grant_filed_payees.STATUS if filed_reason else "unresolved"
+        if filed_reason:
+            warnings.append(filed_reason)
         confidence = 0.0
         nscore = 0.0
         ascore = 0.0
@@ -751,18 +756,19 @@ def insert_batch(conn: sqlite3.Connection, batch: Sequence[MatchResult], *, upse
         conn.commit()
 
 
-def resolve_with_options(row, idx, args):
+def resolve_with_options(row, idx, args, *, filed_reason=""):
     return resolve_one(
         row, idx, enable_fuzzy=args.enable_fuzzy, fuzzy_threshold=args.fuzzy_threshold,
         bad_ein_name_threshold=args.bad_ein_name_threshold, accepted_ein_name_threshold=args.accepted_ein_name_threshold,
         address_unique_min_name_score=args.address_unique_min_name_score, address_name_threshold=args.address_name_threshold,
-        address_name_margin=args.address_name_margin,
+        address_name_margin=args.address_name_margin, filed_reason=filed_reason,
     )
 
 
 def process(conn: sqlite3.Connection, idx: OrgIndex, args: argparse.Namespace) -> Counter:
     only_unresolved = (not args.full_refresh) and (not args.dry_run)
     bulk_insert_mode = (not args.dry_run) and args.full_refresh
+    held, _ = grant_filed_payees.snapshot(conn)
     sql, params = grant_sql(only_unresolved, args.min_grant_id, args.max_grant_id)
     cur = conn.execute(sql, params)
 
@@ -782,7 +788,7 @@ def process(conn: sqlite3.Connection, idx: OrgIndex, args: argparse.Namespace) -
     started = time.time()
     try:
         for row in cur:
-            result = resolve_with_options(row, idx, args)
+            result = resolve_with_options(row, idx, args, filed_reason=held.get(row["grant_id"], ""))
             counts["processed"] += 1
             counts[result.match_status] += 1
             if result.warning_flags:

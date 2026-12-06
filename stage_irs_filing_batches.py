@@ -17,6 +17,7 @@ from pathlib import Path, PurePosixPath
 from xml.parsers import expat
 
 import grant_filer_names
+import grant_filed_payees
 import rebuild_irs990_slim_clean
 
 from check_irs_filing_index import now, request_index
@@ -145,7 +146,7 @@ def write_member(archive, item, path, scratch):
 
 
 def extractor_version():
-    sources = (rebuild_irs990_slim_clean, grant_filer_names)
+    sources = (rebuild_irs990_slim_clean, grant_filer_names, grant_filed_payees)
     versions = [file_digest(Path(module.__file__)) for module in sources]
     versions.extend((inspect.getsource(preflight), str(sys.version_info[:3]), expat.EXPAT_VERSION))
     return hashlib.sha256(json.dumps(versions).encode()).hexdigest()

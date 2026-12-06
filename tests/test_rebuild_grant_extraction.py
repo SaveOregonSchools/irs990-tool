@@ -69,3 +69,19 @@ def test_grant_extraction_rejects_empty_and_zero_only_recipient_placeholders(
     missing_amount = by_name["Amount Not Reported"]
     assert missing_amount["cash_grant_amt"] is None
     assert missing_amount["non_cash_assistance_amt"] is None
+    assert purpose_zero["filed_payee_source"] == "no_named_payee"
+    assert purpose_zero["filed_payee_ordinal"] == 4
+    assert "filed_payee_source" not in named_zero
+
+
+def test_preserves_paid_person_name_and_its_filed_ordinal(tmp_path):
+    groups = """<RecipientTable><RecipientPersonNm>Filed Payee</RecipientPersonNm></RecipientTable>
+        <RecipientTable><RecipientPersonNm>Representative</RecipientPersonNm><RecipientEIN>222222222</RecipientEIN>
+        <CashGrantAmt>125</CashGrantAmt></RecipientTable>"""
+    xml = tmp_path / "PERSON.xml"
+    xml.write_text(GRANT_XML.replace("<RecipientTable />", groups))
+    first, second = extract_file(str(xml))["grants"][:2]
+    assert (first["filed_payee_source"], first["recipient_person_nm"], first["filed_payee_group"],
+            first["filed_payee_ordinal"]) == ("RecipientPersonNm", "Filed Payee", "RecipientTable", 1)
+    assert first["business_name_line1_txt"] is None and first["cash_grant_amt"] is None
+    assert second["recipient_person_nm"] == "Representative" and second["recipient_ein"] == "222222222"

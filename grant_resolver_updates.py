@@ -7,6 +7,7 @@ import json
 from grant_candidate_reuse import LookupChanges, add_identity, add_to_digest
 import grant_ai_assist_v1 as enhanced
 import grant_review_evidence as evidence
+import grant_filed_payees
 import resolve_grant_recipients as resolver
 
 
@@ -49,7 +50,10 @@ def ensure_checkpoint_schema(conn):
 
 
 def exclusion_fingerprint(conn):
-    return evidence.digest(sorted(excluded_pairs(conn)))
+    pairs = sorted(excluded_pairs(conn))
+    _, payee_evidence = grant_filed_payees.snapshot(conn)
+    # Keep existing certificates usable when no grant has new filed evidence.
+    return evidence.digest([pairs, payee_evidence] if payee_evidence else pairs)
 
 
 def certified_exclusions(row):
@@ -183,12 +187,15 @@ def _update_locked(conn, prior, args):
         raise ValueError("Prior return identities have changed since certification.")
 
     old_grants, new_grants = hashlib.sha256(), hashlib.sha256()
-    reopened = set()
+    prior_payees, _ = grant_filed_payees.snapshot(prior)
+    current_payees, _ = grant_filed_payees.snapshot(conn)
+    reopened = {gid for gid in prior_payees.keys() | current_payees.keys() if prior_payees.get(gid) != current_payees.get(gid)}
     if evidence.exists(prior, evidence.FIRST_PASS_HISTORY):
         for pair in excluded_pairs(prior) - excluded_pairs(conn):
             reopened.update(r[0] for r in prior.execute(f"SELECT grant_id FROM {evidence.FIRST_PASS_HISTORY} "
                                                        "WHERE signature_hash=? AND ein=?", pair))
     index = None
+    empty_index = resolver.OrgIndex(enable_fuzzy=False)
     batch = []
     kept = rescored = removed = 0
     for old, new in paired_rows(prior, conn, GRANTS, "grant_id", old_grants, new_grants):
@@ -196,9 +203,14 @@ def _update_locked(conn, prior, args):
             conn.execute(f"DELETE FROM {resolver.RESOLVED_TABLE} WHERE grant_id=?", (old["grant_id"],))
             removed += 1
         elif new != old or new["grant_id"] in reopened or (changes.eins and grant_hits(changes, new)):
-            if index is None:
-                index = resolver.build_org_index(conn, enable_fuzzy=False)
-            batch.append(resolver.resolve_with_options(new, index, args))
+            filed_reason = current_payees.get(new["grant_id"])
+            if filed_reason:
+                result = resolver.resolve_with_options(new, empty_index, args, filed_reason=filed_reason)
+            else:
+                if index is None:
+                    index = resolver.build_org_index(conn, enable_fuzzy=False)
+                result = resolver.resolve_with_options(new, index, args)
+            batch.append(result)
             rescored += 1
             if len(batch) >= args.batch_size:
                 resolver.insert_batch(conn, batch, upsert=True, commit=False)

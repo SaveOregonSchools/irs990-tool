@@ -168,6 +168,7 @@ from typing import Any, Dict, Iterable, Iterator, List, Optional, Sequence, Tupl
 
 from grant_ai_batch_worker import packet_input_sha256
 import grant_review_evidence as review_evidence
+import grant_filed_payees
 from grant_filer_names import org_input_sql
 from risk_source_identity import rotate_risk_source_revision
 
@@ -1238,7 +1239,7 @@ def signature_from_parts(reported_ein: str, name_norm: str, street_norm: str, ci
 
 
 def target_where_for_signatures(args: argparse.Namespace) -> Tuple[str, List[Any]]:
-    clauses: List[str] = []
+    clauses: List[str] = [f"rr.match_status IS NOT '{grant_filed_payees.STATUS}'"]
     params: List[Any] = []
     low = args.low_confidence_threshold
     statuses = [s.strip() for s in (args.statuses or "unresolved,conflicting_ein_match,reported_ein_not_found_name_matched,address_unique,address_narrowed_name_match,fuzzy_probable").split(",") if s.strip()]
@@ -4748,6 +4749,7 @@ def _require_columns(conn: sqlite3.Connection, table_name: str, required: Sequen
 
 def _require_signature_grant_coverage(conn: sqlite3.Connection) -> None:
     """Require a complete signature -> mapping -> rebuilt grant relationship."""
+    grant_filed_payees.verify_clear(conn, RESOLVED_TABLE, mapping=SIG_GRANT_TABLE)
     unmapped_signature = conn.execute(
         f"SELECT s.signature_hash FROM {SIG_TABLE} s "
         f"LEFT JOIN {SIG_GRANT_TABLE} sg ON sg.signature_hash=s.signature_hash "
@@ -7832,6 +7834,9 @@ def create_applied_indexes(
 
 
 def _create_final_view(conn: sqlite3.Connection) -> None:
+    hold_condition = ""
+    if "match_status" in _table_columns(conn, RESOLVED_TABLE):
+        hold_condition = f" AND rr.match_status IS NOT '{grant_filed_payees.STATUS}'"
     conn.execute(f"""
     CREATE VIEW {FINAL_VIEW} AS
     SELECT
@@ -7852,7 +7857,7 @@ def _create_final_view(conn: sqlite3.Connection) -> None:
       END AS final_match_source,
       CASE WHEN aa.selected_ein IS NOT NULL AND aa.selected_ein <> '' THEN aa.ai_confidence ELSE rr.confidence END AS final_confidence
     FROM {RESOLVED_TABLE} rr
-    LEFT JOIN {APPLIED_TABLE} aa ON aa.grant_id = rr.grant_id
+    LEFT JOIN {APPLIED_TABLE} aa ON aa.grant_id = rr.grant_id{hold_condition}
     """)
 
 
@@ -8298,6 +8303,7 @@ def reported_grant_signature(example):
 
 
 def _check_filed_grant_exclusions(conn):
+    grant_filed_payees.verify_clear(conn, RESOLVED_TABLE, applied=APPLIED_TABLE)
     review_evidence.check_visible_exclusions(conn, FINAL_VIEW, reported_grant_signature)
 
 
