@@ -24,6 +24,8 @@ from pathlib import Path
 from typing import Any, Dict, Iterable, Iterator, List, Mapping, Optional, Sequence, Set, Tuple
 from urllib.parse import quote
 
+import grant_recipient_source_reviews as filed_reviews
+
 from risk_source_identity import (
     PortableSourceStamp,
     RiskSourceIdentityError,
@@ -43,6 +45,7 @@ DETERMINISTIC_GRANT_TABLE = "grant_recipient_resolved"
 RAW_GRANT_TABLE = "grants"
 APPLIED_GRANT_TABLE = "grant_recipient_ai_applied"
 ENHANCED_GRANT_SCOREABLE_SOURCES = frozenset({
+    filed_reviews.CONFIRMED,
     "ai_assisted",
     "reported_ein_address_location",
     "reported_ein_identity_lookup",
@@ -618,6 +621,22 @@ def _enhanced_row_artifact_problem(row: sqlite3.Row) -> str:
         expected_confidence = row["__applied_confidence"]
         expected_source = _model_derived_enhanced_source(model)
 
+    if "__filed_grant_id" in row.keys() and row["__filed_grant_id"] is not None:
+        current = (
+            row["__filed_state"] == "current"
+            and row["__filed_reported_ein"] == (row["__base_recipient_reported_ein"] or "")
+            and row["__filed_base_ein"] == (row["__base_resolved_ein"] or "")
+            and row["__filed_base_status"] == (row["__base_match_status"] or "")
+            and row["__filed_applied_ein"] == (row["__applied_selected_ein"] or "")
+            and row["__filed_applied_model"] == (row["__applied_model"] or "")
+        )
+        expected_ein, expected_name, expected_confidence = "", "", 0.0
+        expected_source = filed_reviews.UNRESOLVED if current else filed_reviews.PENDING
+        if current and row["__filed_disposition"] == "confirmed":
+            expected_ein, expected_name = row["__filed_selected_ein"], row["__filed_selected_name"]
+            if not re.fullmatch(r"[0-9]{9}", expected_ein or "") or not _clean(expected_name):
+                return "invalid_filed_recipient_review"
+            expected_confidence, expected_source = 1.0, filed_reviews.CONFIRMED
     if not _artifact_value_matches(row["__enhanced_final_resolved_ein"], expected_ein):
         return "final_resolved_ein_mismatch"
     if not _artifact_value_matches(row["__enhanced_final_resolved_org_name"], expected_name):
@@ -629,7 +648,7 @@ def _enhanced_row_artifact_problem(row: sqlite3.Row) -> str:
     return ""
 
 
-def _enhanced_artifact_projection(enhanced_alias: str = "enhanced") -> str:
+def _enhanced_artifact_projection(enhanced_alias: str = "enhanced", *, reviewed: bool = False) -> str:
     base_columns = (
         "grant_id", "filing_id", "recipient_reported_ein", "recipient_reported_name",
         "cash_amount", "noncash_amount", "total_amount", "purpose", "match_status",
@@ -658,6 +677,10 @@ def _enhanced_artifact_projection(enhanced_alias: str = "enhanced") -> str:
         f"{enhanced_alias}.{column} AS __enhanced_{column}"
         for column in enhanced_columns
     )
+    if reviewed:
+        pieces.extend(f"filed.{column} AS __filed_{column}" for column in (
+            "grant_id", "state", "disposition", "selected_ein", "selected_name", "reported_ein",
+            "base_ein", "base_status", "applied_ein", "applied_model"))
     pieces.append(f"{enhanced_alias}.*")
     return ", ".join(pieces)
 
@@ -926,6 +949,11 @@ def validate_full_source(
             f"grant_id={applied_problem[0]!r}, problem={applied_problem[1]}."
         )
 
+    reviewed = filed_reviews.exists(conn)
+    if reviewed:
+        filed_reviews.verify_materialized(conn)
+    final = filed_reviews.final_values_sql("base", "applied", reviewed)
+    review_join = filed_reviews.review_join("base") if reviewed else ""
     enhanced_artifact_problem = conn.execute(
         f"""SELECT enhanced.grant_id
             FROM {ENHANCED_GRANT_VIEW} AS enhanced
@@ -933,6 +961,7 @@ def validate_full_source(
               ON base.grant_id=enhanced.grant_id
             LEFT JOIN {APPLIED_GRANT_TABLE} AS applied
               ON applied.grant_id=base.grant_id
+            {review_join}
             WHERE CAST(enhanced.grant_id AS TEXT) IS NOT CAST(base.grant_id AS TEXT)
                OR enhanced.filing_id IS NOT base.filing_id
                OR enhanced.recipient_reported_ein IS NOT base.recipient_reported_ein
@@ -943,27 +972,10 @@ def validate_full_source(
                OR enhanced.purpose IS NOT base.purpose
                OR enhanced.match_status IS NOT base.match_status
                OR enhanced.warning_flags IS NOT base.warning_flags
-               OR enhanced.final_resolved_ein IS NOT
-                    CASE WHEN applied.grant_id IS NULL THEN base.resolved_ein
-                         ELSE applied.selected_ein END
-               OR enhanced.final_resolved_org_name IS NOT
-                    CASE WHEN applied.grant_id IS NULL THEN base.resolved_org_name
-                         ELSE applied.selected_name END
-               OR enhanced.final_confidence IS NOT
-                    CASE WHEN applied.grant_id IS NULL THEN base.confidence
-                         ELSE applied.ai_confidence END
-               OR LOWER(TRIM(CAST(enhanced.final_match_source AS TEXT))) IS NOT
-                    CASE
-                      WHEN applied.grant_id IS NULL THEN 'deterministic'
-                      WHEN applied.model='rule:reported_ein_identity_lookup'
-                        THEN 'reported_ein_identity_lookup'
-                      WHEN applied.model='rule:reported_ein_address_location'
-                        THEN 'reported_ein_address_location'
-                      WHEN applied.model='rule:reported_ein_from_filing_unverified'
-                        THEN 'reported_ein_from_filing_unverified'
-                      WHEN applied.model LIKE 'rule:%' THEN 'reported_ein_rule'
-                      ELSE 'ai_assisted'
-                    END
+               OR enhanced.final_resolved_ein IS NOT ({final['ein']})
+               OR enhanced.final_resolved_org_name IS NOT ({final['name']})
+               OR enhanced.final_confidence IS NOT ({final['confidence']})
+               OR LOWER(TRIM(CAST(enhanced.final_match_source AS TEXT))) IS NOT ({final['source']})
             LIMIT 1"""
     ).fetchone()
     if enhanced_artifact_problem is not None:
@@ -1364,6 +1376,8 @@ class NetworkBuilder:
 
     def grant_edges(self) -> Iterator[Tuple[Any, ...]]:
         enhanced = _object_exists(self.source, ENHANCED_GRANT_VIEW)
+        reviewed = enhanced and filed_reviews.exists(self.source)
+        review_join = filed_reviews.review_join("base") if reviewed else ""
         table = ENHANCED_GRANT_VIEW if enhanced else DETERMINISTIC_GRANT_TABLE
         if not _object_exists(self.source, table):
             self._record_status("grants", table, False, "Run resolve_grant_recipients.py first")
@@ -1428,7 +1442,7 @@ class NetworkBuilder:
                 # production. Drive through the indexed raw-grant table, then use
                 # its row ID to reach the resolver row; this keeps one-EIN and
                 # incremental builds from scanning ~24 million resolution rows.
-                projection = _enhanced_artifact_projection("rr") if enhanced else "rr.*"
+                projection = _enhanced_artifact_projection("rr", reviewed=reviewed) if enhanced else "rr.*"
                 artifact_joins = (
                     f"LEFT JOIN {DETERMINISTIC_GRANT_TABLE} AS base ON base.grant_id=rr.grant_id "
                     f"LEFT JOIN {APPLIED_GRANT_TABLE} AS applied ON applied.grant_id=base.grant_id"
@@ -1438,7 +1452,7 @@ class NetworkBuilder:
                   SELECT {projection}
                   FROM {RAW_GRANT_TABLE} AS g{grant_index_hint}
                   JOIN {table} AS rr ON rr.grant_id=g.id
-                  {artifact_joins}
+                  {artifact_joins} {review_join}
                   WHERE g.filing_id IN ({placeholders})
                   ORDER BY g.filing_id,g.id
                 """
@@ -1447,12 +1461,13 @@ class NetworkBuilder:
                 placeholders = ",".join("?" for _ in ids)
                 if enhanced:
                     sql = f"""
-                      SELECT {_enhanced_artifact_projection('rr')}
+                      SELECT {_enhanced_artifact_projection('rr', reviewed=reviewed)}
                       FROM {table} AS rr
                       LEFT JOIN {DETERMINISTIC_GRANT_TABLE} AS base
                         ON base.grant_id=rr.grant_id
                       LEFT JOIN {APPLIED_GRANT_TABLE} AS applied
                         ON applied.grant_id=base.grant_id
+                      {review_join}
                       WHERE rr.filing_id IN ({placeholders})
                       ORDER BY rr.filing_id,rr.grant_id
                     """

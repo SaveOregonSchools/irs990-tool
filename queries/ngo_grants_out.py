@@ -19,6 +19,7 @@
 
 from typing import List, Tuple, Iterable, Optional
 from common import connect_ro, normalize_eins
+from queries import _grant_review_query as review_query
 
 META = {
     "key": "ngo_grants_out",
@@ -225,7 +226,7 @@ JOIN grants_compat_v1 g
 ORDER BY rf.ein, c.tax_year DESC, total_amount DESC, g.recipient_name, g.recipient_ein
 """
 
-_SQL_ENHANCED = """
+_SQL_ENHANCED_TEMPLATE = """
 WITH candidates AS (
   SELECT
     c.ein,
@@ -253,49 +254,7 @@ candidate_grants AS (
    AND rr.filing_id = c.filing_id
 ),
 gsrc AS (
-  SELECT
-    rr.grant_id,
-    rr.filing_id,
-    rr.recipient_reported_ein,
-    rr.recipient_reported_name,
-    rr.recipient_city,
-    rr.recipient_state,
-    rr.recipient_zip,
-    rr.cash_amount,
-    rr.noncash_amount,
-    rr.purpose,
-    CASE WHEN aa.selected_ein IS NOT NULL AND aa.selected_ein <> '' THEN aa.selected_ein ELSE rr.resolved_ein END AS final_resolved_ein,
-    CASE WHEN aa.selected_ein IS NOT NULL AND aa.selected_ein <> '' THEN aa.selected_name ELSE rr.resolved_org_name END AS final_resolved_org_name,
-    CASE
-      WHEN aa.selected_ein IS NOT NULL AND aa.selected_ein <> '' AND aa.model='rule:reported_ein_identity_lookup' THEN 'reported_ein_identity_lookup'
-      WHEN aa.selected_ein IS NOT NULL AND aa.selected_ein <> '' AND aa.model='rule:reported_ein_address_location' THEN 'reported_ein_address_location'
-      WHEN aa.selected_ein IS NOT NULL AND aa.selected_ein <> '' AND aa.model='rule:reported_ein_from_filing_unverified' THEN 'reported_ein_from_filing_unverified'
-      WHEN aa.selected_ein IS NOT NULL AND aa.selected_ein <> '' AND aa.model LIKE 'rule:reported_ein%' THEN 'reported_ein_rule'
-      WHEN aa.selected_ein IS NOT NULL AND aa.selected_ein <> '' AND aa.model LIKE 'rule:%' THEN 'deterministic_rule'
-      WHEN aa.selected_ein IS NOT NULL AND aa.selected_ein <> '' THEN 'ai_adjudicated'
-      ELSE 'deterministic'
-    END AS final_match_source,
-    CASE WHEN aa.selected_ein IS NOT NULL AND aa.selected_ein <> '' THEN aa.ai_confidence ELSE rr.confidence END AS final_confidence,
-    rr.match_status,
-    rr.match_method,
-    rr.confidence AS deterministic_confidence,
-    rr.name_score,
-    rr.address_score,
-    rr.warning_flags,
-    aa.model AS ai_model,
-    d.decision AS ai_decision,
-    d.selected_candidate_id AS ai_selected_candidate_id,
-    d.confidence AS ai_confidence,
-    d.reason_codes_json AS ai_reason_codes,
-    d.explanation AS ai_explanation,
-    d.needs_human_review AS ai_needs_human_review,
-    d.auto_accept AS ai_auto_accept,
-    d.validation_status AS ai_validation_status,
-    d.validation_error AS ai_validation_error
-  FROM grant_recipient_resolved rr
-  JOIN candidate_grants cg ON cg.grant_id = rr.grant_id
-  LEFT JOIN grant_recipient_ai_applied aa ON aa.grant_id = rr.grant_id
-  LEFT JOIN grant_recipient_ai_decision d ON d.signature_hash = aa.signature_hash
+{grant_source}
 )
 SELECT
   rf.ein              AS filer_ein,
@@ -371,6 +330,8 @@ LEFT JOIN grants g ON g.id = gsrc.grant_id
 ORDER BY rf.ein, c.tax_year DESC, total_amount DESC, recipient_name, recipient_ein
 """
 
+
+_SQL_ENHANCED = _SQL_ENHANCED_TEMPLATE.replace("{grant_source}", review_query.projection(paid=True))
 
 def _parse_eins(form) -> List[str]:
     text = (form or {}).get("ein_list", "")
@@ -450,6 +411,9 @@ def _query(return_all: bool, use_resolved: bool, eins: List[str], state: Optiona
     conn = connect_ro()
     if use_resolved:
         _ensure_enhanced_objects(conn)
+    enhanced = _SQL_ENHANCED
+    if use_resolved and review_query.exists(conn):
+        enhanced = _SQL_ENHANCED_TEMPLATE.replace("{grant_source}", review_query.projection(paid=True, reviewed=True))
     rows: List[Tuple] = []
 
     def _run_one(ein_subset: Optional[List[str]]):
@@ -460,7 +424,7 @@ def _query(return_all: bool, use_resolved: bool, eins: List[str], state: Optiona
             min_year,
             max_year,
         )
-        template = _SQL_ENHANCED if use_resolved else _SQL_BASE
+        template = enhanced if use_resolved else _SQL_BASE
         sql = template.format(where_clause=("\n" + where_clause if where_clause else ""))
         cur = conn.execute(sql, params)
         return cur.fetchall()

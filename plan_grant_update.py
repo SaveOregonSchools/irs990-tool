@@ -15,6 +15,7 @@ import common
 from grant_filer_names import TABLE as FILER_NAMES, matching_names
 from grant_candidate_reuse import LookupChanges, add_identity
 import grant_ai_assist_v1 as enhanced
+import grant_review_evidence as evidence
 import rebuild_irs990_slim_clean as loader
 import resolve_grant_recipients as resolver
 from grant_resolver_updates import TABLE as RESOLVER_CHECKPOINT, grant_hits
@@ -186,11 +187,20 @@ def plan(conn, xml_dirs=(), bmf_before=None, bmf_after=None, *, staged_filings_d
 
     # Check every previously resolved status, including strong matches. A new
     # identity can destroy uniqueness. The guided first pass has fuzzy disabled.
-    old_grants = 0
+    tables = {r[0] for r in conn.execute("SELECT name FROM main.sqlite_schema WHERE type='table'")}
+    policy_grants = set()
+    if RESOLVER_CHECKPOINT in tables and resolver.RESOLVED_TABLE in tables:
+        checkpoint = conn.execute(f"SELECT policy FROM main.{RESOLVER_CHECKPOINT} WHERE id=1").fetchone()
+        if checkpoint and json.loads(checkpoint[0])[0] in ("nonfuzzy_v1", "nonfuzzy_v2_filed_names"):
+            policy_grants.update(r[0] for r in conn.execute(f"""SELECT grant_id FROM main.{resolver.RESOLVED_TABLE}
+                WHERE match_status IN ('conflicting_ein_match','possible_bad_ein_corrected')"""))
+            if evidence.FIRST_PASS_HISTORY in tables:
+                policy_grants.update(r[0] for r in conn.execute(f"SELECT DISTINCT grant_id FROM main.{evidence.FIRST_PASS_HISTORY}"))
+    old_grants = len(policy_grants)
     if first.eins or canonical_filings:
-        sql = f"SELECT g.filing_id,{resolver.RECIPIENT_LOOKUP_COLUMNS} FROM main.grants g"
+        sql = f"SELECT g.id AS grant_id,g.filing_id,{resolver.RECIPIENT_LOOKUP_COLUMNS} FROM main.grants g"
         for row in conn.execute(sql):
-            if row["filing_id"] in canonical_filings or grant_hits(first, row):
+            if row["grant_id"] not in policy_grants and (row["filing_id"] in canonical_filings or grant_hits(first, row)):
                 old_grants += 1
 
     counts = Counter()
@@ -209,7 +219,7 @@ def plan(conn, xml_dirs=(), bmf_before=None, bmf_after=None, *, staged_filings_d
                 if decision is not None:
                     counts["rule_decisions" if (decision[0] or "").startswith("rule:") else "nonrule_decisions"] += 1
     return {"xml": xml, "new_grant_rows": new_grants, "bmf_regions": bmf, "historical_filed_name_changes": filed_names,
-            "historical_first_pass_grants_to_check": old_grants,
+            "prior_policy_grants_to_recheck": len(policy_grants), "historical_first_pass_grants_to_check": old_grants,
             "existing_signatures_with_changed_identity_keys": counts["signatures"],
             "previously_empty_among_these": counts["previously_empty"],
             "rule_decisions_among_these": counts["rule_decisions"],

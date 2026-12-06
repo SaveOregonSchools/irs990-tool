@@ -65,6 +65,8 @@ from typing import Dict, Iterable, Iterator, List, Optional, Sequence, Tuple
 
 from risk_source_identity import rotate_risk_source_revision
 from grant_filer_names import org_input_sql
+import grant_identity_conflicts as filed_conflicts
+import grant_filing_disclosures as disclosures
 
 DEFAULT_DB = str(Path(__file__).resolve().parent / "db" / "irs990.db")
 RESOLVED_TABLE = "grant_recipient_resolved"
@@ -99,6 +101,8 @@ class OrgCandidate:
     filing_id: str
     name_norm: str
     address_norm: str
+    filed_verified: bool = False
+    subsection: Optional[int] = None
 
 @dataclass
 class MatchResult:
@@ -277,6 +281,9 @@ class OrgIndex:
     def __init__(self, *, enable_fuzzy: bool = True) -> None:
         self.enable_fuzzy = enable_fuzzy
         self.by_ein: Dict[str, OrgCandidate] = {}
+        self.filed_by_ein: Dict[str, List[OrgCandidate]] = defaultdict(list)
+        self.comparisons = {}
+        self.disclosure_names = lambda filing: {}
         self.by_name_zip: Dict[Tuple[str, str], List[OrgCandidate]] = defaultdict(list)
         self.by_name_state: Dict[Tuple[str, str], List[OrgCandidate]] = defaultdict(list)
         self.by_name_city_state: Dict[Tuple[str, str, str], List[OrgCandidate]] = defaultdict(list)
@@ -292,6 +299,8 @@ class OrgIndex:
     def add(self, cand: OrgCandidate) -> None:
         if not cand.ein or not cand.name_norm:
             return
+        if cand.filed_verified:
+            self.filed_by_ein[cand.ein].append(cand)
 
         # Keep latest/best candidate for direct EIN lookup.
         old = self.by_ein.get(cand.ein)
@@ -329,7 +338,7 @@ def iter_org_candidates(conn: sqlite3.Connection) -> Iterator[OrgCandidate]:
     index keeps the latest row for direct EIN matching but keeps aliases for
     name/address matching.
     """
-    for r in conn.execute(org_input_sql(conn)):
+    for r in conn.execute(org_input_sql(conn, include_facts=True)):
         ein = digits9(r["ein"])
         name = clean_text(r["org_name"])
         if not ein or not name:
@@ -346,6 +355,7 @@ def iter_org_candidates(conn: sqlite3.Connection) -> Iterator[OrgCandidate]:
             filing_id=clean_text(r["filing_id"]),
             name_norm=normalize_name(name),
             address_norm=normalize_address(r["us_address_line1"]),
+            filed_verified=bool(r["verified_filer"]), subsection=r["filed_subsection"],
         )
         # Also index DBA as an alias if present.
         dba = clean_text(r["dba_name"])
@@ -362,11 +372,20 @@ def iter_org_candidates(conn: sqlite3.Connection) -> Iterator[OrgCandidate]:
                 filing_id=clean_text(r["filing_id"]),
                 name_norm=normalize_name(dba),
                 address_norm=normalize_address(r["us_address_line1"]),
+                filed_verified=bool(r["verified_filer"]), subsection=r["filed_subsection"],
             )
+
+
+def comparison_key(row):
+    return (digits9(row["recipient_ein"]), normalize_name(join_name(row["business_name_line1_txt"], row["business_name_line2_txt"])),
+            normalize_address(row["recipient_address1"]), clean_text(row["recipient_city"]).upper(),
+            clean_text(row["recipient_state"]).upper(), zip5(row["recipient_zip"]))
 
 
 def build_org_index(conn: sqlite3.Connection, progress_every: int = 250_000, *, enable_fuzzy: bool = True) -> OrgIndex:
     idx = OrgIndex(enable_fuzzy=enable_fuzzy)
+    idx.comparisons = filed_conflicts.read_comparisons(conn)
+    idx.disclosure_names = disclosures.reader(conn, normalize_name)
     count = 0
     for cand in iter_org_candidates(conn):
         idx.add(cand)
@@ -387,7 +406,7 @@ RECIPIENT_LOOKUP_COLUMNS = """
       COALESCE(g.us_address_line1_txt, g.foreign_address_line1_txt) AS recipient_address1"""
 
 
-def grant_sql(only_unresolved: bool, min_grant_id: Optional[int], max_grant_id: Optional[int]) -> Tuple[str, List[object]]:
+def grant_sql(only_unresolved: bool, min_grant_id: Optional[int], max_grant_id: Optional[int], *, filed_context=False) -> Tuple[str, List[object]]:
     clauses = []
     params: List[object] = []
     if only_unresolved:
@@ -410,7 +429,7 @@ def grant_sql(only_unresolved: bool, min_grant_id: Optional[int], max_grant_id: 
       {RECIPIENT_LOOKUP_COLUMNS},
       g.cash_grant_amt,
       g.non_cash_assistance_amt,
-      g.purpose_of_grant_txt
+      g.purpose_of_grant_txt{", g.ircsection_desc, rf.tax_year AS filed_tax_year" if filed_context else ""}
     FROM grants g
     LEFT JOIN returns rf ON rf.filing_id = g.filing_id
     LEFT JOIN canonical_by_ein_year c ON c.filing_id = g.filing_id
@@ -588,22 +607,29 @@ def resolve_one(row: sqlite3.Row, idx: OrgIndex, enable_fuzzy: bool, fuzzy_thres
                 status = "fuzzy_probable"
                 break
 
-    # Step 4: If reported EIN looked wrong but name/address found another EIN, flag as corrected.
-    if cand is not None and reported_ein and cand.ein != reported_ein:
-        if reported_ein_cand is not None:
-            reported_score = ratio(name_norm, reported_ein_cand.name_norm) if name_norm else 0.0
-            if reported_score < bad_ein_name_threshold:
-                status = "possible_bad_ein_corrected"
-                warnings.append(f"reported_ein_points_to={reported_ein_cand.org_name}")
-            else:
-                status = "conflicting_ein_match"
-                warnings.append("reported_ein_and_name_match_different_known_eins")
+    comparison = None
+    if reported_ein_cand is not None and not filed_reason:
+        comparison = filed_conflicts.choose_competing(idx, reported_ein, cand, row, name_norm, addr_norm, city, state, z5)
+    if comparison:
+        cand, method, rivals = comparison
+        if cand is None:
+            warnings.extend(("reported_ein_and_name_match_different_known_eins", filed_conflicts.HOLD))
+            warnings.extend(f"competing_ein={ein}" for ein in sorted(rivals))
         else:
-            status = "reported_ein_not_found_name_matched"
+            status = "ein_exact" if cand.ein == reported_ein else "name_address_high_confidence"
+            confidence, nscore, ascore = 0.99, ratio(name_norm, cand.name_norm), ratio(addr_norm, cand.address_norm)
+            warnings = [f"compared_filed_ein={ein}" for ein in sorted(rivals)]
+    elif cand is not None and reported_ein and cand.ein != reported_ein:
+        status = "reported_ein_not_found_name_matched"
+    elif cand is None and reported_ein_cand is not None and not filed_reason:
+        cand = filed_conflicts.known_filed_recipient(idx, reported_ein, row, name_norm, addr_norm, city, state, z5)
+        if cand is not None:
+            method, status, confidence = "reported_ein_filed_name_and_address", "ein_exact", 0.99
+            nscore, ascore, warnings = ratio(name_norm, cand.name_norm), ratio(addr_norm, cand.address_norm), []
 
     if cand is None:
         method = filed_reason or method or "none"
-        status = grant_filed_payees.STATUS if filed_reason else "unresolved"
+        status = grant_filed_payees.STATUS if filed_reason else ("conflicting_ein_match" if method == filed_conflicts.HOLD else "unresolved")
         if filed_reason:
             warnings.append(filed_reason)
         confidence = 0.0
@@ -663,7 +689,11 @@ def result_to_tuple(r: MatchResult) -> Tuple[object, ...]:
     return tuple(getattr(r, f) for f in FIELDNAMES)
 
 
+FILED_CONFLICT_INDEX = f"""CREATE INDEX IF NOT EXISTS idx_grr_filed_conflict ON {RESOLVED_TABLE}(grant_id)
+    WHERE match_method IN {filed_conflicts.MATCHED_SQL}"""
+
 RESOLVED_INDEXES = [
+    FILED_CONFLICT_INDEX,
     f"CREATE INDEX IF NOT EXISTS idx_grr_resolved_ein ON {RESOLVED_TABLE}(resolved_ein)",
     f"CREATE INDEX IF NOT EXISTS idx_grr_reported_ein ON {RESOLVED_TABLE}(recipient_reported_ein)",
     f"CREATE INDEX IF NOT EXISTS idx_grr_status ON {RESOLVED_TABLE}(match_status)",
@@ -674,6 +704,7 @@ RESOLVED_INDEXES = [
 
 def drop_resolved_indexes(conn: sqlite3.Connection) -> None:
     for name in (
+        "idx_grr_filed_conflict",
         "idx_grr_resolved_ein",
         "idx_grr_reported_ein",
         "idx_grr_status",
@@ -773,7 +804,8 @@ def process(conn: sqlite3.Connection, idx: OrgIndex, args: argparse.Namespace) -
     only_unresolved = (not args.full_refresh) and (not args.dry_run)
     bulk_insert_mode = (not args.dry_run) and args.full_refresh
     held, _ = grant_filed_payees.snapshot(conn)
-    sql, params = grant_sql(only_unresolved, args.min_grant_id, args.max_grant_id)
+    has_class = any(r[1] == "ircsection_desc" for r in conn.execute("PRAGMA table_info(grants)"))
+    sql, params = grant_sql(only_unresolved, args.min_grant_id, args.max_grant_id, filed_context=has_class)
     cur = conn.execute(sql, params)
 
     counts: Counter = Counter()

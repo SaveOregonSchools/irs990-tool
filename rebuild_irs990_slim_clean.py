@@ -1491,12 +1491,13 @@ def filer_matching_names(root, first_line):
 
     second_line = first_text_paths(root, [p.replace("Line1", "Line2") for p in HEADER_PATHS["org_name"]])
     alias = None
-    for path in ("/Return/ReturnHeader/Filer/DoingBusinessAsNm", "/Return/ReturnHeader/Filer/DBANm"):
-        for node in find_nodes_path_local(root, path):
-            alias = joined(rel_first_text(node, ["BusinessNameLine1Txt"]), rel_first_text(node, ["BusinessNameLine2Txt"]))
-            alias = alias or norm_text(node.text)
-            if alias:
-                break
+    for owner in grant_filer_names.filer_name_owners(root):
+        for node in owner:
+            if local(node.tag) in grant_filer_names.DBA_TAGS:
+                alias = joined(rel_first_text(node, ["BusinessNameLine1Txt","BusinessNameLine1"]),
+                               rel_first_text(node, ["BusinessNameLine2Txt","BusinessNameLine2"])) or norm_text(node.text)
+                if alias:
+                    break
         if alias:
             break
     legal = joined(first_line, second_line)
@@ -1530,6 +1531,7 @@ def header_extract(root: ET.Element, p: Path) -> Optional[Dict[str, Any]]:
         'org_name': org_name,
         'dba_name': first_text_paths(root, HEADER_PATHS["dba_name"]),
         'grant_matching_names': filer_matching_names(root, org_name),
+        'grant_filed_subsection': grant_filer_names.filed_subsection(root),
         'in_care_of_name': first_text_paths(root, HEADER_PATHS["incareof"]),
         'us_address_line1': first_text_paths(root, HEADER_PATHS["us1"]),
         'us_address_line2': first_text_paths(root, HEADER_PATHS["us2"]),
@@ -1591,12 +1593,16 @@ def extract_paid_grants(groups: Sequence[ET.Element], hdr: Mapping[str, Any]) ->
 def extract_file(file_path: str) -> Dict[str, Any]:
     p = Path(file_path)
     try:
-        root = ET.parse(str(p)).getroot()
+        data = p.read_bytes()
+        digest = hashlib.sha256(data).hexdigest()
+        root = ET.fromstring(data)
+        del data
     except Exception as e:
         return {'error': f'parse_error:{p}: {e}'}
     hdr = header_extract(root, p)
     if hdr is None:
         return {'error': f'missing_required_header:{p}'}
+    hdr['grant_xml_sha256'] = digest
 
     filing_id = hdr['filing_id']
     fns = form_nodes(root)
@@ -1699,6 +1705,7 @@ def extract_file(file_path: str) -> Dict[str, Any]:
     }
 
     grants = extract_paid_grants(find_groups(root, GROUP_TAGS['grants']), hdr)
+    hdr['grant_filed_disclosures'] = grant_filer_names.disclosures.extract(root) if grants else None
 
     contractors = []
     for c in find_groups(root, GROUP_TAGS['contractors']):

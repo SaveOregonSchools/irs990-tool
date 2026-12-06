@@ -9,6 +9,7 @@ from pathlib import Path
 
 import grant_ai_assist_v1 as ai
 import grant_review_evidence as evidence
+import grant_recipient_source_reviews as filed_reviews
 
 
 FIELDS = ("signature_hash", "grant_id", "filing_id", "grant_amount", "filed_recipient_name",
@@ -37,7 +38,9 @@ def collect(conn, writer):
         reported = ai.digits9(raw)
         previous = ai.digits9(prior)
         current = ai.digits9(current)
-        if not reported or not current or reported == current:
+        if not reported or reported == current or source == filed_reviews.CONFIRMED:
+            continue
+        if not current and source not in (filed_reviews.UNRESOLVED, filed_reviews.PENDING):
             continue
         if reported != previous or reported != ai.digits9(previous_raw):
             continue

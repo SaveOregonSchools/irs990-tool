@@ -170,6 +170,7 @@ from typing import Any, Dict, Iterable, Iterator, List, Optional, Sequence, Tupl
 
 from grant_ai_batch_worker import packet_input_sha256
 import grant_review_evidence as review_evidence
+import grant_recipient_source_reviews as filed_reviews
 import grant_filed_payees
 from grant_filer_names import org_input_sql
 from risk_source_identity import rotate_risk_source_revision
@@ -2697,6 +2698,17 @@ def iter_signatures_for_adjudication(conn: sqlite3.Connection, args: argparse.Na
     params: List[Any] = []
     if not args.regenerate:
         clauses.append(f"NOT EXISTS (SELECT 1 FROM {DECISION_TABLE} d WHERE d.signature_hash = s.signature_hash)")
+    if filed_reviews.exists(conn):
+        current = filed_reviews.current_sql("r", "a", "f")
+        clauses.append(f"""s.signature_hash NOT IN (
+            SELECT DISTINCT f0.signature_hash FROM main.{filed_reviews.TABLE} f0
+            WHERE f0.disposition='confirmed' AND f0.state='current'
+            AND NOT EXISTS (SELECT 1 FROM {SIG_GRANT_TABLE} sg
+                LEFT JOIN main.{RESOLVED_TABLE} r ON r.grant_id=sg.grant_id
+                LEFT JOIN main.{APPLIED_TABLE} a ON a.grant_id=sg.grant_id
+                LEFT JOIN main.{filed_reviews.TABLE} f ON f.grant_id=sg.grant_id AND f.filing_id=r.filing_id AND f.signature_hash=sg.signature_hash
+                WHERE sg.signature_hash=f0.signature_hash AND
+                (f.grant_id IS NULL OR r.grant_id IS NULL OR f.disposition<>'confirmed' OR NOT {current})))""")
     if getattr(args, "review_holds_csv", None):
         conn.execute("CREATE TEMP TABLE IF NOT EXISTS archive_review_hold (signature_hash TEXT PRIMARY KEY) WITHOUT ROWID")
         conn.execute("DELETE FROM temp.archive_review_hold")
@@ -3054,6 +3066,11 @@ def reported_ein_candidate_has_address_location_support(
     return reported_match and (exact_address or address_score >= min_address_score) and (zip_match or city_state_match)
 
 
+def needs_filed_identity_evidence(row):
+    flags = row["first_pass_warning_flags"] if "first_pass_warning_flags" in row.keys() else ""
+    return "filed_identity_conflict" in clean_text(flags).lower().split(";")
+
+
 def reported_ein_shortcut_decision_row(
     conn: sqlite3.Connection,
     sig: sqlite3.Row,
@@ -3070,6 +3087,8 @@ def reported_ein_shortcut_decision_row(
     either the recipient name is blank/placeholder or has at least weak agreement
     with the identity name. The threshold is configurable for future tuning.
     """
+    if needs_filed_identity_evidence(sig):
+        return None, "needs_filed_identity_evidence"
     reported_ein_raw = clean_text(sig["reported_ein"] if "reported_ein" in sig.keys() else "")
     validity = reported_ein_validity_reason(reported_ein_raw)
     reported_ein = usable_reported_ein(reported_ein_raw)
@@ -3311,6 +3330,8 @@ def nonadjudicable_recipient_decision_row(
 ) -> Tuple[Optional[Tuple[Any, ...]], str]:
     """Create a no-AI decision for attachment/list/placeholder recipient rows."""
     recip_name = clean_text(sig["recipient_name"] if "recipient_name" in sig.keys() else "")
+    if needs_filed_identity_evidence(sig):
+        return None, "needs_filed_identity_evidence"
     reported_raw = clean_text(sig["reported_ein"] if "reported_ein" in sig.keys() else "")
     reported_validity = reported_ein_validity_reason(reported_raw)
     shortcut_reason = f"nonadjudicable_recipient_{reason}"
@@ -7549,6 +7570,8 @@ def iter_candidate_rule_best_rows(conn: sqlite3.Connection, args: argparse.Names
 
 
 def classify_candidate_rule(row: sqlite3.Row, args: argparse.Namespace) -> Tuple[str, str, float]:
+    if needs_filed_identity_evidence(row):
+        return "", "needs_filed_identity_evidence", 0.0
     recip_name = clean_text(row["recipient_name"])
     nonadj = recipient_name_nonadjudicable_reason(recip_name)
     if nonadj and not getattr(args, "include_nonadjudicable_placeholders", False):
@@ -7928,6 +7951,9 @@ def _create_final_view(conn: sqlite3.Connection) -> None:
     hold_condition = ""
     if "match_status" in _table_columns(conn, RESOLVED_TABLE):
         hold_condition = f" AND rr.match_status IS NOT '{grant_filed_payees.STATUS}'"
+    reviewed = filed_reviews.exists(conn)
+    final = filed_reviews.final_values_sql("rr", "aa", reviewed)
+    review_join = filed_reviews.review_join("rr") if reviewed else ""
     conn.execute(f"""
     CREATE VIEW {FINAL_VIEW} AS
     SELECT
@@ -7936,19 +7962,13 @@ def _create_final_view(conn: sqlite3.Connection) -> None:
       aa.selected_name AS ai_resolved_name,
       aa.ai_confidence AS ai_confidence,
       aa.ai_decision AS ai_decision,
-      CASE WHEN aa.selected_ein IS NOT NULL AND aa.selected_ein <> '' THEN aa.selected_ein ELSE rr.resolved_ein END AS final_resolved_ein,
-      CASE WHEN aa.selected_ein IS NOT NULL AND aa.selected_ein <> '' THEN aa.selected_name ELSE rr.resolved_org_name END AS final_resolved_org_name,
-      CASE
-        WHEN aa.selected_ein IS NOT NULL AND aa.selected_ein <> '' AND aa.model='rule:reported_ein_identity_lookup' THEN 'reported_ein_identity_lookup'
-        WHEN aa.selected_ein IS NOT NULL AND aa.selected_ein <> '' AND aa.model='rule:reported_ein_address_location' THEN 'reported_ein_address_location'
-        WHEN aa.selected_ein IS NOT NULL AND aa.selected_ein <> '' AND aa.model='rule:reported_ein_from_filing_unverified' THEN 'reported_ein_from_filing_unverified'
-        WHEN aa.selected_ein IS NOT NULL AND aa.selected_ein <> '' AND aa.model LIKE 'rule:%' THEN 'reported_ein_rule'
-        WHEN aa.selected_ein IS NOT NULL AND aa.selected_ein <> '' THEN 'ai_assisted'
-        ELSE 'deterministic'
-      END AS final_match_source,
-      CASE WHEN aa.selected_ein IS NOT NULL AND aa.selected_ein <> '' THEN aa.ai_confidence ELSE rr.confidence END AS final_confidence
+      {final['ein']} AS final_resolved_ein,
+      {final['name']} AS final_resolved_org_name,
+      {final['source']} AS final_match_source,
+      {final['confidence']} AS final_confidence
     FROM {RESOLVED_TABLE} rr
     LEFT JOIN {APPLIED_TABLE} aa ON aa.grant_id = rr.grant_id{hold_condition}
+    {review_join}
     """)
 
 
@@ -8294,8 +8314,12 @@ def _drop_stale_applied_staging(conn: sqlite3.Connection) -> None:
     conn.commit()
 
 
-def _applied_source_sql(min_confidence: Optional[float]) -> Tuple[str, List[Any]]:
+def _applied_source_sql(min_confidence: Optional[float], *, conn=None) -> Tuple[str, List[Any]]:
     where = "WHERE d.auto_accept=1 AND d.validation_status='ok' AND d.selected_ein IS NOT NULL AND d.selected_ein <> ''"
+    if conn is not None and any(r[1] == "match_method" for r in conn.execute("PRAGMA main.table_info(grant_recipient_resolved)")):
+        where += """ AND (d.model NOT LIKE 'rule:%' OR NOT EXISTS (
+            SELECT 1 FROM main.grant_recipient_resolved r WHERE r.grant_id=sg.grant_id
+            AND r.match_method='filed_identity_conflict'))"""
     params: List[Any] = []
     if min_confidence is not None:
         where += " AND d.confidence >= ?"
@@ -8468,7 +8492,7 @@ def cmd_apply_decisions(args: argparse.Namespace) -> None:
     try:
         _require_apply_decision_readiness(conn)
         _hold_excluded_selections(conn)
-        source_sql, params = _applied_source_sql(min_confidence)
+        source_sql, params = _applied_source_sql(min_confidence, conn=conn)
         print(
             "Full refresh: building and indexing a hidden applied-match table before atomic cutover...",
             flush=True,

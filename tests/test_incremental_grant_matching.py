@@ -712,7 +712,11 @@ def test_filed_second_name_line_and_explicit_alias_survive_import_and_legacy_che
     resolver.main(["--db", str(prior), "--full-refresh", "--track-updates"])
     with closing(sqlite3.connect(prior)) as c:
         version, thresholds = json.loads(c.execute(f"SELECT policy FROM {grant_resolver_updates.TABLE}").fetchone()[0])
-        c.execute(f"UPDATE {grant_resolver_updates.TABLE} SET policy=?", (json.dumps(["nonfuzzy_v1",thresholds]),))
+        # Construct the authentic v1 certificate, including its historical identity and grant column layouts.
+        ids = grant_resolver_updates.identities_sql(c, legacy_names=True, with_facts=False)
+        c.execute(f"UPDATE {grant_resolver_updates.TABLE} SET policy=?,identities=?,grants=?",
+                  (json.dumps(["nonfuzzy_v1",thresholds]), grant_resolver_updates.fingerprint(c, ids),
+                   grant_resolver_updates.fingerprint(c, grant_resolver_updates.grant_inputs(c, with_facts=False))))
         assert c.execute("SELECT resolved_ein FROM grant_recipient_resolved WHERE grant_id=20").fetchone()[0] == "123456780"
         # A certified stage may learn additional filed names after its original resolver pass.
         grant_filer_names.create_schema(c)

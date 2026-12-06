@@ -262,9 +262,20 @@ def verify_example(conn, proof, original, current, selected_ein):
 def check_visible_exclusions(conn, final_view, signature_for_example):
     if not exists(conn, EXCLUSIONS):
         return
+    from grant_recipient_source_reviews import CONFIRMED, TABLE as review_table, exists as has_reviews
+    reviewed = has_reviews(conn)
+    # A new documentary decision can supersede one flawed filing alias for one grant.
+    # Require the original exclusion and its evidence to agree byte for byte.
+    exception = (f""" AND NOT EXISTS (SELECT 1 FROM main.{review_table} r
+        WHERE r.grant_id=v.grant_id AND r.filing_id=v.filing_id AND r.state='current'
+        AND r.signature_hash=x.signature_hash AND r.selected_ein=x.ein AND v.final_match_source='{CONFIRMED}'
+        AND json_extract(r.record_json,'$.superseded_exclusion.ein')=x.ein
+        AND json_extract(r.record_json,'$.superseded_exclusion.reason')=x.reason
+        AND json_extract(r.record_json,'$.superseded_exclusion.evidence_json')=x.evidence_json
+        AND json_extract(x.evidence_json,'$.kind')='conflicting_filing_alias')""" if reviewed else "")
     bad = conn.execute(f"""SELECT x.signature_hash,x.ein,m.grant_id FROM main.{EXCLUSIONS} x
         CROSS JOIN grant_work.grant_recipient_signature_grant m ON m.signature_hash=x.signature_hash
-        CROSS JOIN main.{final_view} v ON v.grant_id=m.grant_id WHERE v.final_resolved_ein=x.ein LIMIT 1""").fetchone()
+        CROSS JOIN main.{final_view} v ON v.grant_id=m.grant_id WHERE v.final_resolved_ein=x.ein {exception} LIMIT 1""").fetchone()
     if bad:
         raise ValueError(f"Filed evidence excludes EIN {bad[1]} for grant {bad[2]} in {bad[0]}.")
     # A first-pass match can remove a grant from the second-pass queue entirely.
@@ -277,5 +288,10 @@ def check_visible_exclusions(conn, final_view, signature_for_example):
             raw = conn.execute(RAW_QUERY, (row[0],)).fetchone()
             if raw is None:
                 raise ValueError(f"Missing source grant {row[0]} while checking excluded EIN {ein}.")
-            if signature_for_example(displayed_example(raw)) in keys:
+            signature = signature_for_example(displayed_example(raw))
+            if signature in keys:
+                if reviewed and not conn.execute(f"""SELECT 1 FROM main.{EXCLUSIONS} x
+                    JOIN main.{final_view} v ON v.grant_id=? WHERE x.signature_hash=? AND x.ein=?
+                    {exception}""", (row[0], signature, ein)).fetchone():
+                    continue
                 raise ValueError(f"Filed evidence excludes first-pass EIN {ein} for grant {row[0]}.")

@@ -17,6 +17,7 @@ import common
 from audit_grant_review_archive import archives
 from data_import import GUIDED_CANDIDATE_RULES
 import grant_ai_assist_v1 as ai
+import grant_recipient_source_reviews as filed_reviews
 from plan_grant_update import file_digest
 
 
@@ -33,6 +34,8 @@ def arguments(argv):
     p.add_argument("--prior-review-audit", type=Path, help="Previous applied decision-migration CSV for rechecking quarantines")
     p.add_argument("--payee-evidence", type=Path, default=argparse.SUPPRESS, help="Reviewed historical paid-grant XML evidence database")
     p.add_argument("--payee-xml-root", type=Path, default=argparse.SUPPRESS, help="Root of the retained XML for --payee-evidence (default: IRS_XML_ROOT)")
+    p.add_argument("--filed-recipient-reviews", type=Path, default=argparse.SUPPRESS, help="Grant-level documentary review records in JSONL format")
+    p.add_argument("--filed-review-xml-root", type=Path, default=argparse.SUPPRESS, help="Original XML directory for documentary reviews (default: IRS_XML_ROOT)")
     p.add_argument("--bootstrap", action="store_true", help="Certify a first release using complete resolver and candidate passes")
     p.add_argument("--ai", action="store_true", help="Run Ollama on the eligible undecided queue after deterministic application")
     p.add_argument("--ai-include-backlog", action="store_true", default=argparse.SUPPRESS,
@@ -51,6 +54,9 @@ def arguments(argv):
         setattr(args, key, getattr(args, key).expanduser().resolve())
     if args.prior_review_audit:
         args.prior_review_audit = args.prior_review_audit.expanduser().resolve(strict=True)
+    for key in ("filed_recipient_reviews", "filed_review_xml_root"):
+        if hasattr(args, key):
+            setattr(args, key, getattr(args, key).expanduser().resolve(strict=True))
     if hasattr(args, "payee_evidence"):
         args.payee_evidence = args.payee_evidence.expanduser().resolve(strict=True)
         root = getattr(args, "payee_xml_root", None) or common.configured_xml_root()
@@ -103,6 +109,11 @@ def commands(a):
         return [sys.executable, str(ROOT / "grant_ai_assist_v1.py"), task, *db_args, *map(str, flags)]
     resolver = ["--full-refresh", "--track-updates"] if a.bootstrap else ["--update-from", str(a.prior_db)]
     candidates = ["--stable-order"] if a.bootstrap else ["--reuse-work-db", str(a.prior_work_db)]
+    root = getattr(a, "filed_review_xml_root", None) or getattr(a, "payee_xml_root", None) or common.configured_xml_root()
+    if root and Path(root).is_dir():
+        yield "filer_identities", [sys.executable, str(ROOT / "stage_grant_update.py"), "read-filer-identities",
+                *db_args, "--prior-db", str(a.prior_db), "--prior-work-db", str(a.prior_work_db),
+                "--filed-review-xml-root", str(root), "--min-free-gib", str(a.min_free_gib), "--execute"]
     if getattr(a, "payee_evidence", None):
         yield "filed_payees", [sys.executable, str(ROOT / "backfill_grant_payees.py"), "--db", main,
                 "--prior-db", str(a.prior_db), "--evidence-db", str(a.payee_evidence), "--xml-root", str(a.payee_xml_root),
@@ -124,6 +135,16 @@ def commands(a):
                "--prior-db", str(a.prior_db), "--archive-root", str(a.archive_root), "--csv", str(archive_report),
                "--min-total-amount", str(a.ai_min_total_amount), "--replace-report"]
     yield "archive", archive + (["--prior-review-audit", str(a.prior_review_audit)] if a.prior_review_audit else [])
+    review_command = None
+    if getattr(a, "filed_recipient_reviews", None) or contains_filed_reviews(a.prior_db) or contains_filed_reviews(a.db):
+        review_command = [sys.executable, str(ROOT / "stage_grant_update.py"), "review-filed-recipients", *db_args,
+                          "--prior-db", str(a.prior_db), "--prior-work-db", str(a.prior_work_db),
+                          "--min-free-gib", str(a.min_free_gib), "--execute"]
+        if getattr(a, "filed_recipient_reviews", None):
+            review_command.extend(["--filed-recipient-reviews", str(a.filed_recipient_reviews)])
+        if getattr(a, "filed_review_xml_root", None):
+            review_command.extend(["--filed-review-xml-root", str(a.filed_review_xml_root)])
+        yield "filed_recipients", review_command
     if a.ai:
         packets, decisions = a.run_dir / "packets", a.run_dir / "decisions"
         scope = [] if a.bootstrap or getattr(a, "ai_include_backlog", False) else ["--changed-since", a.prior_db, a.prior_work_db]
@@ -135,6 +156,9 @@ def commands(a):
         yield "import_ai", enhancement("import-adjudication-decision-dir", "--in-dir", decisions,
                                        "--audit-dir", a.run_dir / "import-audits", "--require-input-fingerprint", "--fail-on-invalid")
         yield "apply_ai", reconcile_command(a)
+        if review_command:
+            # Check the bindings again after applying new decisions for mixed recipient groups.
+            yield "recheck_filed_recipients", review_command
     yield "statistics", [sys.executable, str(ROOT / "refresh_data_stats.py"), *db_args,
                           "--grant-stats-csv", str(a.run_dir / "grant-match-stats.csv")]
 
@@ -162,6 +186,8 @@ def sqlite_stamp(path):
 
 def input_hashes(a):
     files = [a.bmf_dir / n for n in ai.BMF_FILES] + archives(a.archive_root)
+    if getattr(a, "filed_recipient_reviews", None):
+        files.append(a.filed_recipient_reviews)
     if getattr(a, "payee_evidence", None):
         if len(sqlite_stamp(a.payee_evidence)) != 1:
             raise ValueError("The payee evidence database needs a completed SQLite checkpoint.")
@@ -234,7 +260,7 @@ def reconcile_applied(a):
             ai._require_table_object(conn, ai.APPLIED_TABLE)
             ai._require_apply_decision_readiness(conn)
             ai._hold_excluded_selections(conn)
-            source, params = ai._applied_source_sql(None)
+            source, params = ai._applied_source_sql(None, conn=conn)
             # Revocations include grants removed from the queue and newly non-accepted decisions.
             removed = conn.execute(f"""DELETE FROM {ai.APPLIED_TABLE} AS a WHERE NOT EXISTS (
                 SELECT 1 FROM ({source}) e WHERE e.grant_id=a.grant_id)""", params).rowcount
@@ -267,8 +293,101 @@ def reconcile_applied(a):
     return total, changed, removed
 
 
+def contains_filed_reviews(path):
+    path = Path(path)
+    if not path.is_file():
+        return False
+    with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as conn:
+        return filed_reviews.exists(conn)
+
+
+def reconcile_filed_reviews(a):
+    """Apply and recheck grant-specific documentary decisions in one staging transaction."""
+    validate_pair(a)
+    if not math.isfinite(a.min_free_gib) or a.min_free_gib < 0:
+        raise ValueError("Invalid free-space reserve.")
+    xml_root = a.filed_review_xml_root or common.configured_xml_root()
+    if not xml_root or not Path(xml_root).is_dir():
+        raise ValueError("The retained XML directory for documentary verification is required.")
+    records = []
+    if a.filed_recipient_reviews:
+        with a.filed_recipient_reviews.open(encoding="utf-8-sig") as source:
+            records = [json.loads(line) for line in source if line.strip()]
+        if not records:
+            raise ValueError("The supplied documentary review file is empty.")
+    paths = [a.db.parent, a.work_db.parent]
+    check_space(paths, a.min_free_gib)
+    with closing(sqlite3.connect(a.db.resolve().as_uri() + "?mode=rw", uri=True, timeout=30)) as conn:
+        conn.row_factory = sqlite3.Row
+        for alias, path in (("grant_work", a.work_db), ("prior", a.prior_db)):
+            conn.execute("ATTACH DATABASE ? AS " + alias, (path.resolve(strict=True).as_uri() + "?mode=ro",))
+        try:
+            conn.execute("BEGIN")
+            with ExitStack() as stack:
+                prior_context = None
+                if filed_reviews.exists(conn, "prior"):
+                    original = stack.enter_context(closing(ai._connect_migration_target(
+                        str(a.prior_db), str(a.prior_work_db), readonly=True)))
+                    original.execute("BEGIN")
+                    prior_context = filed_reviews.ReviewContext(original, xml_root)
+                carried, pending = filed_reviews.carry_and_refresh(conn, xml_root, prior_context)
+            installed = filed_reviews.install(conn, records, xml_root) if records else 0
+            if carried or installed:
+                conn.execute(f"DROP VIEW IF EXISTS {ai.FINAL_VIEW}")
+                ai._create_final_view(conn)
+                filed_reviews.verify_materialized(conn)
+                ai._check_filed_grant_exclusions(conn)
+                ai.rotate_risk_source_revision(conn)
+            if filed_reviews.exists(conn):
+                pending = conn.execute(f"SELECT count(*) FROM {filed_reviews.TABLE} WHERE state='needs_review'").fetchone()[0]
+            check_space(paths, a.min_free_gib)
+            conn.commit()
+        except BaseException:
+            conn.rollback()
+            raise
+    print(f"Installed or rebound {installed:,} documentary decisions. {pending:,} require fresh evidence.", flush=True)
+    return installed, pending
+
+
 def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
+    if argv[:1] == ["read-filer-identities"]:
+        from backfill_grant_filer_identities import refresh
+        p = argparse.ArgumentParser(description=refresh.__doc__)
+        for flag in ("--db", "--prior-db", "--prior-work-db", "--filed-review-xml-root"):
+            p.add_argument(flag, type=lambda path: Path(path).resolve(strict=True), required=True)
+        p.add_argument("--work-db", type=lambda path: Path(path).resolve(), required=True)
+        p.add_argument("--min-free-gib", type=float, default=200)
+        p.add_argument("--execute", action="store_true")
+        a = p.parse_args(argv[1:])
+        validate_pair(a)
+        if not math.isfinite(a.min_free_gib) or a.min_free_gib < 0:
+            p.error("The disk reserve must be finite and nonnegative.")
+        if a.execute:
+            monitor = lambda: check_space([a.db.parent], a.min_free_gib)
+            monitor()
+            with closing(sqlite3.connect(a.db.as_uri() + "?mode=rw", uri=True)) as conn:
+                conn.row_factory = sqlite3.Row
+                with conn:
+                    conn.execute("BEGIN IMMEDIATE")
+                    counts = refresh(conn, a.filed_review_xml_root, check_space=monitor)
+                print(json.dumps(counts, sort_keys=True))
+        return 0
+    if argv[:1] == ["review-filed-recipients"]:
+        p = argparse.ArgumentParser(description=reconcile_filed_reviews.__doc__)
+        for flag in ("--db", "--work-db", "--prior-db", "--prior-work-db"):
+            p.add_argument(flag, type=lambda path: Path(path).resolve(strict=True), required=True)
+        for flag in ("--filed-recipient-reviews", "--filed-review-xml-root"):
+            p.add_argument(flag, type=lambda path: Path(path).resolve(strict=True))
+        p.add_argument("--min-free-gib", type=float, default=200)
+        p.add_argument("--execute", action="store_true")
+        a = p.parse_args(argv[1:])
+        validate_pair(a)
+        if a.execute:
+            reconcile_filed_reviews(a)
+        else:
+            print(f"Would recheck documentary grant recipients in {a.db}.")
+        return 0
     if argv[:1] == ["reconcile-applied"]:
         p = argparse.ArgumentParser(description=reconcile_applied.__doc__)
         for flag in ("--db", "--work-db", "--prior-db", "--prior-work-db"):
@@ -313,7 +432,14 @@ def main(argv=None):
     def save():
         temp = state_path.with_suffix(".tmp")
         temp.write_text(json.dumps(state, indent=2), encoding="utf-8")
-        os.replace(temp, state_path)
+        for attempt in range(6):
+            try:
+                os.replace(temp, state_path)
+                break
+            except PermissionError as exc:
+                if getattr(exc, "winerror", None) not in (5, 32, 33) or attempt == 5:
+                    raise
+                time.sleep(0.05 * 2 ** attempt)
     with ExitStack() as stack:
         for db in sorted((a.db, a.work_db)):
             lock = stack.enter_context(closing(sqlite3.connect(str(db) + ".grant-update-lock", timeout=0)))

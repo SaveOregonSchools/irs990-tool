@@ -119,5 +119,5 @@ def test_only_staging_writable_and_plan_replays_evidence_before_matching(tmp_pat
     assert not hasattr(original, "payee_evidence") and next(stage.commands(original))[0] == "resolve"
     configured = stage.arguments(flags + ["--payee-evidence", str(ledger), "--payee-xml-root", str(root)])
     steps = list(stage.commands(configured))
-    assert [name for name, _ in steps[:2]] == ["filed_payees", "resolve"]
-    assert str(ledger) in steps[0][1] and "--execute" in steps[0][1]
+    assert [name for name, _ in steps[:3]] == ["filer_identities", "filed_payees", "resolve"]
+    assert str(root) in steps[0][1] and str(ledger) in steps[1][1] and "--execute" in steps[1][1]

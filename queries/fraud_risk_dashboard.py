@@ -12,6 +12,7 @@ from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 
 from common import attach_grant_work_ro, connect_ro, normalize_eins
 from queries._links import query_url
+from queries import _grant_review_query as review_query
 from queries._risk_external import fetch_external_checks
 from queries._risk_network import (
     available as risk_network_available,
@@ -1583,6 +1584,13 @@ def _indexed_incoming_grant_rows_sql(conn, recipient_ein: str) -> Optional[Tuple
         return None
     deterministic_trusted = _trusted_grant_identity_sql(alias="rr")
     applied = _object_ref(conn, "grant_recipient_ai_applied")
+    if review_query.exists(conn) and applied:
+        trusted = _trusted_grant_identity_sql("rr", ein_col="final_resolved_ein",
+            confidence_col="final_confidence", match_source_col="final_match_source")
+        return f"""WITH wanted(ein) AS (VALUES (?)), eligible(grant_id) AS ({review_query.candidate_ids()})
+            SELECT rr.grantor_ein,rr.grantor_name,rr.tax_year,rr.total_amount
+            FROM eligible CROSS JOIN main.grant_recipient_resolved_plus_ai_v1 rr ON rr.grant_id=eligible.grant_id
+            WHERE rr.final_resolved_ein IN (SELECT ein FROM wanted) AND rr.total_amount>0 AND {trusted}""", [recipient_ein]
     applied_columns = _object_columns(conn, applied)
     applied_required = {"grant_id", "selected_ein", "ai_confidence", "model"}
     if applied and applied_required.issubset(applied_columns):

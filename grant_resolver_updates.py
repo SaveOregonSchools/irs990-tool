@@ -3,11 +3,14 @@
 from contextlib import closing
 import hashlib
 import json
+import re
 
 from grant_candidate_reuse import LookupChanges, add_identity, add_to_digest
 import grant_ai_assist_v1 as enhanced
 import grant_review_evidence as evidence
 import grant_filed_payees
+import grant_identity_conflicts as conflicts
+import grant_filing_disclosures as disclosures
 import resolve_grant_recipients as resolver
 
 
@@ -16,16 +19,21 @@ GRANTS = resolver.grant_sql(False, None, None)[0]
 OUTPUT = f"SELECT {','.join(resolver.FIELDNAMES)} FROM {resolver.RESOLVED_TABLE} ORDER BY grant_id"
 
 
-def policy(args, legacy_names=False):
+def policy(args, legacy_names=False, *, version=None):
     # Bump when changing first-pass normalization, ranking, or source semantics.
     fields = ("bad_ein_name_threshold", "accepted_ein_name_threshold", "address_unique_min_name_score",
               "address_name_threshold", "address_name_margin")
-    version = "nonfuzzy_v1" if legacy_names else "nonfuzzy_v2_filed_names"
+    version = version or ("nonfuzzy_v1" if legacy_names else "nonfuzzy_v3_filed_conflicts")
     return json.dumps([version, [getattr(args, field) for field in fields]])
 
 
-def identities_sql(conn, legacy_names=False):
-    return resolver.org_input_sql(conn, legacy=legacy_names) + " ORDER BY r.filing_id"
+def identities_sql(conn, legacy_names=False, *, with_facts=True):
+    return resolver.org_input_sql(conn, legacy=legacy_names, include_facts=with_facts and not legacy_names) + " ORDER BY r.filing_id"
+
+
+def grant_inputs(conn, *, with_facts=True):
+    present = with_facts and any(r[1]=="ircsection_desc" for r in conn.execute("PRAGMA table_info(grants)"))
+    return resolver.grant_sql(False,None,None,filed_context=present)[0]
 
 
 def digest_rows(conn, sql, digest):
@@ -49,11 +57,19 @@ def ensure_checkpoint_schema(conn):
         conn.execute(f"ALTER TABLE {TABLE} ADD COLUMN exclusions TEXT")
 
 
-def exclusion_fingerprint(conn):
+def exclusion_fingerprint(conn, *, include_comparisons=True):
     pairs = sorted(excluded_pairs(conn))
     _, payee_evidence = grant_filed_payees.snapshot(conn)
     # Keep existing certificates usable when no grant has new filed evidence.
-    return evidence.digest([pairs, payee_evidence] if payee_evidence else pairs)
+    inputs = [pairs, payee_evidence] if payee_evidence else pairs
+    comparisons = conflicts.read_comparisons(conn) if include_comparisons else {}
+    if comparisons:
+        leads = sorted((*key, alternate) for key, rivals in comparisons.items() for alternate in rivals)
+        inputs = [inputs, leads]
+    source_filings = disclosures.snapshot(conn) if include_comparisons else {}
+    if source_filings:
+        inputs = [inputs, sorted(source_filings.items())]
+    return evidence.digest(inputs)
 
 
 def certified_exclusions(row):
@@ -70,7 +86,7 @@ def save_checkpoint(conn, args, identity_hash, grant_hash):
 
 def certify_full_run(conn, args):
     conn.execute("BEGIN IMMEDIATE")
-    save_checkpoint(conn, args, fingerprint(conn, identities_sql(conn)), fingerprint(conn, GRANTS))
+    save_checkpoint(conn, args, fingerprint(conn, identities_sql(conn)), fingerprint(conn, grant_inputs(conn)))
 
 
 def paired_rows(old_conn, new_conn, sql, key, old_digest, new_digest, *, new_sql=None):
@@ -156,12 +172,15 @@ def _update_locked(conn, prior, args):
     if not prior.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?", (TABLE,)).fetchone():
         raise ValueError("Prior release needs a completed --full-refresh --track-updates baseline.")
     checkpoint = prior.execute(f"SELECT * FROM {TABLE} WHERE id=1").fetchone()
-    if checkpoint is None or checkpoint["policy"] not in (policy(args), policy(args, legacy_names=True)):
+    if checkpoint is None or checkpoint["policy"] not in (policy(args), policy(args, legacy_names=True),
+                                                           policy(args, version="nonfuzzy_v2_filed_names")):
         raise ValueError("Prior resolution policy or checkpoint differs from this run.")
-    if certified_exclusions(checkpoint) != exclusion_fingerprint(prior):
-        raise ValueError("Prior recipient EIN exclusions have changed since certification.")
-    old_sql = identities_sql(prior, legacy_names=checkpoint["policy"] == policy(args, legacy_names=True))
+    transition = checkpoint["policy"] != policy(args)
+    if certified_exclusions(checkpoint) != exclusion_fingerprint(prior, include_comparisons=not transition):
+        raise ValueError("Prior recipient EIN exclusions or competing identities have changed since certification.")
+    old_sql = identities_sql(prior, legacy_names=checkpoint["policy"] == policy(args, legacy_names=True), with_facts=not transition)
     current_sql = identities_sql(conn)
+    previous_grants, current_grants = grant_inputs(prior, with_facts=not transition), grant_inputs(conn)
     output_hash = fingerprint(conn, OUTPUT)
     if output_hash != checkpoint["resolved"]:
         # A crash can follow the database commit but precede the runner's
@@ -169,7 +188,7 @@ def _update_locked(conn, prior, args):
         current = conn.execute(f"SELECT * FROM {TABLE} WHERE id=1").fetchone()
         if (current is not None and current["policy"] == policy(args) and current["resolved"] == output_hash
                 and certified_exclusions(current) == exclusion_fingerprint(conn)
-                and fingerprint(conn, current_sql) == current["identities"] and fingerprint(conn, GRANTS) == current["grants"]):
+                and fingerprint(conn, current_sql) == current["identities"] and fingerprint(conn, current_grants) == current["grants"]):
             conn.rollback()
             print("Staged first-pass resolution already matches its current inputs.", flush=True)
             return
@@ -177,19 +196,61 @@ def _update_locked(conn, prior, args):
 
     old_identity, new_identity = hashlib.sha256(), hashlib.sha256()
     changes = LookupChanges()
+    fact_changes = LookupChanges()
     for old, new in paired_rows(prior, conn, old_sql, "filing_id", old_identity, new_identity, new_sql=current_sql):
-        if old != new:
-            for row in (old, new):
-                if row is not None:
-                    add_identity(changes, resolver, row["ein"], (row["org_name"], row["dba_name"]),
-                                 row["us_address_line1"], row["city"], row["state"], row["zip"])
+        old_values = tuple(old) if old is not None else None
+        new_values = tuple(new) if new is not None else None
+        if transition and old_values is not None:
+            old_values += (None, None)
+        if old_values == new_values:
+            continue
+        # A tax-class or source-certification change is consulted only by the two-EIN conflict rule.
+        affected = fact_changes if old and new and old_values[:-2] == new_values[:-2] else changes
+        for row in (old, new):
+            if row is not None:
+                add_identity(affected, resolver, row["ein"], (row["org_name"], row["dba_name"]),
+                             row["us_address_line1"], row["city"], row["state"], row["zip"])
     if old_identity.hexdigest() != checkpoint["identities"]:
         raise ValueError("Prior return identities have changed since certification.")
 
     old_grants, new_grants = hashlib.sha256(), hashlib.sha256()
     prior_payees, _ = grant_filed_payees.snapshot(prior)
     current_payees, _ = grant_filed_payees.snapshot(conn)
+    previous_comparisons = {} if transition else conflicts.read_comparisons(prior)
+    current_comparisons = conflicts.read_comparisons(conn)
+    altered_comparisons = {k for k in previous_comparisons.keys() | current_comparisons.keys()
+                           if previous_comparisons.get(k) != current_comparisons.get(k)}
+    comparison_eins = {k[0] for k in altered_comparisons}
+    old_disclosures = {} if transition else disclosures.snapshot(prior)
+    new_disclosures = disclosures.snapshot(conn)
+    changed_donors = {fid for fid in old_disclosures.keys() | new_disclosures.keys()
+                      if old_disclosures.get(fid) != new_disclosures.get(fid)}
     reopened = {gid for gid in prior_payees.keys() | current_payees.keys() if prior_payees.get(gid) != current_payees.get(gid)}
+    fact_sensitive = set()
+    affected_eins = changes.eins | fact_changes.eins
+    if fact_changes.eins:
+        # Historical unresolved rows can now acquire dated evidence for their own reported EIN.
+        for gid, ein in prior.execute(f"""SELECT grant_id,recipient_reported_ein FROM {resolver.RESOLVED_TABLE}
+                WHERE match_status='unresolved' AND recipient_reported_ein<>''"""):
+            if ein in fact_changes.eins:
+                reopened.add(gid)
+    if (affected_eins or changed_donors) and not transition:
+        cols = "grant_id,filing_id,recipient_reported_ein,resolved_ein,warning_flags"
+        disputed = prior.execute(f"""SELECT {cols} FROM {resolver.RESOLVED_TABLE}
+            WHERE match_status IN ('conflicting_ein_match','possible_bad_ein_corrected')
+            UNION ALL SELECT {cols} FROM {resolver.RESOLVED_TABLE}
+            WHERE match_method IN {conflicts.MATCHED_SQL}""")
+        for gid, filing, reported, selected, warnings in disputed:
+            fact_sensitive.add(gid)
+            rivals = re.findall(r"(?:competing_ein|compared_filed_ein)=([0-9]{9})\b", warnings or "")
+            if filing in changed_donors or reported in affected_eins or selected in affected_eins or any(ein in affected_eins for ein in rivals):
+                reopened.add(gid)
+    if transition:
+        conn.execute(resolver.FILED_CONFLICT_INDEX)
+        reopened.update(r[0] for r in prior.execute(f"SELECT grant_id FROM {resolver.RESOLVED_TABLE} WHERE match_status IN (?,?)",
+                                                    ("conflicting_ein_match", "possible_bad_ein_corrected")))
+        if evidence.exists(prior, evidence.FIRST_PASS_HISTORY):
+            reopened.update(r[0] for r in prior.execute(f"SELECT DISTINCT grant_id FROM {evidence.FIRST_PASS_HISTORY}"))
     if evidence.exists(prior, evidence.FIRST_PASS_HISTORY):
         for pair in excluded_pairs(prior) - excluded_pairs(conn):
             reopened.update(r[0] for r in prior.execute(f"SELECT grant_id FROM {evidence.FIRST_PASS_HISTORY} "
@@ -198,11 +259,15 @@ def _update_locked(conn, prior, args):
     empty_index = resolver.OrgIndex(enable_fuzzy=False)
     batch = []
     kept = rescored = removed = 0
-    for old, new in paired_rows(prior, conn, GRANTS, "grant_id", old_grants, new_grants):
+    for old, new in paired_rows(prior, conn, previous_grants, "grant_id", old_grants, new_grants, new_sql=current_grants):
         if new is None:
             conn.execute(f"DELETE FROM {resolver.RESOLVED_TABLE} WHERE grant_id=?", (old["grant_id"],))
             removed += 1
-        elif new != old or new["grant_id"] in reopened or (changes.eins and grant_hits(changes, new)):
+        elif (old is None or (tuple(new)[:len(old)] if transition else tuple(new)) != tuple(old) or new["grant_id"] in reopened
+              or (changes.eins and grant_hits(changes, new))
+              or (comparison_eins and resolver.digits9(new["recipient_ein"]) in comparison_eins
+                  and resolver.comparison_key(new) in altered_comparisons)
+              or (new["grant_id"] in fact_sensitive and grant_hits(fact_changes, new))):
             filed_reason = current_payees.get(new["grant_id"])
             if filed_reason:
                 result = resolver.resolve_with_options(new, empty_index, args, filed_reason=filed_reason)
