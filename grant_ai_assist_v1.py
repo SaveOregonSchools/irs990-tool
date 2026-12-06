@@ -162,11 +162,13 @@ from collections import Counter, defaultdict
 from dataclasses import dataclass, asdict
 from difflib import SequenceMatcher
 from functools import lru_cache
-from itertools import zip_longest
+from itertools import islice, zip_longest
 from pathlib import Path
 from typing import Any, Dict, Iterable, Iterator, List, Optional, Sequence, Tuple
 
 from grant_ai_batch_worker import packet_input_sha256
+import grant_review_evidence as review_evidence
+from grant_filer_names import org_input_sql
 from risk_source_identity import rotate_risk_source_revision
 
 DEFAULT_PROJECT_DIR = os.getenv("IRS_PROJECT_DIR", str(Path(__file__).resolve().parent))
@@ -945,16 +947,7 @@ def make_identity_row(
 def import_returns_identity(conn: sqlite3.Connection, batch_size: int, build_tokens: bool) -> Counter:
     if not table_exists(conn, "returns"):
         raise RuntimeError("Database is missing returns table")
-    sql = """
-    SELECT
-      r.ein, r.org_name, r.dba_name, r.in_care_of_name,
-      r.us_address_line1, r.city, r.state, r.zip,
-      r.filing_id, COALESCE(c.tax_year, r.tax_year) AS tax_year
-    FROM returns r
-    LEFT JOIN canonical_by_ein_year c ON c.filing_id = r.filing_id
-    WHERE r.ein IS NOT NULL AND TRIM(r.ein) <> ''
-      AND r.org_name IS NOT NULL AND TRIM(r.org_name) <> ''
-    """
+    sql = org_input_sql(conn, include_provenance=True)
     counts: Counter = Counter()
     batch: List[Dict[str, Any]] = []
     started = time.time()
@@ -966,7 +959,7 @@ def import_returns_identity(conn: sqlite3.Connection, batch_size: int, build_tok
         base = make_identity_row(
             ein=ein,
             source="returns_org_name",
-            source_detail="returns.org_name",
+            source_detail="ReturnHeader/Filer legal name" if r["filed_names"] else "returns.org_name",
             source_rank=10,
             legal_name=legal,
             street=clean_text(r["us_address_line1"]),
@@ -983,7 +976,7 @@ def import_returns_identity(conn: sqlite3.Connection, batch_size: int, build_tok
             drow = make_identity_row(
                 ein=ein,
                 source="returns_dba_name",
-                source_detail="returns.dba_name",
+                source_detail="ReturnHeader/Filer explicit DBA" if r["filed_names"] else "returns.dba_name",
                 source_rank=12,
                 legal_name=legal,
                 alias_name=dba,
@@ -4577,7 +4570,7 @@ MIGRATION_AUDIT_COLUMNS = [
     "source_validation_status", "source_auto_accept", "retained_auto_accept",
     "selected_candidate_id", "selected_ein", "current_reported_ein",
     "source_candidate_set_hash", "derived_source_candidate_set_hash", "current_candidate_set_hash",
-    "candidate_identity_equal", "target_existing_model",
+    "candidate_identity_equal", "target_existing_model", "decision_origin",
 ]
 
 SQLITE_DB_COMPANION_SUFFIXES = ("-wal", "-shm", "-journal")
@@ -5485,6 +5478,13 @@ def _decision_rows_same_normalized(expected_row: Sequence[Any], target: sqlite3.
     return _normalized_migration_decision(expected) == _normalized_migration_decision(target)
 
 
+def reviewed_decision_digest(record):
+    fields = dict(zip(DECISION_COLUMNS, _normalized_migration_decision(record)))
+    # Migration refreshes this display name from the validated current candidate.
+    fields.pop("selected_name")
+    return review_evidence.digest(fields)
+
+
 def _migration_row(
     source: sqlite3.Row,
     validation: Dict[str, Any],
@@ -5563,6 +5563,42 @@ def _staged_recovery_message(temp_paths: Dict[Path, Path]) -> str:
     if published:
         parts.append("already-published outputs: " + "; ".join(published))
     return "; ".join(parts) or "no staged recovery artifact remains"
+
+
+def _review_migration_batches(source, target, args, staged_update):
+    active = source.execute(f"""SELECT * FROM {DECISION_TABLE}
+        WHERE LOWER(TRIM(COALESCE(model,''))) NOT LIKE 'rule:%' ORDER BY signature_hash""")
+    while rows := active.fetchmany(args.batch_size):
+        yield rows, "active"
+    if not staged_update:
+        return
+    waiting = iter(review_evidence.waiting_reviews(source, DECISION_TABLE))
+    while batch := list(islice(waiting, args.batch_size)):
+        keys = [r["signature_hash"] for r in batch]
+        signatures, candidates, _ = _fetch_migration_batch_context(target, keys, args.max_candidates, False)
+        marks = ",".join("?" for _ in keys)
+        held = set()
+        for table in (review_evidence.EXCLUSIONS, review_evidence.HISTORY, review_evidence.PROOFS):
+            if review_evidence.exists(target, table):
+                held.update(r[0] for r in target.execute(f"SELECT signature_hash FROM main.{table} WHERE signature_hash IN ({marks})", keys))
+        eligible = []
+        for row in batch:
+            key = row["signature_hash"]
+            ranked = candidates.get(key, [])
+            if key in held or key not in signatures or candidate_set_fingerprint(ranked) != row["candidate_sha256"]:
+                continue
+            evidence = _review_evidence(build_ai_input(signatures[key], ranked))
+            if review_evidence.digest(evidence) != row["evidence_sha256"]:
+                continue
+            saved = source.execute(f"""SELECT decision_json FROM main.{review_evidence.QUARANTINED}
+                WHERE signature_hash=? AND decision_sha256=?""", (key, row["decision_sha256"])).fetchone()
+            original = json.loads(saved[0])
+            if (original["signature_hash"] != key or review_evidence.digest(original) != row["decision_sha256"]
+                    or not clean_text(original["model"]) or clean_text(original["model"]).lower().startswith("rule:")):
+                raise ValueError(f"Archived decision provenance is inconsistent for {key}.")
+            eligible.append(original)
+        if eligible:
+            yield eligible, "archived_original"
 
 
 def cmd_migrate_reviewed_decisions(args: argparse.Namespace) -> None:
@@ -5676,6 +5712,11 @@ def cmd_migrate_reviewed_decisions(args: argparse.Namespace) -> None:
         if decision_table_exists:
             _require_columns(target_conn, DECISION_TABLE, DECISION_COLUMNS)
         staged_update = getattr(args, "staged_update", False)
+        has_proofs = staged_update and review_evidence.exists(source_conn, review_evidence.PROOFS)
+        if staged_update and args.apply:
+            review_evidence.retain_evidence_tables(source_conn, target_conn)
+            review_evidence.create_table(target_conn, review_evidence.QUARANTINED)
+            review_evidence.create_table(target_conn, review_evidence.WAITING)
         if staged_update and decision_table_exists:
             _verify_staged_decision_copy(source_conn, target_conn)
             if args.apply:
@@ -5693,16 +5734,7 @@ def cmd_migrate_reviewed_decisions(args: argparse.Namespace) -> None:
         audit_writer = csv.DictWriter(audit_fh, fieldnames=MIGRATION_AUDIT_COLUMNS)
         audit_writer.writeheader()
 
-        source_sql = (
-            f"SELECT * FROM {DECISION_TABLE} "
-            "WHERE LOWER(TRIM(COALESCE(model,''))) NOT LIKE 'rule:%' "
-            "ORDER BY signature_hash"
-        )
-        source_cursor = source_conn.execute(source_sql)
-        while True:
-            source_rows = source_cursor.fetchmany(args.batch_size)
-            if not source_rows:
-                break
+        for source_rows, origin in _review_migration_batches(source_conn, target_conn, args, staged_update):
             signature_hashes = [clean_text(row["signature_hash"]) for row in source_rows]
             signatures, candidates_by_signature, existing_by_signature = _fetch_migration_batch_context(
                 target_conn,
@@ -5710,6 +5742,12 @@ def cmd_migrate_reviewed_decisions(args: argparse.Namespace) -> None:
                 args.max_candidates,
                 decision_table_exists,
             )
+            proofs = {}
+            if has_proofs:
+                marks = ",".join("?" for _ in signature_hashes)
+                for item in source_conn.execute(f"SELECT * FROM {review_evidence.PROOFS} WHERE signature_hash IN ({marks})",
+                                                signature_hashes):
+                    proofs.setdefault(item["signature_hash"], {})[item["review_sha256"]] = item
             for source in source_rows:
                 counts["examined"] += 1
                 signature_hash = clean_text(source["signature_hash"])
@@ -5735,8 +5773,17 @@ def cmd_migrate_reviewed_decisions(args: argparse.Namespace) -> None:
                 if source_input_signature and source_input_signature != signature_hash:
                     reasons.append("source_input_signature_mismatch")
                 if staged_update and signature is not None:
-                    old_packet = _json_dict(source["input_json"]) or {}
-                    if _review_evidence(old_packet) != _review_evidence(build_ai_input(signature, current_candidates)):
+                    original = _review_evidence(_json_dict(source["input_json"]) or {})
+                    current = _review_evidence(build_ai_input(signature, current_candidates))
+                    proof = None
+                    if signature_hash in proofs:
+                        proof = proofs[signature_hash].get(reviewed_decision_digest(source))
+                    if proof is not None:
+                        if review_evidence.verify_example(target_conn, proof, original, current, clean_text(source["selected_ein"])):
+                            notes.append("original_filed_grant_verified")
+                        else:
+                            reasons.append("original_filed_grant_or_support_changed")
+                    elif original != current or not original:
                         reasons.append("review_evidence_changed_or_incomplete")
                 if clean_text(source["validation_status"]) != "ok":
                     reasons.append("source_validation_not_ok")
@@ -5853,6 +5900,10 @@ def cmd_migrate_reviewed_decisions(args: argparse.Namespace) -> None:
                 if reasons:
                     status = "quarantined"
                     counts["quarantined"] += 1
+                    if staged_update and args.apply:
+                        review_evidence.archive_original(target_conn, source)
+                        if origin == "active" and signature is not None and proof is None:
+                            review_evidence.remember_changed_candidates(target_conn, source, reasons, original)
                     for reason in reasons:
                         counts["reason:" + reason] += 1
                     quarantine_record = {
@@ -5916,6 +5967,7 @@ def cmd_migrate_reviewed_decisions(args: argparse.Namespace) -> None:
                     "current_candidate_set_hash": current_candidate_hash,
                     "candidate_identity_equal": candidate_identity_equal,
                     "target_existing_model": target_model,
+                    "decision_origin": origin,
                 })
                 if args.progress_every and counts["examined"] % args.progress_every == 0:
                     elapsed = max(1.0, time.time() - started)
@@ -7979,6 +8031,7 @@ def _require_current_decision_candidate_sets(conn: sqlite3.Connection) -> None:
             digest.update(b"[")
             candidate_count = 0
             matched_legacy_prefix = False
+            allow_prefix = _legacy_nonselection_candidate_prefix_allowed(decision_row)
             while (
                 candidate is not None
                 and candidate["signature_hash"] == raw_signature_hash
@@ -8002,21 +8055,17 @@ def _require_current_decision_candidate_sets(conn: sqlite3.Connection) -> None:
                     json.dumps(payload, sort_keys=True).encode("utf-8", errors="ignore")
                 )
                 candidate_count += 1
-                prefix_digest = digest.copy()
-                prefix_digest.update(b"]")
-                if stored_hash == "CANDS_" + prefix_digest.hexdigest():
-                    matched_legacy_prefix = True
+                if allow_prefix and not matched_legacy_prefix:
+                    prefix_digest = digest.copy()
+                    prefix_digest.update(b"]")
+                    matched_legacy_prefix = stored_hash == "CANDS_" + prefix_digest.hexdigest()
                 candidate = candidate_cursor.fetchone()
 
             completed = digest.copy()
             completed.update(b"]")
             current_hash = "CANDS_" + completed.hexdigest()
             exact = stored_hash == current_hash
-            legacy_prefix = (
-                not exact
-                and matched_legacy_prefix
-                and _legacy_nonselection_candidate_prefix_allowed(decision_row)
-            )
+            legacy_prefix = not exact and matched_legacy_prefix
             if not exact and not legacy_prefix:
                 raise RuntimeError(
                     "Applied-layer readiness failed; adjudicated decision for signature "
@@ -8167,6 +8216,11 @@ def _applied_source_sql(min_confidence: Optional[float]) -> Tuple[str, List[Any]
     )
 
 
+APPLIED_DIFFERENCE = """a.grant_id IS NULL OR a.signature_hash IS NOT e.signature_hash
+    OR a.selected_ein IS NOT e.selected_ein OR a.selected_name IS NOT e.selected_name
+    OR a.ai_confidence IS NOT e.confidence OR a.ai_decision IS NOT e.decision OR a.model IS NOT e.model"""
+
+
 def _require_staged_applied_matches(
     conn: sqlite3.Connection,
     staging_table: str,
@@ -8188,13 +8242,7 @@ def _require_staged_applied_matches(
         SELECT e.grant_id
         FROM expected e
         LEFT JOIN {staging_table} a ON a.grant_id=e.grant_id
-        WHERE a.grant_id IS NULL
-           OR a.signature_hash IS NOT e.signature_hash
-           OR a.selected_ein IS NOT e.selected_ein
-           OR a.selected_name IS NOT e.selected_name
-           OR a.ai_confidence IS NOT e.confidence
-           OR a.ai_decision IS NOT e.decision
-           OR a.model IS NOT e.model
+        WHERE {APPLIED_DIFFERENCE}
         LIMIT 1
         """,
         tuple(params),
@@ -8235,11 +8283,54 @@ def _install_staged_applied_layer(
         conn.execute(f"DROP TABLE IF EXISTS {APPLIED_TABLE}")
         conn.execute(f"ALTER TABLE {APPLIED_STAGING_TABLE} RENAME TO {APPLIED_TABLE}")
         _create_final_view(conn)
+        _check_filed_grant_exclusions(conn)
         conn.execute(f"ANALYZE {APPLIED_TABLE}")
         conn.commit()
         return expected_count
     except BaseException:
         conn.rollback()
+        raise
+
+
+def reported_grant_signature(example):
+    return signature_from_parts(example["reported_ein"], normalize_name(example["name"]),
+        normalize_address(example["street"]), example["city"], example["state"], example["zip5"], example["country"])
+
+
+def _check_filed_grant_exclusions(conn):
+    review_evidence.check_visible_exclusions(conn, FINAL_VIEW, reported_grant_signature)
+
+
+def _hold_excluded_selections(conn):
+    """Preserve a rejected selection and record a review hold for this signature and EIN only."""
+    if not review_evidence.exists(conn, review_evidence.EXCLUSIONS):
+        return
+    conn.execute("SAVEPOINT filed_recipient_holds")
+    try:
+        for item in conn.execute(f"""SELECT x.signature_hash,x.ein,x.reason,x.evidence_json FROM {review_evidence.EXCLUSIONS} x
+                CROSS JOIN {DECISION_TABLE} d ON d.signature_hash=x.signature_hash AND d.selected_ein=x.ein""").fetchall():
+            key, ein, reason, evidence_json = item
+            unresolved_alias = json.loads(evidence_json).get("kind") == "unsubstantiated_filing_alias"
+            sig = conn.execute(f"SELECT * FROM {SIG_TABLE} WHERE signature_hash=?", (key,)).fetchone()
+            candidates = conn.execute(f"SELECT * FROM {CAND_TABLE} WHERE signature_hash=? ORDER BY candidate_rank", (key,)).fetchall()
+            prior = dict(conn.execute(f"SELECT * FROM {DECISION_TABLE} WHERE signature_hash=?", (key,)).fetchone())
+            review_evidence.create_table(conn, review_evidence.HISTORY)
+            conn.execute(f"INSERT INTO {review_evidence.HISTORY} VALUES (?,?,?,?) "
+                         "ON CONFLICT(signature_hash,ein,decision_sha256) DO NOTHING",
+                         (key, ein, review_evidence.digest(prior), json.dumps(prior, ensure_ascii=False, sort_keys=True)))
+            output = {"decision": "HUMAN_REVIEW", "candidate_id": "", "confidence": 0.0, "confidence_label": "low",
+                      "reason_codes": ["unsubstantiated_filing_alias" if unresolved_alias else "filed_recipient_conflicts_with_ein_owner"], "explanation": reason,
+                      "needs_human_review": True}
+            validation = validate_ai_output(output, candidates, sig, 0)
+            if validation["validation_status"] != "ok" or validation["auto_accept"]:
+                raise ValueError(f"Invalid source evidence hold for {key}.")
+            row = decision_row_tuple(key, build_ai_input(sig, candidates), candidates, output, validation,
+                                     argparse.Namespace(model="rule:unsubstantiated_filing_alias" if unresolved_alias else "rule:verified_recipient_conflict"))
+            insert_decision(conn, row)
+        conn.execute("RELEASE filed_recipient_holds")
+    except BaseException:
+        conn.execute("ROLLBACK TO filed_recipient_holds")
+        conn.execute("RELEASE filed_recipient_holds")
         raise
 
 
@@ -8279,6 +8370,7 @@ def cmd_apply_decisions(args: argparse.Namespace) -> None:
     )
     try:
         _require_apply_decision_readiness(conn)
+        _hold_excluded_selections(conn)
         source_sql, params = _applied_source_sql(min_confidence)
         print(
             "Full refresh: building and indexing a hidden applied-match table before atomic cutover...",
@@ -8455,12 +8547,12 @@ def collect_stats(conn: sqlite3.Connection, top_n: int = 50, include_final_view:
     # Raw grants table
     # ------------------------------------------------------------------
     if _has_table_or_note(conn, stats, "grants", "raw_grants"):
-        total_grants = int(_scalar(conn, "SELECT COUNT(*) FROM grants") or 0)
-        total_amount = _scalar(conn, f"SELECT SUM({_raw_grants_money_expr()}) FROM grants") or 0
+        total_grants, total_amount, blank = conn.execute(f"""
+            SELECT COUNT(*), COALESCE(SUM({_raw_grants_money_expr()}),0),
+                   COUNT(*) FILTER (WHERE recipient_ein IS NULL OR TRIM(CAST(recipient_ein AS TEXT))='')
+            FROM grants""").fetchone()
         _add_stat(stats, "raw_grants", "total_grants", count=total_grants, total_amount=total_amount, pct_of_grants=100.0)
 
-        blank_sql = "recipient_ein IS NULL OR TRIM(CAST(recipient_ein AS TEXT))=''"
-        blank = int(_scalar(conn, f"SELECT COUNT(*) FROM grants WHERE {blank_sql}") or 0)
         nonblank = total_grants - blank
         _add_stat(stats, "raw_grants", "reported_recipient_ein", "blank", count=blank, pct_of_grants=_pct(blank, total_grants))
         _add_stat(stats, "raw_grants", "reported_recipient_ein", "nonblank", count=nonblank, pct_of_grants=_pct(nonblank, total_grants))
@@ -8495,25 +8587,44 @@ def collect_stats(conn: sqlite3.Connection, top_n: int = 50, include_final_view:
     # Deterministic first-pass resolver
     # ------------------------------------------------------------------
     if _has_table_or_note(conn, stats, RESOLVED_TABLE, "deterministic_resolver"):
-        det_total = int(_scalar(conn, f"SELECT COUNT(*) FROM {RESOLVED_TABLE}") or 0)
-        det_amt = _scalar(conn, f"SELECT SUM(total_amount) FROM {RESOLVED_TABLE}") or 0
-        _add_stat(stats, "deterministic_resolver", "total_rows", count=det_total, total_amount=det_amt, pct_of_grants=_pct(det_total, total_grants))
-
         resolved_cond = "resolved_ein IS NOT NULL AND TRIM(CAST(resolved_ein AS TEXT))<>''"
         reported_blank_cond = "recipient_reported_ein IS NULL OR TRIM(CAST(recipient_reported_ein AS TEXT))=''"
-        det_resolved = int(_scalar(conn, f"SELECT COUNT(*) FROM {RESOLVED_TABLE} WHERE {resolved_cond}") or 0)
+        cases = {
+            "reported_blank_and_resolved": "blank AND resolved",
+            "reported_blank_and_unresolved": "blank AND NOT resolved",
+            "reported_nonblank_and_resolved": "NOT blank AND resolved",
+            "reported_nonblank_and_unresolved": "NOT blank AND NOT resolved",
+        }
+        review_pools = {
+            "confidence_lt_0_70": "confidence < 0.70",
+            "confidence_lt_0_85": "confidence < 0.85",
+            "confidence_lt_0_90": "confidence < 0.90",
+            "confidence_lt_0_92": "confidence < 0.92",
+            "warnings_present": "warned",
+            "unresolved_or_low_confidence_or_warning": "NOT resolved OR confidence < 0.92 OR warned",
+        }
+        case_totals = ", ".join(
+            f"COUNT(*) FILTER (WHERE {condition}) AS {name}_rows, "
+            f"COALESCE(SUM(total_amount) FILTER (WHERE {condition}),0) AS {name}_amount"
+            for name, condition in (cases | review_pools).items()
+        )
+        totals = conn.execute(f"""
+            WITH resolver_rows AS (
+                SELECT ({resolved_cond}) AS resolved, ({reported_blank_cond}) AS blank,
+                       (warning_flags IS NOT NULL AND TRIM(warning_flags)<>'') AS warned, confidence, total_amount
+                FROM {RESOLVED_TABLE}
+            )
+            SELECT COUNT(*) AS rows, COALESCE(SUM(total_amount),0) AS amount,
+                   COUNT(*) FILTER (WHERE resolved) AS resolved_rows, {case_totals}
+            FROM resolver_rows""").fetchone()
+        det_total, det_resolved = totals["rows"], totals["resolved_rows"]
+        _add_stat(stats, "deterministic_resolver", "total_rows", count=det_total, total_amount=totals["amount"], pct_of_grants=_pct(det_total, total_grants))
         det_unresolved = det_total - det_resolved
         _add_stat(stats, "deterministic_resolver", "resolved_ein", "nonblank", count=det_resolved, pct_of_grants=_pct(det_resolved, total_grants), pct_of_section=_pct(det_resolved, det_total))
         _add_stat(stats, "deterministic_resolver", "resolved_ein", "blank_unresolved", count=det_unresolved, pct_of_grants=_pct(det_unresolved, total_grants), pct_of_section=_pct(det_unresolved, det_total))
 
-        for label, cond in [
-            ("reported_blank_and_resolved", f"({reported_blank_cond}) AND ({resolved_cond})"),
-            ("reported_blank_and_unresolved", f"({reported_blank_cond}) AND NOT ({resolved_cond})"),
-            ("reported_nonblank_and_resolved", f"NOT ({reported_blank_cond}) AND ({resolved_cond})"),
-            ("reported_nonblank_and_unresolved", f"NOT ({reported_blank_cond}) AND NOT ({resolved_cond})"),
-        ]:
-            n = int(_scalar(conn, f"SELECT COUNT(*) FROM {RESOLVED_TABLE} WHERE {cond}") or 0)
-            amt = _scalar(conn, f"SELECT SUM(total_amount) FROM {RESOLVED_TABLE} WHERE {cond}") or 0
+        for label in cases:
+            n, amt = totals[label + "_rows"], totals[label + "_amount"]
             _add_stat(stats, "deterministic_resolver", "reported_ein_vs_resolved", label, count=n, total_amount=amt, pct_of_grants=_pct(n, total_grants), pct_of_section=_pct(n, det_total))
 
         for r in _top_group_rows(conn, f"""
@@ -8551,16 +8662,8 @@ def collect_stats(conn: sqlite3.Connection, top_n: int = 50, include_final_view:
         """):
             _add_stat(stats, "deterministic_resolver", "confidence_bucket", r["bucket"], count=r["n"], total_amount=r["amt"], pct_of_grants=_pct(r["n"], total_grants), pct_of_section=_pct(r["n"], det_total))
 
-        for label, cond in [
-            ("confidence_lt_0_70", "confidence < 0.70"),
-            ("confidence_lt_0_85", "confidence < 0.85"),
-            ("confidence_lt_0_90", "confidence < 0.90"),
-            ("confidence_lt_0_92", "confidence < 0.92"),
-            ("warnings_present", "warning_flags IS NOT NULL AND TRIM(warning_flags)<>''"),
-            ("unresolved_or_low_confidence_or_warning", f"NOT ({resolved_cond}) OR confidence < 0.92 OR (warning_flags IS NOT NULL AND TRIM(warning_flags)<>'')"),
-        ]:
-            n = int(_scalar(conn, f"SELECT COUNT(*) FROM {RESOLVED_TABLE} WHERE {cond}") or 0)
-            amt = _scalar(conn, f"SELECT SUM(total_amount) FROM {RESOLVED_TABLE} WHERE {cond}") or 0
+        for label in review_pools:
+            n, amt = totals[label + "_rows"], totals[label + "_amount"]
             _add_stat(stats, "deterministic_resolver", "review_pool", label, count=n, total_amount=amt, pct_of_grants=_pct(n, total_grants), pct_of_section=_pct(n, det_total))
 
         for r in _top_group_rows(conn, f"""
@@ -8777,18 +8880,19 @@ def collect_stats(conn: sqlite3.Connection, top_n: int = 50, include_final_view:
 
     if include_final_view:
         if table_exists(conn, FINAL_VIEW):
-            final_total = int(_scalar(conn, f"SELECT COUNT(*) FROM {FINAL_VIEW}") or 0)
             final_resolved_cond = "final_resolved_ein IS NOT NULL AND TRIM(CAST(final_resolved_ein AS TEXT))<>''"
-            final_resolved = int(_scalar(conn, f"SELECT COUNT(*) FROM {FINAL_VIEW} WHERE {final_resolved_cond}") or 0)
+            source_counts = _top_group_rows(conn, f"""
+                SELECT COALESCE(final_match_source,'(missing)') AS bucket, COUNT(*) AS n,
+                       COUNT(*) FILTER (WHERE {final_resolved_cond}) AS resolved_rows
+                FROM {FINAL_VIEW}
+                GROUP BY bucket
+                ORDER BY n DESC""")
+            final_total = sum(r["n"] for r in source_counts)
+            final_resolved = sum(r["resolved_rows"] for r in source_counts)
             _add_stat(stats, "final_view", "total_rows", count=final_total, pct_of_grants=_pct(final_total, total_grants))
             _add_stat(stats, "final_view", "final_resolved_ein", "nonblank", count=final_resolved, pct_of_grants=_pct(final_resolved, total_grants), pct_of_section=_pct(final_resolved, final_total))
             _add_stat(stats, "final_view", "final_resolved_ein", "blank_unresolved", count=final_total - final_resolved, pct_of_grants=_pct(final_total - final_resolved, total_grants), pct_of_section=_pct(final_total - final_resolved, final_total))
-            for r in _top_group_rows(conn, f"""
-                SELECT COALESCE(final_match_source,'(missing)') AS bucket, COUNT(*) AS n
-                FROM {FINAL_VIEW}
-                GROUP BY bucket
-                ORDER BY n DESC
-            """):
+            for r in source_counts:
                 _add_stat(stats, "final_view", "final_match_source", r["bucket"], count=r["n"], pct_of_grants=_pct(r["n"], total_grants), pct_of_section=_pct(r["n"], final_total))
             bucket = _confidence_bucket_expr("final_confidence")
             for r in _top_group_rows(conn, f"""

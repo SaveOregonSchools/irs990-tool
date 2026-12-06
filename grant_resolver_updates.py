@@ -5,20 +5,26 @@ import hashlib
 import json
 
 from grant_candidate_reuse import LookupChanges, add_identity, add_to_digest
+import grant_ai_assist_v1 as enhanced
+import grant_review_evidence as evidence
 import resolve_grant_recipients as resolver
 
 
 TABLE = "grant_resolver_checkpoint"
-IDENTITIES = resolver.ORG_INPUT_SQL + " ORDER BY r.filing_id"
 GRANTS = resolver.grant_sql(False, None, None)[0]
 OUTPUT = f"SELECT {','.join(resolver.FIELDNAMES)} FROM {resolver.RESOLVED_TABLE} ORDER BY grant_id"
 
 
-def policy(args):
+def policy(args, legacy_names=False):
     # Bump when changing first-pass normalization, ranking, or source semantics.
     fields = ("bad_ein_name_threshold", "accepted_ein_name_threshold", "address_unique_min_name_score",
               "address_name_threshold", "address_name_margin")
-    return json.dumps(["nonfuzzy_v1", [getattr(args, field) for field in fields]])
+    version = "nonfuzzy_v1" if legacy_names else "nonfuzzy_v2_filed_names"
+    return json.dumps([version, [getattr(args, field) for field in fields]])
+
+
+def identities_sql(conn, legacy_names=False):
+    return resolver.org_input_sql(conn, legacy=legacy_names) + " ORDER BY r.filing_id"
 
 
 def digest_rows(conn, sql, digest):
@@ -34,22 +40,38 @@ def fingerprint(conn, sql):
     return digest.hexdigest()
 
 
-def save_checkpoint(conn, args, identity_hash, grant_hash):
+def ensure_checkpoint_schema(conn):
     conn.execute(f"""CREATE TABLE IF NOT EXISTS {TABLE} (
         id INTEGER PRIMARY KEY CHECK(id=1), policy TEXT NOT NULL, identities TEXT NOT NULL,
-        grants TEXT NOT NULL, resolved TEXT NOT NULL)""")
-    conn.execute(f"INSERT OR REPLACE INTO {TABLE} VALUES (1,?,?,?,?)",
-                 (policy(args), identity_hash, grant_hash, fingerprint(conn, OUTPUT)))
+        grants TEXT NOT NULL, resolved TEXT NOT NULL, exclusions TEXT)""")
+    if "exclusions" not in {r[1] for r in conn.execute(f"PRAGMA table_info({TABLE})")}:
+        conn.execute(f"ALTER TABLE {TABLE} ADD COLUMN exclusions TEXT")
+
+
+def exclusion_fingerprint(conn):
+    return evidence.digest(sorted(excluded_pairs(conn)))
+
+
+def certified_exclusions(row):
+    # Older checkpoints predate filed recipient holds.
+    return (row["exclusions"] if "exclusions" in row.keys() else None) or evidence.digest([])
+
+
+def save_checkpoint(conn, args, identity_hash, grant_hash):
+    ensure_checkpoint_schema(conn)
+    conn.execute(f"INSERT OR REPLACE INTO {TABLE} (id,policy,identities,grants,resolved,exclusions) VALUES (1,?,?,?,?,?)",
+                 (policy(args), identity_hash, grant_hash, fingerprint(conn, OUTPUT), exclusion_fingerprint(conn)))
     conn.commit()
 
 
 def certify_full_run(conn, args):
     conn.execute("BEGIN IMMEDIATE")
-    save_checkpoint(conn, args, fingerprint(conn, IDENTITIES), fingerprint(conn, GRANTS))
+    save_checkpoint(conn, args, fingerprint(conn, identities_sql(conn)), fingerprint(conn, GRANTS))
 
 
-def paired_rows(old_conn, new_conn, sql, key, old_digest, new_digest):
-    old_rows, new_rows = digest_rows(old_conn, sql, old_digest), digest_rows(new_conn, sql, new_digest)
+def paired_rows(old_conn, new_conn, sql, key, old_digest, new_digest, *, new_sql=None):
+    old_rows = digest_rows(old_conn, sql, old_digest)
+    new_rows = digest_rows(new_conn, new_sql or sql, new_digest)
     old, new = next(old_rows, None), next(new_rows, None)
     while old is not None or new is not None:
         if new is None or (old is not None and old[key] < new[key]):
@@ -73,6 +95,47 @@ def grant_hits(changes, row):
     )
 
 
+def excluded_pairs(conn):
+    if not evidence.exists(conn, evidence.EXCLUSIONS):
+        return set()
+    return {tuple(r) for r in conn.execute(f"SELECT signature_hash,ein FROM {evidence.EXCLUSIONS}")}
+
+
+def enforce_first_pass_exclusions(conn):
+    """Archive and withdraw an excluded EIN wherever the first pass supplied it."""
+    by_ein = {}
+    for key, ein in excluded_pairs(conn):
+        by_ein.setdefault(ein, set()).add(key)
+    held = {}
+    for ein, keys in by_ein.items():
+        # Read the indexed EIN range before updating it. Only the typically small
+        # subset that actually matches an excluded recipient needs to be retained.
+        for row in conn.execute(f"""SELECT r.*, coalesce(g.us_address_line1_txt,g.foreign_address_line1_txt) AS street,
+                CASE WHEN trim(coalesce(g.us_state_abbreviation_cd,''))<>'' THEN 'US' ELSE coalesce(g.foreign_country_cd,'') END AS country
+                FROM {resolver.RESOLVED_TABLE} r CROSS JOIN grants g ON g.id=r.grant_id WHERE r.resolved_ein=?""", (ein,)):
+            key = enhanced.signature_from_parts(enhanced.digits9(row["recipient_reported_ein"]),
+                enhanced.normalize_name(row["recipient_reported_name"]), enhanced.normalize_address(row["street"]),
+                enhanced.norm_upper(row["recipient_city"]), enhanced.norm_upper(row["recipient_state"]),
+                enhanced.zip5(row["recipient_zip"]), enhanced.norm_upper(row["country"]))
+            if key in keys:
+                original = {k: row[k] for k in resolver.FIELDNAMES}
+                held[row["grant_id"]] = (key, original)
+    if held:
+        evidence.create_table(conn, evidence.FIRST_PASS_HISTORY)
+    for grant_id, (key, original) in held.items():
+        conn.execute(f"INSERT INTO {evidence.FIRST_PASS_HISTORY} VALUES (?,?,?,?,?) "
+                     "ON CONFLICT(signature_hash,ein,grant_id,resolution_sha256) DO NOTHING",
+                     (key, original["resolved_ein"], grant_id, evidence.digest(original),
+                      json.dumps(original, ensure_ascii=False, sort_keys=True)))
+        warnings = list(filter(None, (original["warning_flags"] or "").split(";")))
+        warnings.append("filed_recipient_ein_hold")
+        conn.execute(f"""UPDATE {resolver.RESOLVED_TABLE} SET resolved_ein='',resolved_org_name='',resolved_city='',
+            resolved_state='',resolved_zip='',resolved_filing_id='',match_status='unresolved',match_method='filed_recipient_hold',
+            confidence=0,name_score=0,address_score=0,warning_flags=?,processed_at=? WHERE grant_id=?""",
+            (";".join(dict.fromkeys(warnings)), resolver.now_stamp(), grant_id))
+    return {grant_id: key for grant_id, (key, _) in held.items()}
+
+
 def update_from(conn, args):
     with closing(resolver.connect(args.update_from, readonly=True)) as prior:
         prior.execute("PRAGMA query_only=ON")
@@ -89,15 +152,20 @@ def _update_locked(conn, prior, args):
     if not prior.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?", (TABLE,)).fetchone():
         raise ValueError("Prior release needs a completed --full-refresh --track-updates baseline.")
     checkpoint = prior.execute(f"SELECT * FROM {TABLE} WHERE id=1").fetchone()
-    if checkpoint is None or checkpoint["policy"] != policy(args):
+    if checkpoint is None or checkpoint["policy"] not in (policy(args), policy(args, legacy_names=True)):
         raise ValueError("Prior resolution policy or checkpoint differs from this run.")
+    if certified_exclusions(checkpoint) != exclusion_fingerprint(prior):
+        raise ValueError("Prior recipient EIN exclusions have changed since certification.")
+    old_sql = identities_sql(prior, legacy_names=checkpoint["policy"] == policy(args, legacy_names=True))
+    current_sql = identities_sql(conn)
     output_hash = fingerprint(conn, OUTPUT)
     if output_hash != checkpoint["resolved"]:
         # A crash can follow the database commit but precede the runner's
         # progress marker. Only accept an independently certified current stage.
         current = conn.execute(f"SELECT * FROM {TABLE} WHERE id=1").fetchone()
         if (current is not None and current["policy"] == policy(args) and current["resolved"] == output_hash
-                and fingerprint(conn, IDENTITIES) == current["identities"] and fingerprint(conn, GRANTS) == current["grants"]):
+                and certified_exclusions(current) == exclusion_fingerprint(conn)
+                and fingerprint(conn, current_sql) == current["identities"] and fingerprint(conn, GRANTS) == current["grants"]):
             conn.rollback()
             print("Staged first-pass resolution already matches its current inputs.", flush=True)
             return
@@ -105,7 +173,7 @@ def _update_locked(conn, prior, args):
 
     old_identity, new_identity = hashlib.sha256(), hashlib.sha256()
     changes = LookupChanges()
-    for old, new in paired_rows(prior, conn, IDENTITIES, "filing_id", old_identity, new_identity):
+    for old, new in paired_rows(prior, conn, old_sql, "filing_id", old_identity, new_identity, new_sql=current_sql):
         if old != new:
             for row in (old, new):
                 if row is not None:
@@ -115,6 +183,11 @@ def _update_locked(conn, prior, args):
         raise ValueError("Prior return identities have changed since certification.")
 
     old_grants, new_grants = hashlib.sha256(), hashlib.sha256()
+    reopened = set()
+    if evidence.exists(prior, evidence.FIRST_PASS_HISTORY):
+        for pair in excluded_pairs(prior) - excluded_pairs(conn):
+            reopened.update(r[0] for r in prior.execute(f"SELECT grant_id FROM {evidence.FIRST_PASS_HISTORY} "
+                                                       "WHERE signature_hash=? AND ein=?", pair))
     index = None
     batch = []
     kept = rescored = removed = 0
@@ -122,7 +195,7 @@ def _update_locked(conn, prior, args):
         if new is None:
             conn.execute(f"DELETE FROM {resolver.RESOLVED_TABLE} WHERE grant_id=?", (old["grant_id"],))
             removed += 1
-        elif new != old or (changes.eins and grant_hits(changes, new)):
+        elif new != old or new["grant_id"] in reopened or (changes.eins and grant_hits(changes, new)):
             if index is None:
                 index = resolver.build_org_index(conn, enable_fuzzy=False)
             batch.append(resolver.resolve_with_options(new, index, args))
@@ -136,7 +209,8 @@ def _update_locked(conn, prior, args):
         raise ValueError("Prior grants have changed since certification.")
     if batch:
         resolver.insert_batch(conn, batch, upsert=True, commit=False)
-    if removed or rescored:
+    held = enforce_first_pass_exclusions(conn)
+    if removed or rescored or held:
         resolver.rotate_risk_source_revision(conn)
     save_checkpoint(conn, args, new_identity.hexdigest(), new_grants.hexdigest())
     print(f"First-pass grants: retained={kept:,}, resolved={rescored:,}, removed={removed:,}", flush=True)

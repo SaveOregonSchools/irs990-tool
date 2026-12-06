@@ -12,6 +12,7 @@ from pathlib import Path
 import sqlite3
 
 import common
+from grant_filer_names import matching_names
 from grant_candidate_reuse import LookupChanges, add_identity
 import grant_ai_assist_v1 as enhanced
 import rebuild_irs990_slim_clean as loader
@@ -81,7 +82,7 @@ def plan(conn, xml_dirs=(), bmf_before=None, bmf_after=None):
         if "error" in filing:
             raise ValueError(filing["error"])
         h = filing["header"]
-        names = h["org_name"], h["dba_name"]
+        names = matching_names(h)
         if resolver.clean_text(h["org_name"]):
             for keys, matcher in ((first, resolver), (second, enhanced)):
                 add_identity(keys, matcher, h["ein"], names, h["us_address_line1"],

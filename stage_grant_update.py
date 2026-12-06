@@ -51,14 +51,12 @@ def arguments(argv):
     return args
 
 
-def validate_paths(a):
+def validate_pair(a):
     for path in (a.db, a.prior_db, a.prior_work_db):
         if not path.is_file():
             raise FileNotFoundError(path)
     if not a.work_db.parent.is_dir():
         raise FileNotFoundError(a.work_db.parent)
-    if not a.archive_root.is_dir():
-        raise FileNotFoundError(a.archive_root)
     # Include the live configuration as well as the explicitly named prior pair.
     protected = [a.prior_db, a.prior_work_db, common.DB_PATH, common.GRANT_WORK_DB_PATH]
     for target, other in ((a.db, a.work_db), (a.work_db, a.db)):
@@ -67,7 +65,19 @@ def validate_paths(a):
             ai._reject_database_output_path(Path(companion), [str(p) for p in protected])
     if a.prior_db.samefile(a.prior_work_db):
         raise ValueError("Prior main and work databases must be distinct.")
+
+
+def validate_paths(a):
+    validate_pair(a)
+    if not a.archive_root.is_dir():
+        raise FileNotFoundError(a.archive_root)
     ai.verify_bmf_files(a.bmf_dir, require=True)
+
+
+def reconcile_command(a):
+    return [sys.executable, str(ROOT / "stage_grant_update.py"), "reconcile-applied", "--db", str(a.db),
+            "--work-db", str(a.work_db), "--prior-db", str(a.prior_db), "--prior-work-db", str(a.prior_work_db),
+            "--min-free-gib", str(a.min_free_gib), "--execute"]
 
 
 def commands(a):
@@ -87,7 +97,8 @@ def commands(a):
     yield "reported_ein", enhancement("reported-ein-triage", "--placeholder-action", "human_review")
     yield "unidentifiable", enhancement("nonadjudicable-recipient-triage", "--action", "human_review", "--include-blank-recipient-name")
     yield "rules", enhancement("candidate-rule-decisions", "--rules", GUIDED_CANDIDATE_RULES, "--guided-import-rule-plan")
-    yield "apply_deterministic", enhancement("apply-decisions", "--full-refresh")
+    apply = enhancement("apply-decisions", "--full-refresh") if a.bootstrap else reconcile_command(a)
+    yield "apply_deterministic", apply
     archive_report = a.run_dir / "archive-reconciliation.csv"
     archive = [sys.executable, str(ROOT / "audit_grant_review_archive.py"), *db_args,
                "--prior-db", str(a.prior_db), "--archive-root", str(a.archive_root), "--csv", str(archive_report),
@@ -102,7 +113,7 @@ def commands(a):
         yield "ai", worker + (["--omit-system-message"] if a.omit_system_message else [])
         yield "import_ai", enhancement("import-adjudication-decision-dir", "--in-dir", decisions,
                                        "--audit-dir", a.run_dir / "import-audits", "--require-input-fingerprint", "--fail-on-invalid")
-        yield "apply_ai", enhancement("apply-decisions", "--full-refresh")
+        yield "apply_ai", reconcile_command(a)
     yield "statistics", [sys.executable, str(ROOT / "refresh_data_stats.py"), *db_args,
                           "--grant-stats-csv", str(a.run_dir / "grant-match-stats.csv")]
 
@@ -163,10 +174,89 @@ def verify_stage(a):
         ai._require_candidate_generation_consistency(conn, fast, balanced)
         ai._require_signature_grant_coverage(conn)
         ai._require_adjudicated_decision_integrity(conn, True)
+        ai._check_filed_grant_exclusions(conn)
         conn.execute(f"SELECT * FROM {ai.FINAL_VIEW} LIMIT 1").fetchone()
 
 
+def reconcile_applied(a):
+    """Replace changed matches and remove obsolete ones in a single staged transaction."""
+    validate_pair(a)
+    if not a.work_db.is_file():
+        raise FileNotFoundError(a.work_db)
+    if not math.isfinite(a.min_free_gib) or a.min_free_gib < 0:
+        raise ValueError("The disk reserve must be finite and nonnegative.")
+    paths = [a.db.parent, a.work_db.parent]
+    check_space(paths, a.min_free_gib)
+    ai.configure_grant_work_sidecar(str(a.db), str(a.work_db))
+    with closing(ai._connect_migration_target(str(a.db), str(a.work_db), readonly=False)) as conn:
+        modes = ai._prepare_migration_journal_modes(conn)
+        next_check = 0.0
+        space_error = None
+        def monitor_space():
+            nonlocal next_check, space_error
+            now = time.monotonic()
+            if now >= next_check:
+                next_check = now + 2
+                try:
+                    check_space(paths, a.min_free_gib)
+                except (RuntimeError, OSError) as exc:
+                    space_error = exc
+                    return 1
+            return 0
+        conn.set_progress_handler(monitor_space, 100000)
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            ai._require_table_object(conn, ai.APPLIED_TABLE)
+            ai._require_apply_decision_readiness(conn)
+            ai._hold_excluded_selections(conn)
+            source, params = ai._applied_source_sql(None)
+            # Revocations include grants removed from the queue and newly non-accepted decisions.
+            removed = conn.execute(f"""DELETE FROM {ai.APPLIED_TABLE} AS a WHERE NOT EXISTS (
+                SELECT 1 FROM ({source}) e WHERE e.grant_id=a.grant_id)""", params).rowcount
+            changed = conn.execute(f"""INSERT INTO {ai.APPLIED_TABLE}
+                (grant_id,signature_hash,selected_ein,selected_name,ai_confidence,ai_decision,model,applied_at)
+                SELECT e.grant_id,e.signature_hash,e.selected_ein,e.selected_name,e.confidence,e.decision,e.model,?
+                FROM ({source}) e LEFT JOIN {ai.APPLIED_TABLE} a ON a.grant_id=e.grant_id
+                WHERE {ai.APPLIED_DIFFERENCE}
+                ON CONFLICT(grant_id) DO UPDATE SET signature_hash=excluded.signature_hash,
+                    selected_ein=excluded.selected_ein,selected_name=excluded.selected_name,
+                    ai_confidence=excluded.ai_confidence,ai_decision=excluded.ai_decision,
+                    model=excluded.model,applied_at=excluded.applied_at""", [ai.now_stamp(), *params]).rowcount
+            total = ai._require_staged_applied_matches(conn, ai.APPLIED_TABLE, source, params)
+            conn.execute(f"DROP VIEW IF EXISTS {ai.FINAL_VIEW}")
+            ai._create_final_view(conn)
+            ai._check_filed_grant_exclusions(conn)
+            ai.rotate_risk_source_revision(conn)
+            check_space(paths, a.min_free_gib)
+            conn.commit()
+        except BaseException:
+            conn.set_progress_handler(None, 0)
+            conn.rollback()
+            if space_error is not None:
+                raise space_error
+            raise
+        finally:
+            conn.set_progress_handler(None, 0)
+            ai._restore_migration_journal_modes(conn, modes)
+    print(f"Verified {total:,} applied grant rows. Inserted or updated {changed:,}, removed {removed:,}.", flush=True)
+    return total, changed, removed
+
+
 def main(argv=None):
+    argv = sys.argv[1:] if argv is None else argv
+    if argv[:1] == ["reconcile-applied"]:
+        p = argparse.ArgumentParser(description=reconcile_applied.__doc__)
+        for flag in ("--db", "--work-db", "--prior-db", "--prior-work-db"):
+            p.add_argument(flag, type=lambda path: Path(path).resolve(strict=True), required=True)
+        p.add_argument("--min-free-gib", type=float, default=200)
+        p.add_argument("--execute", action="store_true")
+        a = p.parse_args(argv[1:])
+        validate_pair(a)
+        if a.execute:
+            reconcile_applied(a)
+        else:
+            print(f"Would reconcile accepted grant matches in {a.db} using {a.work_db}.")
+        return 0
     a = arguments(argv)
     validate_paths(a)
     plan = list(commands(a))

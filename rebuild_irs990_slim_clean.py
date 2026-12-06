@@ -21,6 +21,7 @@ from dataclasses import dataclass
 import hashlib
 from itertools import groupby, islice
 import os
+import re
 import sqlite3
 import stat
 import sys
@@ -31,6 +32,7 @@ from typing import Any, Callable, Deque, Dict, Iterable, Iterator, List, Mapping
 import xml.etree.ElementTree as ET
 
 from common import DB_PATH, configured_xml_root
+import grant_filer_names
 from risk_source_identity import (
     RiskSourceIdentity,
     ensure_risk_source_identity,
@@ -1475,6 +1477,30 @@ def should_keep_grant_row(group: ET.Element, row: Mapping[str, Any]) -> bool:
     )
 
 
+def filer_matching_names(root, first_line):
+    def joined(first, second):
+        if not first or not second:
+            return first or second
+        return first + ("" if first.endswith("-") else " ") + second
+
+    second_line = first_text_paths(root, [p.replace("Line1", "Line2") for p in HEADER_PATHS["org_name"]])
+    alias = None
+    for path in ("/Return/ReturnHeader/Filer/DoingBusinessAsNm", "/Return/ReturnHeader/Filer/DBANm"):
+        for node in find_nodes_path_local(root, path):
+            alias = joined(rel_first_text(node, ["BusinessNameLine1Txt"]), rel_first_text(node, ["BusinessNameLine2Txt"]))
+            alias = alias or norm_text(node.text)
+            if alias:
+                break
+        if alias:
+            break
+    legal = joined(first_line, second_line)
+    if legal and not alias:
+        label = re.search(r"\b(?:D\s*/\s*B\s*/\s*A|DBA|DOING BUSINESS AS)\b[\s:.-]+(.+)", legal, re.I)
+        if label:
+            alias = label.group(1).strip()
+    return legal, alias
+
+
 def header_extract(root: ET.Element, p: Path) -> Optional[Dict[str, Any]]:
     rtype = first_text_paths(root, HEADER_PATHS["return_type"])
     tax_year = norm_int(first_text_paths(root, HEADER_PATHS["tax_year"]))
@@ -1484,6 +1510,7 @@ def header_extract(root: ET.Element, p: Path) -> Optional[Dict[str, Any]]:
 
     schema_version = next((v for k, v in root.attrib.items() if local(k).lower().endswith('version')), None)
 
+    org_name = first_text_paths(root, HEADER_PATHS["org_name"])
     return {
         'filing_id': p.stem,
         'source_file': str(p),
@@ -1494,8 +1521,9 @@ def header_extract(root: ET.Element, p: Path) -> Optional[Dict[str, Any]]:
         'schema_version': schema_version,
         'return_ts': first_text_paths(root, HEADER_PATHS["return_ts"]),
         'amended_return_ind': normalize_bool01(first_text_paths(root, HEADER_PATHS["amended"])),
-        'org_name': first_text_paths(root, HEADER_PATHS["org_name"]),
+        'org_name': org_name,
         'dba_name': first_text_paths(root, HEADER_PATHS["dba_name"]),
+        'grant_matching_names': filer_matching_names(root, org_name),
         'in_care_of_name': first_text_paths(root, HEADER_PATHS["incareof"]),
         'us_address_line1': first_text_paths(root, HEADER_PATHS["us1"]),
         'us_address_line2': first_text_paths(root, HEADER_PATHS["us2"]),
@@ -1782,6 +1810,7 @@ def iter_xml_files(root: Path) -> Iterable[str]:
 
 def build_schema(conn: sqlite3.Connection) -> None:
     exec_all(conn, DDL, 'tables')
+    grant_filer_names.create_schema(conn)
     conn.commit()
 
 
@@ -2393,8 +2422,10 @@ def load_data(
         print('[load] no new XML files to load')
         return 0
 
-    def persist(row):
+    grant_filer_names.create_schema(conn)
+    def persist(row, *, replacing=False):
         h = row['header']
+        grant_filer_names.store(conn, h, replacing=replacing)
         ins("""INSERT OR REPLACE INTO returns (
             filing_id, source_file, ein, return_type, tax_year, period_end, schema_version, return_ts, amended_return_ind,
             org_name, dba_name, in_care_of_name, us_address_line1, us_address_line2, city, state, zip,
@@ -2480,7 +2511,7 @@ def load_data(
             conn.execute(f'SAVEPOINT {savepoint}')
             try:
                 _delete_multirow_children(conn, filing_id)
-                persist(row)
+                persist(row, replacing=True)
             except BaseException:
                 conn.execute(f'ROLLBACK TO {savepoint}')
                 conn.execute(f'RELEASE {savepoint}')

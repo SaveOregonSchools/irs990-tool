@@ -10,11 +10,14 @@ import pytest
 import grant_ai_assist_v1 as ai
 import grant_ai_batch_worker as worker
 import grant_candidate_reuse as reuse
+import grant_review_evidence as evidence
 import audit_grant_review_archive as archive_audit
 import plan_grant_update as planner
 import rebuild_irs990_slim_clean as loader
 import resolve_grant_recipients as resolver
 import stage_grant_update as stage
+import grant_filer_names
+import grant_resolver_updates
 
 
 @pytest.fixture(autouse=True)
@@ -189,10 +192,74 @@ def test_staged_reviews_retain_provenance_and_park_changed_evidence(tmp_path):
     held = [json.loads(line) for line in (tmp_path / "release.jsonl").read_text().splitlines()]
     assert {r["signature_hash"] for r in held} == {"ambiguous", "removed"}
     assert all(r["source_decision"]["input_json"] for r in held)
+    with closing(sqlite3.connect(target[0])) as conn:
+        stored = dict(conn.execute(f"SELECT decision_sha256,decision_json FROM {evidence.QUARANTINED}"))
+        assert {evidence.digest(r["source_decision"]):r["source_decision"] for r in held} == {
+            sha:json.loads(original) for sha,original in stored.items()}
     stable = "SELECT signature_hash,model,prompt_hash,input_json,output_json,created_at,auto_accept FROM grant_recipient_ai_decision"
     with closing(sqlite3.connect(prior[0])) as src, closing(sqlite3.connect(target[0])) as dest:
         assert dest.execute(stable).fetchall() == src.execute(stable + " WHERE signature_hash='unchanged'").fetchall()
     assert hashlib.sha256(prior[0].read_bytes()).digest() == source_bytes
+
+    # The candidate that displaced the original selection leaves in a later release.
+    returned = workspace(tmp_path / "returned")
+    clone_fixture(target[0], returned[0])
+    for mode in ("fast", "balanced"):
+        generate(returned, mode, "--stable-order")
+    flags = ["migrate-reviewed-decisions", "--staged-update", "--source-db", str(target[0]),
+             "--db", str(returned[0]), "--work-db", str(returned[1])]
+    def review_again(label, *extra):
+        assert run(label, *extra) == 0
+        with (tmp_path / (label + ".csv")).open(encoding="utf-8-sig") as stream:
+            return {r["signature_hash"]: r for r in csv.DictReader(stream)}
+
+    ready = review_again("returned-preview")
+    assert ready["ambiguous"]["decision_origin"] == "archived_original"
+    assert ready["ambiguous"]["status"] == "eligible"
+    with closing(sqlite3.connect(returned[1])) as conn:
+        conn.execute("UPDATE grant_recipient_signature SET sample_purpose='different evidence' WHERE signature_hash='ambiguous'")
+        conn.commit()
+    assert "ambiguous" not in review_again("different-evidence")
+    with closing(sqlite3.connect(returned[1])) as conn:
+        conn.execute("UPDATE grant_recipient_signature SET sample_purpose='' WHERE signature_hash='ambiguous'")
+        conn.commit()
+    with closing(sqlite3.connect(returned[0])) as conn:
+        evidence.create_table(conn, evidence.EXCLUSIONS)
+        conn.execute(f"INSERT INTO {evidence.EXCLUSIONS} VALUES ('ambiguous','111111111','source conflict','{{}}')")
+        conn.commit()
+    assert "ambiguous" not in review_again("filed-hold")
+    with closing(sqlite3.connect(returned[0])) as conn:
+        conn.execute(f"DELETE FROM {evidence.EXCLUSIONS}")
+        conn.commit()
+    assert review_again("returned-release", "--apply")["ambiguous"]["status"] == "eligible"
+    with closing(sqlite3.connect(prior[0])) as src, closing(sqlite3.connect(returned[0])) as dest:
+        query = stable + " WHERE signature_hash='ambiguous'"
+        assert dest.execute(query).fetchone() == src.execute(query).fetchone()
+        assert dest.execute(f"SELECT count(*) FROM {evidence.QUARANTINED}").fetchone()[0] == len(held)
+
+
+def test_archived_replay_requires_one_original_without_a_newer_decision_or_hold():
+    with closing(sqlite3.connect(":memory:")) as c:
+        c.execute("CREATE TABLE decisions(signature_hash TEXT PRIMARY KEY)")
+        for table in (evidence.QUARANTINED, evidence.WAITING, evidence.EXCLUSIONS):
+            evidence.create_table(c, table)
+        for key in ("ready", "two_originals", "superseded", "held", "legacy_alias", "missing_output", "changed_example"):
+            original = dict(signature_hash=key, candidate_set_hash="candidate-hash", selected_candidate_id="C1",
+                            decision="SELECT_CANDIDATE", output_json='{"decision":"SELECT_CANDIDATE"}')
+            packet = {"grant_recipient_signature":{"signature_hash":key}, "candidates":[
+                {"candidate_id":"C1", "source":"returns_dba_name" if key == "legacy_alias" else "bmf_name"}]}
+            if key == "missing_output":
+                original["output_json"] = None
+            evidence.archive_original(c, original)
+            reasons = ["review_evidence_changed_or_incomplete"]
+            if key != "changed_example":
+                reasons.append("candidate_set_changed")
+            evidence.remember_changed_candidates(c, original, reasons, packet)
+            if key == "two_originals":
+                evidence.archive_original(c, {**original, "selected_candidate_id":"C2"})
+        c.execute("INSERT INTO decisions VALUES ('superseded')")
+        c.execute(f"INSERT INTO {evidence.EXCLUSIONS} VALUES ('held','111111111','different entity','{{}}')")
+        assert [r[0] for r in evidence.waiting_reviews(c, "decisions")] == ["ready"]
 
 
 def test_late_worker_decision_must_match_current_packet(tmp_path):
@@ -303,6 +370,155 @@ def clone_fixture(source, destination):
         old.backup(new)
 
 
+def test_original_grant_proof_survives_sample_change_and_rejects_replacement(tmp_path, monkeypatch):
+    old, target = workspace(tmp_path / "old"), workspace(tmp_path / "stage")
+    key = "unchanged"
+    for pair in (old, target):
+        for mode in ("fast", "balanced"):
+            generate(pair, mode, "--stable-order")
+    ai.configure_grant_work_sidecar(*map(str, old))
+    with closing(ai.connect(str(old[0]))) as c:
+        loader.build_schema(c)
+        example_xml = tmp_path / "filing.xml"
+        original_bytes = b"<Return><Grant>Scholarships</Grant></Return>"
+        example_xml.write_bytes(original_bytes)
+        c.execute("INSERT INTO returns (filing_id,ein,org_name,source_file) VALUES ('filing','123456780','Example Funder',?)", (str(example_xml),))
+        c.execute("""INSERT INTO grants (id,filing_id,business_name_line1_txt,us_city_nm,us_state_abbreviation_cd,
+                     us_zip_cd,cash_grant_amt,purpose_of_grant_txt) VALUES (1,'filing','Fixed Entity','Salem','OR','97301',75,'Scholarships')""")
+        c.execute(f"UPDATE {ai.SIG_TABLE} SET sample_purpose='Scholarships',sample_grantor_ein='123456780',"
+                  "sample_grantor_name='Example Funder' WHERE signature_hash=?", (key,))
+        ai.create_decision_schema(c)
+        sig = c.execute(f"SELECT * FROM {ai.SIG_TABLE} WHERE signature_hash=?", (key,)).fetchone()
+        candidates = ai.candidates_for_signature(c, key, 20)
+        packet = ai.build_ai_input(sig, candidates)
+        output = {"decision": "SELECT_CANDIDATE", "candidate_id": "C1", "confidence": 1,
+                  "confidence_label": "high", "reason_codes": [], "explanation": "Reviewed.", "needs_human_review": False}
+        row = ai.decision_row_tuple(key, packet, candidates, output, ai.validate_ai_output(output, candidates, sig, 0),
+                                    SimpleNamespace(model="fixture-review"))
+        ai.insert_decision(c, row)
+        decision = c.execute(f"SELECT * FROM {ai.DECISION_TABLE}").fetchone()
+        raw = c.execute(evidence.RAW_QUERY, (1,)).fetchone()
+        evidence.create_table(c, evidence.PROOFS)
+        c.execute(f"INSERT INTO {evidence.PROOFS} VALUES (?,?,?,?,?,?,?,?,?,?)", (
+            key, ai.reviewed_decision_digest(decision), 1, "filing", evidence.raw_digest(raw), hashlib.sha256(original_bytes).hexdigest(), 1,
+            evidence.packet_digest(ai._review_evidence(packet)), "123456780", json.dumps(evidence.dependencies(c, key))))
+        proof = c.execute(f"SELECT * FROM {evidence.PROOFS}").fetchone()
+        original = ai._review_evidence(packet)
+        assert evidence.verify_example(c, proof, original, original, decision["selected_ein"])
+        example_xml.write_bytes(b"<Return><Grant>Corrected recipient</Grant></Return>")
+        assert not evidence.verify_example(c, proof, original, original, decision["selected_ein"])
+        example_xml.unlink()
+        assert not evidence.verify_example(c, proof, original, original, decision["selected_ein"])
+        example_xml.write_bytes(original_bytes)
+        # A donor and purpose observed on separate rows do not prove the original example.
+        moved = dict(proof)
+        moved["dependencies_json"] = json.dumps(evidence.dependencies(c, key, xml_paths={"filing":"filing.xml"}))
+        monkeypatch.setenv("IRS_XML_ROOT", str(tmp_path))
+        c.execute("UPDATE returns SET source_file=? WHERE filing_id='filing'", (str(tmp_path / "old_root" / "filing.xml"),))
+        assert evidence.verify_example(c, moved, original, original, decision["selected_ein"])
+        c.execute("UPDATE returns SET source_file=? WHERE filing_id='filing'", (str(tmp_path / "old_root" / "other.xml"),))
+        assert not evidence.verify_example(c, moved, original, original, decision["selected_ein"])
+        c.execute("UPDATE returns SET source_file=? WHERE filing_id='filing'", (str(example_xml),))
+        mixed = json.loads(json.dumps(original))
+        mixed["grant_recipient_signature"]["sample_purpose"] = "A different award"
+        assert not evidence.verify_example(c, proof, mixed, original, decision["selected_ein"])
+        changed = json.loads(json.dumps(original))
+        changed["candidates"][0]["street"] = "Another address"
+        assert not evidence.verify_example(c, proof, original, changed, decision["selected_ein"])
+        changed = json.loads(json.dumps(original))
+        changed["grant_recipient_signature"]["sample_grantor_ein"] = decision["selected_ein"]
+        assert not evidence.verify_example(c, proof, original, changed, decision["selected_ein"])
+        supported = dict(proof)
+        supported["dependencies_json"] = json.dumps(evidence.dependencies(c, key, eins=[decision["selected_ein"]], grants=[1], members=True))
+        assert evidence.verify_example(c, supported, original, original, decision["selected_ein"])
+        c.execute("SAVEPOINT evidence_test")
+        c.execute(f"UPDATE {ai.ORG_IDENTITY_TABLE} SET legal_name='Changed filing' WHERE ein=?", (decision["selected_ein"],))
+        assert not evidence.verify_example(c, supported, original, original, decision["selected_ein"])
+        c.execute("ROLLBACK TO evidence_test")
+        c.execute(f"UPDATE {ai.SIG_GRANT_TABLE} SET signature_hash='another' WHERE grant_id=1")
+        assert not evidence.verify_example(c, proof, original, original, decision["selected_ein"])
+        c.execute("ROLLBACK TO evidence_test")
+        c.execute("RELEASE evidence_test")
+        c.commit()
+    clone_fixture(old[0], target[0])
+    with closing(sqlite3.connect(target[0])) as c:
+        c.execute(f"DROP TABLE {evidence.PROOFS}")
+        c.execute("CREATE TABLE grant_recipient_resolved(grant_id INTEGER PRIMARY KEY)")
+        c.executemany("INSERT INTO grant_recipient_resolved VALUES (?)", [(i,) for i in range(1,9)])
+        c.commit()
+    with closing(sqlite3.connect(target[1])) as c:
+        c.execute("UPDATE grant_recipient_signature SET sample_purpose='Changed sample',sample_grantor_name='Another donor' "
+                  "WHERE signature_hash=?", (key,))
+        c.commit()
+    flags = ["migrate-reviewed-decisions", "--staged-update", "--source-db", str(old[0]), "--db", str(target[0]),
+             "--work-db", str(target[1])]
+
+    def run(label, *extra):
+        path = tmp_path / f"{label}.csv"
+        assert ai.main([*flags, "--audit-csv", str(path), "--quarantine-jsonl", str(path.with_suffix(".jsonl")), *extra]) == 0
+        with path.open(encoding="utf-8-sig") as f:
+            return next(csv.DictReader(f))
+
+    assert run("preview")["reasons"] == "original_filed_grant_verified"
+    with closing(sqlite3.connect(target[0])) as c:
+        assert not evidence.exists(c, evidence.PROOFS)
+        c.execute("UPDATE grants SET cash_grant_amt=76 WHERE id=1")
+        c.commit()
+    assert run("changed")["reasons"] == "original_filed_grant_or_support_changed"
+    with closing(sqlite3.connect(target[0])) as c:
+        c.execute("UPDATE grants SET cash_grant_amt=75 WHERE id=1")
+        c.commit()
+    assert run("release", "--apply")["status"] == "eligible"
+    with closing(sqlite3.connect(target[0])) as c:
+        assert c.execute(f"SELECT count(*) FROM {evidence.PROOFS}").fetchone() == (1,)
+        assert c.execute(f"SELECT input_json,output_json FROM {ai.DECISION_TABLE}").fetchone() == (
+            decision["input_json"],decision["output_json"])
+
+
+def test_recipient_exclusion_blocks_only_the_filed_pair_and_keeps_history(tmp_path):
+    pair = workspace(tmp_path / "stage")
+    for mode in ("fast", "balanced"):
+        generate(pair, mode, "--stable-order")
+    with closing(ai.connect(str(pair[0]))) as c:
+        ai.create_decision_schema(c)
+        key = "unchanged"
+        sig = c.execute(f"SELECT * FROM {ai.SIG_TABLE} WHERE signature_hash=?", (key,)).fetchone()
+        candidates = ai.candidates_for_signature(c, key, 20)
+        payload = {"decision":"SELECT_CANDIDATE", "candidate_id":"C1", "confidence":1, "confidence_label":"high",
+                   "reason_codes":[], "explanation":"Old rule.", "needs_human_review":False}
+        prior = ai.decision_row_tuple(key, ai.build_ai_input(sig, candidates), candidates, payload,
+            ai.validate_ai_output(payload,candidates,sig,0), SimpleNamespace(model="rule:fixture"))
+        ai.insert_decision(c, prior)
+        evidence.create_table(c, evidence.EXCLUSIONS)
+        ein = candidates[0]["ein"]
+        c.execute(f"INSERT INTO {evidence.EXCLUSIONS} VALUES (?,?,?,?)", (key, candidates[1]["ein"], "Other entity.", "{}"))
+        c.commit()
+        ai._hold_excluded_selections(c)
+        assert c.execute(f"SELECT selected_ein FROM {ai.DECISION_TABLE}").fetchone()[0] == ein
+        c.execute(f"INSERT INTO {evidence.EXCLUSIONS} VALUES (?,?,?,?)", (key, ein, "Filed name identifies a different entity.", "{}"))
+        c.commit()
+        ai._hold_excluded_selections(c)
+        ai._hold_excluded_selections(c)
+        held = c.execute(f"SELECT * FROM {ai.DECISION_TABLE}").fetchone()
+        assert (held["decision"],held["auto_accept"],held["selected_ein"]) == ("HUMAN_REVIEW",0,"")
+        assert held["candidate_set_hash"] == ai.candidate_set_fingerprint(candidates)
+        archived = c.execute(f"SELECT decision_json FROM {evidence.HISTORY}").fetchall()
+        assert len(archived) == 1 and json.loads(archived[0][0])["selected_ein"] == ein
+        c.execute("CREATE TABLE visible(grant_id INTEGER PRIMARY KEY, resolved_ein TEXT, final_resolved_ein TEXT)")
+        c.execute("INSERT INTO visible VALUES(1,'',?)", (ein,))
+        with pytest.raises(ValueError, match="excludes EIN"):
+            evidence.check_visible_exclusions(c, "visible", lambda _: key)
+        # A stronger first pass can move this row out of the second-pass work table.
+        c.execute(f"DELETE FROM {ai.SIG_GRANT_TABLE} WHERE grant_id=1")
+        loader.build_schema(c)
+        c.execute("INSERT INTO returns(filing_id) VALUES('example')")
+        c.execute("INSERT INTO grants(id,filing_id,business_name_line1_txt) VALUES(1,'example','Fixed Entity')")
+        c.execute("UPDATE visible SET resolved_ein=?", (ein,))
+        with pytest.raises(ValueError, match="first-pass"):
+            evidence.check_visible_exclusions(c, "visible", lambda _: key)
+        evidence.check_visible_exclusions(c, "visible", lambda _: "legitimate-other-recipient")
+
+
 def raw_main(path):
     with closing(sqlite3.connect(path)) as conn:
         loader.build_schema(conn)
@@ -315,6 +531,94 @@ def raw_main(path):
         loader.build_views_indexes(conn)
         ai.create_decision_schema(conn)
         conn.commit()
+
+
+def test_filed_second_name_line_and_explicit_alias_survive_import_and_legacy_checkpoint(tmp_path):
+    folder = tmp_path / "xml"
+    folder.mkdir()
+    inputs = [
+        ("owner", "123456780", "Retirees of the Inter-", "American Bank", ""),
+        ("real_alias", "987654320", "North Regional", "Charitable Foundation",
+         "<DoingBusinessAsNm><BusinessNameLine1Txt>Real</BusinessNameLine1Txt><BusinessNameLine2Txt>Alias</BusinessNameLine2Txt></DoingBusinessAsNm>"),
+    ]
+    for filing, ein, first, second, dba in inputs:
+        (folder / (filing + ".xml")).write_text(f"""<Return><ReturnHeader><ReturnTypeCd>990</ReturnTypeCd>
+            <TaxYr>2024</TaxYr><Filer><EIN>{ein}</EIN><BusinessName><BusinessNameLine1Txt>{first}</BusinessNameLine1Txt>
+            <BusinessNameLine2Txt>{second}</BusinessNameLine2Txt></BusinessName>{dba}</Filer></ReturnHeader></Return>""")
+    prior, target, reference = [tmp_path / name for name in ("old.db", "target.db", "reference.db")]
+    raw_main(prior)
+    with closing(sqlite3.connect(prior)) as c:
+        c.row_factory = sqlite3.Row
+        loader.load_data(c, [folder], workers=1, chunksize=1, commit_every=1)
+        actual = {r["filing_id"]:(r["legal_name"],r["dba_name"]) for r in c.execute(f"SELECT * FROM {grant_filer_names.TABLE}")}
+        assert actual == {"owner":("Retirees of the Inter-American Bank",""),
+                          "real_alias":("North Regional Charitable Foundation","Real Alias")}
+        c.execute("INSERT INTO grants (id,filing_id,business_name_line1_txt) VALUES (20,'grantor','American Bank')")
+        c.execute("INSERT INTO grants (id,filing_id,business_name_line1_txt) VALUES (21,'grantor','Real Alias')")
+        c.execute(f"DROP TABLE {grant_filer_names.TABLE}")
+        loader.rebuild_canonical(c)
+    resolver.main(["--db", str(prior), "--full-refresh", "--track-updates"])
+    with closing(sqlite3.connect(prior)) as c:
+        version, thresholds = json.loads(c.execute(f"SELECT policy FROM {grant_resolver_updates.TABLE}").fetchone()[0])
+        c.execute(f"UPDATE {grant_resolver_updates.TABLE} SET policy=?", (json.dumps(["nonfuzzy_v1",thresholds]),))
+        assert c.execute("SELECT resolved_ein FROM grant_recipient_resolved WHERE grant_id=20").fetchone()[0] == "123456780"
+        # A certified stage may learn additional filed names after its original resolver pass.
+        grant_filer_names.create_schema(c)
+        for p in folder.glob("*.xml"):
+            grant_filer_names.store(c, loader.extract_file(str(p))["header"])
+        c.commit()
+    clone_fixture(prior, target)
+    clone_fixture(prior, reference)
+    resolver.main(["--db", str(target), "--update-from", str(prior)])
+    resolver.main(["--db", str(reference), "--full-refresh"])
+    with closing(sqlite3.connect(target)) as c, closing(sqlite3.connect(reference)) as full:
+        q = "SELECT grant_id,resolved_ein FROM grant_recipient_resolved ORDER BY grant_id"
+        assert c.execute(q).fetchall() == full.execute(q).fetchall()
+        matched = dict(c.execute(q))
+        assert not matched[20] and matched[21] == "987654320"
+    ai.configure_grant_work_sidecar(str(target), str(tmp_path / "names-work.db"))
+    with closing(ai.connect(str(target))) as c:
+        ai.create_identity_schema(c, create_fts=False)
+        ai.import_returns_identity(c, 100, False)
+        names = {(r["source"],r["display_name"]) for r in c.execute(f"SELECT * FROM {ai.ORG_IDENTITY_TABLE}")}
+        assert ("returns_org_name","Retirees of the Inter-American Bank") in names
+        assert ("returns_dba_name","American Bank") not in names
+        assert ("returns_dba_name","Real Alias") in names
+
+
+def test_first_pass_ein_hold_survives_retries_and_reopens_after_withdrawal(tmp_path):
+    old, held, reopened = [tmp_path / name for name in ("prior.db", "held.db", "reopened.db")]
+    raw_main(old)
+    with closing(sqlite3.connect(old)) as c:
+        c.execute("INSERT INTO grants(id,filing_id,business_name_line1_txt,us_state_abbreviation_cd) VALUES(5,'grantor','Original Recipient','OR')")
+        c.commit()
+    resolver.main(["--db", str(old), "--full-refresh", "--track-updates"])
+    clone_fixture(old, held)
+    with closing(sqlite3.connect(held)) as c:
+        c.row_factory = sqlite3.Row
+        key = ai.reported_grant_signature(evidence.displayed_example(c.execute(evidence.RAW_QUERY, (1,)).fetchone()))
+        evidence.create_table(c, evidence.EXCLUSIONS)
+        c.execute(f"INSERT INTO {evidence.EXCLUSIONS} VALUES (?,?,?,?)", (key, "111111111", "Filed payee differs", "{}"))
+        c.commit()
+    run = ["--db", str(held), "--update-from", str(old)]
+    resolver.main(run)
+    resolver.main(run)
+    with closing(sqlite3.connect(held)) as c:
+        assert c.execute("SELECT resolved_ein,match_method FROM grant_recipient_resolved WHERE grant_id=1").fetchone() == ("", "filed_recipient_hold")
+        assert c.execute("SELECT resolved_ein FROM grant_recipient_resolved WHERE grant_id=5").fetchone() == ("111111111",)
+        [(gid, sha, record)] = c.execute(f"SELECT grant_id,resolution_sha256,resolution_json FROM {evidence.FIRST_PASS_HISTORY}")
+        assert gid == 1 and json.loads(record)["resolved_ein"] == "111111111"
+        assert evidence.digest(json.loads(record)) == sha
+    clone_fixture(held, reopened)
+    with closing(sqlite3.connect(reopened)) as c:
+        c.execute(f"DELETE FROM {evidence.EXCLUSIONS}")
+        c.commit()
+    # A different input ledger invalidates the already-completed retry path.
+    with pytest.raises(ValueError, match="differ from the prior certified output"):
+        resolver.main(["--db", str(reopened), "--update-from", str(old)])
+    resolver.main(["--db", str(reopened), "--update-from", str(held)])
+    with closing(sqlite3.connect(reopened)) as c:
+        assert c.execute("SELECT resolved_ein FROM grant_recipient_resolved WHERE grant_id=1").fetchone() == ("111111111",)
 
 
 def test_selective_first_pass_matches_full_after_amendment_and_removal(tmp_path, monkeypatch):

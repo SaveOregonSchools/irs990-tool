@@ -443,6 +443,36 @@ class AppPagesAndStatsTests(unittest.TestCase):
                 )
             )
 
+    def test_resolver_statistics_preserve_overlaps_blanks_and_null_amounts(self):
+        stats = refresh_data_stats.grant_stats
+        with sqlite3.connect(":memory:") as conn:
+            conn.row_factory = sqlite3.Row
+            conn.execute("ATTACH DATABASE ':memory:' AS grant_work")
+            conn.executescript(f"""
+                CREATE TABLE {stats.RESOLVED_TABLE}(resolved_ein,recipient_reported_ein,total_amount,confidence,
+                    warning_flags,match_status,match_method);
+                CREATE VIEW {stats.FINAL_VIEW} AS SELECT resolved_ein AS final_resolved_ein,
+                    match_method AS final_match_source,confidence AS final_confidence FROM {stats.RESOLVED_TABLE};
+            """)
+            conn.executemany(f"INSERT INTO {stats.RESOLVED_TABLE} VALUES (?,?,?,?,?,?,?)", [
+                ("123456789", None, 10.50, 0.92, "", "matched", "name"),
+                (" ", " ", None, 0.70, "flag", "open", None),
+                ("987654321", "987654321", -2, 0.85, None, "matched", "reported"),
+                (None, "123456789", 7, None, "  ", "open", None),
+            ])
+            # This fixture only has first-pass data and its final view.
+            rows = stats.collect_stats(conn)
+        got = {(r["metric"],r["bucket"]):(r["count"],r["total_amount"]) for r in rows}
+        self.assertEqual(got["reported_ein_vs_resolved","reported_blank_and_resolved"], (1,10.5))
+        self.assertEqual(got["reported_ein_vs_resolved","reported_blank_and_unresolved"], (1,0))
+        self.assertEqual(got["reported_ein_vs_resolved","reported_nonblank_and_resolved"], (1,-2))
+        self.assertEqual(got["reported_ein_vs_resolved","reported_nonblank_and_unresolved"], (1,7))
+        self.assertEqual(got["review_pool","confidence_lt_0_70"], (0,0))
+        self.assertEqual(got["review_pool","warnings_present"], (1,0))
+        self.assertEqual(got["review_pool","unresolved_or_low_confidence_or_warning"], (3,5))
+        self.assertEqual(got["final_resolved_ein","blank_unresolved"], (2,None))
+        self.assertEqual(got["final_match_source","(missing)"], (2,None))
+
 
 if __name__ == "__main__":
     unittest.main()

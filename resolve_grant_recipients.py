@@ -63,6 +63,7 @@ from pathlib import Path
 from typing import Dict, Iterable, Iterator, List, Optional, Sequence, Tuple
 
 from risk_source_identity import rotate_risk_source_revision
+from grant_filer_names import org_input_sql
 
 DEFAULT_DB = str(Path(__file__).resolve().parent / "db" / "irs990.db")
 RESOLVED_TABLE = "grant_recipient_resolved"
@@ -319,16 +320,6 @@ class OrgIndex:
                 self.fuzzy_pool_city_state[(cand.city, cand.state)].append(cand)
 
 
-ORG_INPUT_SQL = """
-    SELECT r.ein, r.org_name, r.dba_name, r.city, r.state, r.zip, r.us_address_line1,
-           r.filing_id, COALESCE(c.tax_year, r.tax_year) AS tax_year
-    FROM returns r
-    LEFT JOIN canonical_by_ein_year c ON c.filing_id = r.filing_id
-    WHERE r.ein IS NOT NULL AND TRIM(r.ein) <> ''
-      AND r.org_name IS NOT NULL AND TRIM(r.org_name) <> ''
-"""
-
-
 def iter_org_candidates(conn: sqlite3.Connection) -> Iterator[OrgCandidate]:
     """Load historical org names/addresses from returns.
 
@@ -337,7 +328,7 @@ def iter_org_candidates(conn: sqlite3.Connection) -> Iterator[OrgCandidate]:
     index keeps the latest row for direct EIN matching but keeps aliases for
     name/address matching.
     """
-    for r in conn.execute(ORG_INPUT_SQL):
+    for r in conn.execute(org_input_sql(conn)):
         ein = digits9(r["ein"])
         name = clean_text(r["org_name"])
         if not ein or not name:
@@ -903,6 +894,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         if (not args.dry_run) and defer_indexes:
             print("Bulk load complete; creating indexes after load...", flush=True)
             create_resolved_indexes(conn)
+        if not args.dry_run:
+            from grant_resolver_updates import enforce_first_pass_exclusions
+            with conn:
+                enforce_first_pass_exclusions(conn)
         if args.track_updates:
             from grant_resolver_updates import certify_full_run
             certify_full_run(conn, args)
