@@ -10,8 +10,12 @@ REPORTED = "filed_identity_reported"
 CORRECTED = "filed_identity_corrected"
 SCHEDULE_REPORTED = "filed_schedule_reported"
 SCHEDULE_CORRECTED = "filed_schedule_corrected"
-MATCHED_SQL = """('filed_identity_reported','filed_identity_corrected','filed_schedule_reported',
-                  'filed_schedule_corrected','reported_ein_filed_name_and_address')"""
+DOCUMENTED_REPORTED = "reported_ein_corroborated_filing"
+CHECK_DONOR = "check_filed_donor_identity"
+DONOR_PENDING = "reported_ein_needs_filed_donor"
+FILED_METHODS_SQL = """('filed_identity_reported','filed_identity_corrected','filed_schedule_reported',
+    'filed_schedule_corrected','reported_ein_filed_name_and_address','reported_ein_corroborated_filing',
+    'reported_ein_needs_filed_donor')"""
 
 
 def grant_subsection(value):
@@ -186,3 +190,65 @@ def known_filed_recipient(index, reported, row, name, address, city, state, zipc
     if any(p.ein!=reported and supports(p) for p in others):
         return None
     return max(own,key=lambda p:(p.tax_year,p.filing_id,p.name_norm))
+
+
+@lru_cache(maxsize=32768)
+def annotated_legal_name(official, dba):
+    """Read the principal's name from an explicit annotation on its own return."""
+    from resolve_grant_recipients import normalize_name
+    former = re.fullmatch(r"(.+?)\s+\(\s*(?:FKA|F/K/A|FORMERLY KNOWN AS)\s+[^()]+\)\s*", official, re.I)
+    if former:
+        return normalize_name(former[1])
+    alias = re.fullmatch(r"(.+?)\s+(?:DBA|D/B/A|DOING BUSINESS AS)\s+(.+)", official, re.I)
+    if alias and dba and normalize_name(alias[2]) == normalize_name(dba):
+        return normalize_name(alias[1])
+    return ""
+
+
+def corroborating_street(filed, paid):
+    filed, paid = payment_street(filed), payment_street(paid)
+    def without_unit_marker(street):
+        return re.sub(r"\s+(?:STE|SUITE|NO|UNIT)\s+([A-Z0-9-]+)$", r" \1", street)
+    if filed == paid or without_unit_marker(filed) == without_unit_marker(paid):
+        return True
+    if re.fullmatch(r"\d+\s+.+", paid) and filed.startswith(paid + " "):
+        return filed[len(paid)+1:] in {"ST", "DR", "RD", "AVE", "BLVD", "LN", "CT", "WAY", "PL"}
+    # Historical address fields sometimes truncate HALL to HAL at the very end.
+    building = re.fullmatch(r"([A-Z]{5,}) HALL", paid)
+    return bool(building and re.search(r"\b" + building[1] + r" HAL(?:L)?$", filed))
+
+
+def corroborated_reported_recipient(index, reported, row, name, address, city, state, zipcode):
+    """A separately named payee or an explicit DBA annotation can substantiate a shorter grant label."""
+    year = row["filed_tax_year"] if "filed_tax_year" in row.keys() else row["tax_year"]
+    if not all((year, name, address, city, state, zipcode)) or len(name.split()) < 2 or row["grantor_ein"] == reported:
+        return None, False
+    if re.search(r"\bFISCAL(?:LY)? (?:SPONSOR\w*|AGENT|INTERMEDIARY)\b", str(row["purpose_of_grant_txt"] or "").upper()):
+        return None, False
+    given = grant_subsection(row["ircsection_desc"]) if "ircsection_desc" in row.keys() else None
+    def plausible(p):
+        return (p.tax_year is not None and 0 <= year-p.tax_year <= 5 and
+                (p.city, p.state, p.zip5) == (city, state, zipcode) and corroborating_street(p.address_norm, address) and
+                (annotated_legal_name(p.org_name, p.dba_name) == name or p.name_norm == name or p.name_norm.startswith(name + " OF ")))
+    own = [p for p in index.filed_by_ein.get(reported, ()) if plausible(p)]
+    if not own or (given and any(p.subsection and p.subsection != given for p in own)):
+        return None, False
+    accepted_labels = {name, name + " OF " + city}
+    if len(city.split()) > 1 and any(p.name_norm.startswith(name + " OF " + city) for p in own):
+        accepted_labels.add(name + " OF " + "".join(word[0] for word in city.split()))
+    declared = index.disclosure_names(row["filing_id"]) if "filing_id" in row.keys() else {}
+    payees = {ein for ein, labels in declared.items() if labels & accepted_labels}
+    if payees and payees != {reported}:
+        return None, False
+    supported = []
+    for p in own:
+        nearby = chain(index.by_addr_zip.get((p.address_norm, zipcode), ()), index.by_addr_zip.get((address, zipcode), ()))
+        occupants = [q for q in nearby if q.ein != reported
+                     and q.tax_year is not None and 0 <= year-q.tax_year <= 5]
+        if any(plausible(q) for q in occupants) or any(q.ein != reported and plausible(q) for q in index.by_name_zip.get((name, zipcode), ())):
+            return None, False
+        if payees == {reported} or (not occupants and given and p.subsection == given
+                                   and annotated_legal_name(p.org_name, p.dba_name) == name):
+            supported.append(p)
+    choice = max(supported, key=lambda p:(p.tax_year, p.filing_id, p.name_norm), default=None)
+    return choice, choice is None and not payees

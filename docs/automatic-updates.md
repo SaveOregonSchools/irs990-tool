@@ -97,6 +97,8 @@ On an AI-enabled run, documentary reviews are checked before creating model pack
 
 The stage also tracks additional EINs cited in the documentary review and other filers claiming the same exact name, street and ZIP. An affecting third-party filing or BMF identity change sends that grant back for review. When a new payment first exposes competing EINs, the resolver can read their retained returns and the donor's disclosures during the same update. It records the disagreement and recalculates the affected grants before optional AI adjudication. When local XML is unavailable, the updater still preserves a competing identity and its original payment details. An absent filer in the next release keeps a documented disagreement open until other evidence settles it.
 
+For a shorter grant label, the resolver can verify the principal name in an explicit DBA or former-name annotation on the recipient's own dated return. It checks the filed address and retains suite numbers. A matching grant-maker disclosure can distinguish affiliates at one office or confirm a named campus building. Conflicting EINs in the disclosures and co-located claimants using the same payee name keep the grant open.
+
 ### Backfill older grant records
 
 Historical grants can acquire the same payee protection from retained XML before matching. Supply `--payee-evidence` and `--payee-xml-root` to the staging runner. It verifies the reviewed source rows and fills the missing raw fields in one transaction before the first-pass resolver runs. The file remains local. The evidence database hash is part of the resumable run's input record.

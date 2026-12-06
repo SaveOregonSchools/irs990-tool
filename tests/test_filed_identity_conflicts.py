@@ -277,3 +277,67 @@ def test_trustee_geographic_name_and_full_mail_stop_can_confirm_a_reported_ein()
     assert conflict.known_filed_recipient(idx,REPORTED,grant,*fields)==owner
     assert conflict.known_filed_recipient(idx,REPORTED,grant,fields[0],"616 W 131ST ST",*fields[2:]) is None
     assert conflict.known_filed_recipient(idx,REPORTED,dict(grant,ircsection_desc="501(c)(9)"),*fields) is None
+
+
+def test_explicit_filed_names_and_donor_declarations_support_short_grant_labels():
+    def match(official, dba, filed_address, name, paid_address, declarations, other=None):
+        idx = resolver.OrgIndex(enable_fuzzy=False)
+        org = replace(profile(REPORTED,official,3,street=filed_address),dba_name=dba)
+        idx.add(org)
+        if other:
+            idx.add(profile(COMPETITOR,other,3,street=filed_address))
+        idx.disclosure_names = lambda filing: declarations
+        grant = dict(filed_tax_year=2023,filing_id="return",grantor_ein="987654321",purpose_of_grant_txt="Programs",ircsection_desc="501(c)(3)")
+        return conflict.corroborated_reported_recipient(idx,REPORTED,grant,name,resolver.normalize_address(paid_address),"SALEM","OR","97301")
+    museum = ("River Museum Inc DBA Science Center","Science Center","4301 Lawndale Drive","RIVER MUSEUM","4301 Lawndale")
+    assert match(*museum, {})[0].ein == REPORTED
+    assert match(*museum, {}, other="River Housing")[0] is None
+    assert match(*museum, {COMPETITOR:{"RIVER MUSEUM"}})[0] is None
+    assert match(museum[0],"Another Alias",*museum[2:],{})[0] is None
+    housing = ("Alder Housing (FKA Local Housing Corporation)","","3460 East Bayshore Road NO 104","ALDER HOUSING","3460 East Bayshore Road STE 104")
+    assert match(*housing,{},other="Alder Housing Management") == (None, True)
+    assert match(*housing,{REPORTED:{"ALDER HOUSING"}},other="Alder Housing Management")[0].ein == REPORTED
+    assert match(*housing,{REPORTED:{"ALDER HOUSING"}},other="Alder Housing")[0] is None
+    assert match(*housing[:4],"3460 East Bayshore Road STE 102",{REPORTED:{"ALDER HOUSING"}})[0] is None
+    campus = ("Coastal University of Science and Technology","","515 Main Rd 1350 Boulder Hal","COASTAL UNIVERSITY","BOULDER HALL")
+    assert match(*campus,{REPORTED:{"COASTAL UNIVERSITY"}})[0].ein == REPORTED
+    assert match(*campus[:4],"ANOTHER HALL",{REPORTED:{"COASTAL UNIVERSITY"}})[0] is None
+
+
+def test_new_donor_evidence_and_a_colocated_claimant_reopen_a_short_name(tmp_path):
+    from test_incremental_grant_matching import raw_main, clone_fixture
+    import grant_filing_disclosures as declarations
+    prior, updated, disputed, full = (tmp_path / p for p in ("prior.db","updated.db","disputed.db","full.db"))
+    raw_main(prior)
+    def add_filer(c, fid, ein, name):
+        c.execute("""INSERT INTO returns(filing_id,ein,tax_year,return_type,org_name,us_address_line1,city,state,zip)
+            VALUES(?,?,2023,'990',?,'3460 Bayshore Road NO 104','SALEM','OR','97301')""", (fid,ein,name))
+        c.execute(f"INSERT INTO {filer.FACTS} VALUES(?,?,3,?)",(fid,ein,"a"*64))
+    with closing(sqlite3.connect(prior)) as c:
+        add_filer(c,"owner",REPORTED,"Alder Housing (FKA Metropolitan Rental Assistance Corporation)")
+        add_filer(c,"tenant",COMPETITOR,"Rental Services Corporation")
+        c.execute("""INSERT INTO grants(id,filing_id,recipient_ein,business_name_line1_txt,us_address_line1_txt,
+            us_city_nm,us_state_abbreviation_cd,us_zip_cd,ircsection_desc) VALUES(10,'grantor',?,'Alder Housing',
+            '3460 Bayshore Road STE 104','Salem','OR','97301','501(c)(3)')""",(REPORTED,))
+        loader.rebuild_canonical(c)
+        c.commit()
+    def result(db):
+        with closing(sqlite3.connect(db)) as c:
+            return c.execute("SELECT resolved_ein,match_method FROM grant_recipient_resolved WHERE grant_id=10").fetchone()
+    resolver.main(["--db",str(prior),"--full-refresh","--track-updates"])
+    assert result(prior) == ("",conflict.DONOR_PENDING)
+    clone_fixture(prior,updated)
+    with closing(sqlite3.connect(updated)) as c:
+        declarations.store(c,"grantor","b"*64,[(REPORTED,"Alder Housing","IdRelatedTaxExemptOrgGrp")])
+        c.commit()
+    resolver.main(["--db",str(updated),"--update-from",str(prior)])
+    assert result(updated) == (REPORTED,conflict.DOCUMENTED_REPORTED)
+    clone_fixture(updated,disputed)
+    with closing(sqlite3.connect(disputed)) as c:
+        add_filer(c,"claimant","345678901","Alder Housing (FKA River Valley Corporation)")
+        loader.rebuild_canonical(c)
+        c.commit()
+    clone_fixture(disputed,full)
+    resolver.main(["--db",str(disputed),"--update-from",str(updated)])
+    resolver.main(["--db",str(full),"--full-refresh","--track-updates"])
+    assert result(disputed) == result(full) and result(full)[0] == ""

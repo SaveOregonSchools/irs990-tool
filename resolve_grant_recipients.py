@@ -626,6 +626,15 @@ def resolve_one(row: sqlite3.Row, idx: OrgIndex, enable_fuzzy: bool, fuzzy_thres
         if cand is not None:
             method, status, confidence = "reported_ein_filed_name_and_address", "ein_exact", 0.99
             nscore, ascore, warnings = ratio(name_norm, cand.name_norm), ratio(addr_norm, cand.address_norm), []
+        else:
+            cand, needs_donor = filed_conflicts.corroborated_reported_recipient(
+                idx, reported_ein, row, name_norm, addr_norm, city, state, z5)
+            if cand is not None:
+                method, status, confidence = filed_conflicts.DOCUMENTED_REPORTED, "ein_exact", 0.99
+                nscore, ascore, warnings = ratio(name_norm, cand.name_norm), ratio(addr_norm, cand.address_norm), []
+            elif needs_donor:
+                method = filed_conflicts.DONOR_PENDING
+                warnings.append(filed_conflicts.CHECK_DONOR)
 
     if cand is None:
         method = filed_reason or method or "none"
@@ -690,7 +699,7 @@ def result_to_tuple(r: MatchResult) -> Tuple[object, ...]:
 
 
 FILED_CONFLICT_INDEX = f"""CREATE INDEX IF NOT EXISTS idx_grr_filed_conflict ON {RESOLVED_TABLE}(grant_id)
-    WHERE match_method IN {filed_conflicts.MATCHED_SQL}"""
+    WHERE match_method IN {filed_conflicts.FILED_METHODS_SQL}"""
 
 RESOLVED_INDEXES = [
     FILED_CONFLICT_INDEX,

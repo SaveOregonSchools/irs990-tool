@@ -25,7 +25,7 @@ def conflict_query(conn):
         prior = conn.execute("SELECT policy FROM grant_resolver_checkpoint WHERE id=1").fetchone()
         if prior and json.loads(prior[0])[0] == "nonfuzzy_v3_filed_conflicts":
             sql += f""" UNION ALL SELECT grant_id,recipient_reported_ein,resolved_ein,warning_flags FROM grant_recipient_resolved
-                WHERE match_method IN {conflicts.MATCHED_SQL}"""
+                WHERE match_method IN {conflicts.FILED_METHODS_SQL}"""
     return sql
 
 
@@ -186,7 +186,7 @@ class FilingDiscoveries:
 
     def observe(self, row, result, index):
         warnings = result.warning_flags
-        if "competing_ein=" not in warnings and "compared_filed_ein=" not in warnings:
+        if "competing_ein=" not in warnings and "compared_filed_ein=" not in warnings and conflicts.CHECK_DONOR not in warnings:
             return
         import resolve_grant_recipients as resolver
         key = resolver.comparison_key(row)

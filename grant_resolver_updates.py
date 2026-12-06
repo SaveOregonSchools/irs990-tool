@@ -247,16 +247,28 @@ def _update_locked(conn, prior, args, discoveries=None):
             if ein in fact_changes.eins:
                 reopened.add(gid)
     if (affected_eins or changed_donors) and not transition:
-        cols = "grant_id,filing_id,recipient_reported_ein,resolved_ein,warning_flags"
+        cols = "grant_id,filing_id,recipient_reported_ein,resolved_ein,warning_flags,match_method"
         disputed = prior.execute(f"""SELECT {cols} FROM {resolver.RESOLVED_TABLE}
             WHERE match_status IN ('conflicting_ein_match','possible_bad_ein_corrected')
             UNION ALL SELECT {cols} FROM {resolver.RESOLVED_TABLE}
-            WHERE match_method IN {conflicts.MATCHED_SQL}""")
-        for gid, filing, reported, selected, warnings in disputed:
+            WHERE match_method IN {conflicts.FILED_METHODS_SQL}""")
+        address_changes = {}
+        for gid, filing, reported, selected, warnings, method in disputed:
             fact_sensitive.add(gid)
             rivals = re.findall(r"(?:competing_ein|compared_filed_ein)=([0-9]{9})\b", warnings or "")
             if filing in changed_donors or reported in affected_eins or selected in affected_eins or any(ein in affected_eins for ein in rivals):
                 reopened.add(gid)
+            elif affected_eins and method in (conflicts.DOCUMENTED_REPORTED, conflicts.DONOR_PENDING):
+                if reported not in address_changes:
+                    # A rival can appear at the full street in the recipient's own return,
+                    # even when the grant used a short address or a campus building.
+                    places = prior.execute("SELECT DISTINCT us_address_line1,city,state,zip FROM returns WHERE ein=?", (reported,))
+                    address_changes[reported] = any(
+                        lookup.exact_hit("", "", resolver.normalize_address(street), resolver.clean_text(city).upper(),
+                                         resolver.clean_text(state).upper(), resolver.zip5(zipcode))
+                        for street, city, state, zipcode in places for lookup in (changes, fact_changes))
+                if address_changes[reported]:
+                    reopened.add(gid)
     if transition:
         conn.execute(resolver.FILED_CONFLICT_INDEX)
         reopened.update(r[0] for r in prior.execute(f"SELECT grant_id FROM {resolver.RESOLVED_TABLE} WHERE match_status IN (?,?)",
