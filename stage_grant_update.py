@@ -31,6 +31,8 @@ def arguments(argv):
     p.add_argument("--bmf-dir", type=Path, default=ROOT / "eo-bmf")
     p.add_argument("--archive-root", type=Path, default=ROOT / "imports", help="Local worker decision directory or parent of ai_decisions_* directories")
     p.add_argument("--prior-review-audit", type=Path, help="Previous applied decision-migration CSV for rechecking quarantines")
+    p.add_argument("--payee-evidence", type=Path, default=argparse.SUPPRESS, help="Reviewed historical paid-grant XML evidence database")
+    p.add_argument("--payee-xml-root", type=Path, default=argparse.SUPPRESS, help="Root of the retained XML for --payee-evidence (default: IRS_XML_ROOT)")
     p.add_argument("--bootstrap", action="store_true", help="Certify a first release using complete resolver and candidate passes")
     p.add_argument("--ai", action="store_true", help="Run Ollama on the eligible undecided queue after deterministic application")
     p.add_argument("--ai-min-total-amount", type=float, default=0, help="Inclusive total dollars across grants sharing a recipient signature")
@@ -45,6 +47,14 @@ def arguments(argv):
         setattr(args, key, getattr(args, key).expanduser().resolve())
     if args.prior_review_audit:
         args.prior_review_audit = args.prior_review_audit.expanduser().resolve(strict=True)
+    if hasattr(args, "payee_evidence"):
+        args.payee_evidence = args.payee_evidence.expanduser().resolve(strict=True)
+        root = getattr(args, "payee_xml_root", None) or common.configured_xml_root()
+        if not root or not root.is_dir():
+            p.error("--payee-evidence requires the retained XML directory in --payee-xml-root or IRS_XML_ROOT.")
+        args.payee_xml_root = root.expanduser().resolve(strict=True)
+    elif hasattr(args, "payee_xml_root"):
+        p.error("--payee-xml-root accompanies --payee-evidence.")
     for number in (args.ai_min_total_amount, args.min_free_gib):
         if not math.isfinite(number) or number < 0:
             p.error("Dollar threshold and free-space reserve must be finite, nonnegative values.")
@@ -59,6 +69,8 @@ def validate_pair(a):
         raise FileNotFoundError(a.work_db.parent)
     # Include the live configuration as well as the explicitly named prior pair.
     protected = [a.prior_db, a.prior_work_db, common.DB_PATH, common.GRANT_WORK_DB_PATH]
+    if getattr(a, "payee_evidence", None):
+        protected.append(a.payee_evidence)
     for target, other in ((a.db, a.work_db), (a.work_db, a.db)):
         ai._reject_database_output_path(target, [str(p) for p in [*protected, other]])
         for companion in ai._database_and_companion_paths(str(target))[1:]:
@@ -87,6 +99,10 @@ def commands(a):
         return [sys.executable, str(ROOT / "grant_ai_assist_v1.py"), task, *db_args, *map(str, flags)]
     resolver = ["--full-refresh", "--track-updates"] if a.bootstrap else ["--update-from", str(a.prior_db)]
     candidates = ["--stable-order"] if a.bootstrap else ["--reuse-work-db", str(a.prior_work_db)]
+    if getattr(a, "payee_evidence", None):
+        yield "filed_payees", [sys.executable, str(ROOT / "backfill_grant_payees.py"), "--db", main,
+                "--prior-db", str(a.prior_db), "--evidence-db", str(a.payee_evidence), "--xml-root", str(a.payee_xml_root),
+                "--min-free-gib", str(a.min_free_gib), "--execute"]
     yield "resolve", [sys.executable, str(ROOT / "resolve_grant_recipients.py"), "--db", main, *resolver]
     yield "identities", enhancement("build-identity", "--bmf-dir", a.bmf_dir, "--full-refresh")
     yield "signatures", enhancement("build-signatures", "--full-refresh")
@@ -141,6 +157,10 @@ def sqlite_stamp(path):
 
 def input_hashes(a):
     files = [a.bmf_dir / n for n in ai.BMF_FILES] + archives(a.archive_root)
+    if getattr(a, "payee_evidence", None):
+        if len(sqlite_stamp(a.payee_evidence)) != 1:
+            raise ValueError("The payee evidence database needs a completed SQLite checkpoint.")
+        files.append(a.payee_evidence)
     if a.prior_review_audit:
         files.append(a.prior_review_audit)
     return {str(path): file_digest(path) for path in files}

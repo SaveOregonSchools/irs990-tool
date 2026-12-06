@@ -1545,6 +1545,49 @@ def header_extract(root: ET.Element, p: Path) -> Optional[Dict[str, Any]]:
     }
 
 
+def extract_paid_grants(groups: Sequence[ET.Element], hdr: Mapping[str, Any]) -> List[Dict[str, Any]]:
+    grants = []
+    for ordinal, g in enumerate(groups, 1):
+        row = {
+            'filing_id': hdr['filing_id'],
+            'filer_ein': hdr['ein'],
+            'filer_name': hdr['org_name'],
+            'recipient_ein': descendants_first_by_col(g, 'recipient_ein'),
+            'business_name_line1_txt': (
+                descendants_first_by_col(g, 'business_name_line1_txt')
+                or rel_first_text(g, ['RecipientBusinessName/BusinessNameLine1Txt'])
+            ),
+            'business_name_line2_txt': (
+                descendants_first_by_col(g, 'business_name_line2_txt')
+                or rel_first_text(g, ['RecipientBusinessName/BusinessNameLine2Txt'])
+            ),
+            'us_address_line1_txt': descendants_text_first(g, ['AddressLine1Txt']),
+            'us_address_line2_txt': descendants_text_first(g, ['AddressLine2Txt']),
+            'us_city_nm': descendants_text_first(g, ['CityNm']),
+            'us_state_abbreviation_cd': descendants_text_first(g, ['StateAbbreviationCd']),
+            'us_zip_cd': descendants_text_first(g, ['ZIPCd', 'ZipCd']),
+            'foreign_address_line1_txt': descendants_text_first(g, ['ForeignAddressLine1Txt']),
+            'foreign_city_nm': descendants_text_first(g, ['ForeignCityNm']),
+            'foreign_province_or_state_nm': descendants_text_first(g, ['ProvinceOrStateNm']),
+            'foreign_postal_cd': descendants_text_first(g, ['ForeignPostalCd']),
+            'foreign_country_cd': descendants_text_first(g, ['CountryCd']),
+            'ircsection_desc': descendants_text_first(g, ['IRCSectionDesc']),
+            'cash_grant_amt': first_present(
+                descendants_num_by_col(g, 'cash_grant_amt'),
+                norm_num(descendants_text_first(g, ['Amt']))
+            ),
+            'non_cash_assistance_amt': descendants_num_by_col(g, 'non_cash_assistance_amt'),
+            'non_cash_assistance_desc': descendants_text_first(g, ['NonCashAssistanceDesc']),
+            'valuation_method_used_desc': descendants_text_first(g, ['ValuationMethodUsedDesc']),
+            'purpose_of_grant_txt': descendants_text_first(g, ['PurposeOfGrantTxt', 'GrantOrContributionPurposeTxt']),
+        }
+        evidence = grant_filed_payees.group_evidence(g, row, ordinal)
+        if should_keep_grant_row(g, row) or evidence.get('recipient_person_nm'):
+            row.update(evidence)
+            grants.append(row)
+    return grants
+
+
 def extract_file(file_path: str) -> Dict[str, Any]:
     p = Path(file_path)
     try:
@@ -1655,45 +1698,7 @@ def extract_file(file_path: str) -> Dict[str, Any]:
         'person_nm': one_of(fns['990EZ'] if fns['990EZ'] is not None else root, ['IndividualWithBooksNm', 'PersonNm'])
     }
 
-    grants = []
-    for ordinal, g in enumerate(find_groups(root, GROUP_TAGS['grants']), 1):
-        row = {
-            'filing_id': filing_id,
-            'filer_ein': hdr['ein'],
-            'filer_name': hdr['org_name'],
-            'recipient_ein': descendants_first_by_col(g, 'recipient_ein'),
-            'business_name_line1_txt': (
-                descendants_first_by_col(g, 'business_name_line1_txt')
-                or rel_first_text(g, ['RecipientBusinessName/BusinessNameLine1Txt'])
-            ),
-            'business_name_line2_txt': (
-                descendants_first_by_col(g, 'business_name_line2_txt')
-                or rel_first_text(g, ['RecipientBusinessName/BusinessNameLine2Txt'])
-            ),
-            'us_address_line1_txt': descendants_text_first(g, ['AddressLine1Txt']),
-            'us_address_line2_txt': descendants_text_first(g, ['AddressLine2Txt']),
-            'us_city_nm': descendants_text_first(g, ['CityNm']),
-            'us_state_abbreviation_cd': descendants_text_first(g, ['StateAbbreviationCd']),
-            'us_zip_cd': descendants_text_first(g, ['ZIPCd', 'ZipCd']),
-            'foreign_address_line1_txt': descendants_text_first(g, ['ForeignAddressLine1Txt']),
-            'foreign_city_nm': descendants_text_first(g, ['ForeignCityNm']),
-            'foreign_province_or_state_nm': descendants_text_first(g, ['ProvinceOrStateNm']),
-            'foreign_postal_cd': descendants_text_first(g, ['ForeignPostalCd']),
-            'foreign_country_cd': descendants_text_first(g, ['CountryCd']),
-            'ircsection_desc': descendants_text_first(g, ['IRCSectionDesc']),
-            'cash_grant_amt': first_present(
-                descendants_num_by_col(g, 'cash_grant_amt'),
-                norm_num(descendants_text_first(g, ['Amt']))
-            ),
-            'non_cash_assistance_amt': descendants_num_by_col(g, 'non_cash_assistance_amt'),
-            'non_cash_assistance_desc': descendants_text_first(g, ['NonCashAssistanceDesc']),
-            'valuation_method_used_desc': descendants_text_first(g, ['ValuationMethodUsedDesc']),
-            'purpose_of_grant_txt': descendants_text_first(g, ['PurposeOfGrantTxt', 'GrantOrContributionPurposeTxt']),
-        }
-        evidence = grant_filed_payees.group_evidence(g, row, ordinal)
-        if should_keep_grant_row(g, row) or evidence.get('recipient_person_nm'):
-            row.update(evidence)
-            grants.append(row)
+    grants = extract_paid_grants(find_groups(root, GROUP_TAGS['grants']), hdr)
 
     contractors = []
     for c in find_groups(root, GROUP_TAGS['contractors']):

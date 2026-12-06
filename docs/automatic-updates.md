@@ -59,6 +59,16 @@ For newly imported XML, both grant matchers read the two lines of the filer's le
 
 When a newly imported paid-grant group supplies a person-name field, the raw grant retains the filed label, its XML tag, the group type and its ordinal within the filing. A paid group with neither a reported EIN nor a business name receives a grant-specific organization-matching hold. This includes unnamed paid groups. Its amount and purpose stay available, and the person label stays separate from the business name. A shared address cannot assign an organization EIN to that grant. The enhanced matcher also leaves it out of the AI queue. A different grant at the same address can still qualify. Older records acquire this protection when their filed payee evidence is populated. The incremental checkpoint detects additions, changes and removal of that evidence.
 
+### Backfill older grant records
+
+Historical grants can acquire the same payee protection from retained XML before matching. Supply `--payee-evidence` and `--payee-xml-root` to the staging runner. It verifies the reviewed source rows and fills the missing raw fields in one transaction before the first-pass resolver runs. The file remains local. The evidence database hash is part of the resumable run's input record.
+
+The evidence database has a `files` table keyed by `filing_id`, with `xml_relative` and `sha256`. Its `evidence` table is keyed by `grant_id` and includes `filing_id`, `xml_ordinal`, `raw_sha256`, `group_name`, `source_field`, `filed_label`, `assessment` and `other_fields`. The ordinal starts at one among all paid groups in that filing. Approved assessments are `filed_person_field_only` and `no_filed_identity_field`, with empty `other_fields`. The verifier checks the filed bytes, group type, label and source ordinal against the original grant, including amount, purpose and recipient address. A conflict rolls back the staging step. A read-only check can be run separately.
+
+```powershell
+python backfill_grant_payees.py --db $stagedMain --prior-db $publishedMain --evidence-db $payeeEvidence --xml-root $existingIrsFiles
+```
+
 ## Check the annual IRS index
 
 `check_irs_filing_index.py` compares an existing annual CSV or a changed provider index with the selected release, the XML inventory and an optional scan of extracted filenames. The check reads the source databases in read-only mode. It records the result in a separate discovery ledger.
