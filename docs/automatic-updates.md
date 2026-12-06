@@ -95,7 +95,7 @@ Grant-specific documentary reviews can be supplied to `stage_grant_update.py` wi
 
 On an AI-enabled run, documentary reviews are checked before creating model packets. Groups with a current, confirmed result for every member are skipped. A group with an unresolved or uncovered grant remains eligible under the configured threshold and archive rules. After model application the stage checks documentary bindings again. A resolver-method change can keep a previously verified review when both releases have identical original evidence, party identities, candidate rankings and exclusions and the new underlying results are consistent with that review. Changed documentary inputs remain in the review queue with the original record preserved.
 
-The stage also tracks additional EINs cited in the documentary review and other filers claiming the same exact name, street and ZIP. An affecting third-party filing or BMF identity change sends that grant back for review.
+The stage also tracks additional EINs cited in the documentary review and other filers claiming the same exact name, street and ZIP. An affecting third-party filing or BMF identity change sends that grant back for review. When a new payment first exposes competing EINs, the resolver can read their retained returns and the donor's disclosures during the same update. It records the disagreement and recalculates the affected grants before optional AI adjudication. When local XML is unavailable, the updater still preserves a competing identity and its original payment details. An absent filer in the next release keeps a documented disagreement open until other evidence settles it.
 
 ### Backfill older grant records
 

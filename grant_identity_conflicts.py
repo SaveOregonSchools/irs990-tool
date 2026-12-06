@@ -140,9 +140,11 @@ def read_comparisons(conn):
 
 def choose_competing(index, reported, candidate, row, name, address, city, state, zipcode):
     previous = index.comparisons.get((reported, name, address, city, state, zipcode), ())
+    if reported not in index.by_ein and not previous:
+        return None
     if not previous and (not candidate or candidate.ein == reported):
         return None
-    rivals = {ein for ein in previous if ein in index.by_ein}
+    rivals = set(previous)
     if candidate and candidate.ein != reported:
         # A nationwide name fallback can surface an institution at another address years after this grant.
         # It must still compete when it has contemporaneous local evidence or is the only competing lead.
@@ -154,6 +156,9 @@ def choose_competing(index, reported, candidate, row, name, address, city, state
             rivals.add(new_ein)
     if not rivals:
         return None
+    if reported not in index.by_ein or any(ein not in index.by_ein for ein in rivals):
+        # A removed filing can eliminate a lookup hit without settling the documented disagreement.
+        return None, HOLD, rivals
     choices = [choose(index, reported, alternate, row, name, address, city, state, zipcode) for alternate in sorted(rivals)]
     first, method = choices[0]
     if not first or any(not item or item.ein != first.ein for item, _ in choices):

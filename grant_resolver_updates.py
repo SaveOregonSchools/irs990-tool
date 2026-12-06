@@ -156,19 +156,31 @@ def enforce_first_pass_exclusions(conn):
     return {grant_id: key for grant_id, (key, _) in held.items()}
 
 
-def update_from(conn, args):
+def update_from(conn, args, discoveries=None):
     with closing(resolver.connect(args.update_from, readonly=True)) as prior:
         prior.execute("PRAGMA query_only=ON")
         prior.execute("BEGIN")
         conn.execute("BEGIN IMMEDIATE")
         try:
-            _update_locked(conn, prior, args)
+            if discoveries is not None and discoveries.root is None:
+                from backfill_grant_filer_identities import capture_comparisons
+                capture_comparisons(conn, source=prior)
+            while True:
+                if discoveries is not None:
+                    conn.execute("SAVEPOINT tentative_matches")
+                if not _update_locked(conn, prior, args, discoveries):
+                    break
+                # Keep the original staged outputs certified while expanding the evidence.
+                # The next pass compares every newly affected input to the same prior release.
+                conn.execute("ROLLBACK TO tentative_matches")
+                conn.execute("RELEASE tentative_matches")
+                discoveries.apply()
         except BaseException:
             conn.rollback()
             raise
 
 
-def _update_locked(conn, prior, args):
+def _update_locked(conn, prior, args, discoveries=None):
     if not prior.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?", (TABLE,)).fetchone():
         raise ValueError("Prior release needs a completed --full-refresh --track-updates baseline.")
     checkpoint = prior.execute(f"SELECT * FROM {TABLE} WHERE id=1").fetchone()
@@ -275,6 +287,8 @@ def _update_locked(conn, prior, args):
                 if index is None:
                     index = resolver.build_org_index(conn, enable_fuzzy=False)
                 result = resolver.resolve_with_options(new, index, args)
+                if discoveries is not None:
+                    discoveries.observe(new, result, index)
             batch.append(result)
             rescored += 1
             if len(batch) >= args.batch_size:
@@ -284,6 +298,8 @@ def _update_locked(conn, prior, args):
             kept += 1
     if old_grants.hexdigest() != checkpoint["grants"]:
         raise ValueError("Prior grants have changed since certification.")
+    if discoveries is not None and (discoveries.leads or discoveries.donors):
+        return True
     if batch:
         resolver.insert_batch(conn, batch, upsert=True, commit=False)
     held = enforce_first_pass_exclusions(conn)

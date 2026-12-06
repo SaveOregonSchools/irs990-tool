@@ -608,7 +608,7 @@ def resolve_one(row: sqlite3.Row, idx: OrgIndex, enable_fuzzy: bool, fuzzy_thres
                 break
 
     comparison = None
-    if reported_ein_cand is not None and not filed_reason:
+    if reported_ein and not filed_reason and (reported_ein_cand is not None or idx.comparisons):
         comparison = filed_conflicts.choose_competing(idx, reported_ein, cand, row, name_norm, addr_norm, city, state, z5)
     if comparison:
         cand, method, rivals = comparison
@@ -800,9 +800,9 @@ def resolve_with_options(row, idx, args, *, filed_reason=""):
     )
 
 
-def process(conn: sqlite3.Connection, idx: OrgIndex, args: argparse.Namespace) -> Counter:
+def process(conn: sqlite3.Connection, idx: OrgIndex, args: argparse.Namespace, *, discoveries=None, revisit=False) -> Counter:
     only_unresolved = (not args.full_refresh) and (not args.dry_run)
-    bulk_insert_mode = (not args.dry_run) and args.full_refresh
+    bulk_insert_mode = (not args.dry_run) and args.full_refresh and not revisit
     held, _ = grant_filed_payees.snapshot(conn)
     has_class = any(r[1] == "ircsection_desc" for r in conn.execute("PRAGMA table_info(grants)"))
     sql, params = grant_sql(only_unresolved, args.min_grant_id, args.max_grant_id, filed_context=has_class)
@@ -825,6 +825,8 @@ def process(conn: sqlite3.Connection, idx: OrgIndex, args: argparse.Namespace) -
     try:
         for row in cur:
             result = resolve_with_options(row, idx, args, filed_reason=held.get(row["grant_id"], ""))
+            if discoveries is not None:
+                discoveries.observe(row, result, idx)
             counts["processed"] += 1
             counts[result.match_status] += 1
             if result.warning_flags:
@@ -869,6 +871,8 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     updates = p.add_mutually_exclusive_group()
     updates.add_argument("--track-updates", action="store_true", help="Certify a complete deterministic baseline for staged updates")
     updates.add_argument("--update-from", metavar="PRIOR_MAIN_DB", help="Update changed grant matches in a staged copy of a certified prior release")
+    p.add_argument("--filed-xml-root", type=Path, help="Read retained original returns for newly discovered competing EINs during a staged run")
+    p.add_argument("--min-free-gib", type=float, default=200, help="Disk reserve when reading additional original returns")
     p.add_argument("--dry-run", action="store_true", help="Do not write DB table; write results to CSV instead.")
     p.add_argument("--csv-out", default="grant_recipient_resolved_dry_run.csv", help="CSV output path for --dry-run.")
     p.add_argument("--full-refresh", action="store_true", help="Drop/recreate grant_recipient_resolved before processing all grants.")
@@ -891,6 +895,8 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     args = parse_args(argv)
+    if args.filed_xml_root and not (args.track_updates or args.update_from):
+        raise ValueError("Reading additional filed evidence requires a tracked baseline or a staged update.")
     if not Path(args.db).exists():
         print(f"ERROR: database not found: {args.db}", file=sys.stderr)
         return 2
@@ -908,9 +914,24 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     conn = connect(args.db, readonly=args.dry_run)
     try:
+        discoveries = None
+        if args.track_updates or args.update_from:
+            import math
+            from backfill_grant_filer_identities import FilingDiscoveries, capture_comparisons
+            if not math.isfinite(args.min_free_gib) or args.min_free_gib < 0:
+                raise ValueError("The disk reserve must be finite and nonnegative.")
+            def check_reserve():
+                if args.filed_xml_root:
+                    from stage_grant_update import check_space
+                    check_space([Path(args.db).parent], args.min_free_gib)
+            check_reserve()
+            discoveries = FilingDiscoveries(conn, args.filed_xml_root, check_reserve)
+            if args.track_updates and not args.filed_xml_root:
+                with conn:
+                    capture_comparisons(conn)
         if args.update_from:
             from grant_resolver_updates import update_from
-            update_from(conn, args)
+            update_from(conn, args, discoveries)
             return 0
         defer_indexes = args.full_refresh and not args.no_defer_indexes
         if not args.dry_run:
@@ -927,11 +948,21 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             else:
                 create_resolved_table(conn, create_indexes=True)
 
-        print("Building organization identity index from returns...", flush=True)
-        idx = build_org_index(conn, enable_fuzzy=args.enable_fuzzy)
-
-        print("Resolving grant recipient rows...", flush=True)
-        counts = process(conn, idx, args)
+        revisit = False
+        while True:
+            print("Building organization identity index from returns...", flush=True)
+            idx = build_org_index(conn, enable_fuzzy=args.enable_fuzzy)
+            print("Resolving grant recipient rows...", flush=True)
+            if discoveries is None:
+                counts = process(conn, idx, args)
+            else:
+                counts = process(conn, idx, args, discoveries=discoveries, revisit=revisit)
+            del idx
+            if discoveries is None or not (discoveries.leads or discoveries.donors):
+                break
+            with conn:
+                discoveries.apply()
+            revisit = True
 
         if (not args.dry_run) and defer_indexes:
             print("Bulk load complete; creating indexes after load...", flush=True)

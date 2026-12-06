@@ -111,6 +111,7 @@ def commands(a):
     candidates = ["--stable-order"] if a.bootstrap else ["--reuse-work-db", str(a.prior_work_db)]
     root = getattr(a, "filed_review_xml_root", None) or getattr(a, "payee_xml_root", None) or common.configured_xml_root()
     if root and Path(root).is_dir():
+        resolver.extend(["--filed-xml-root", str(root), "--min-free-gib", str(a.min_free_gib)])
         yield "filer_identities", [sys.executable, str(ROOT / "stage_grant_update.py"), "read-filer-identities",
                 *db_args, "--prior-db", str(a.prior_db), "--prior-work-db", str(a.prior_work_db),
                 "--filed-review-xml-root", str(root), "--min-free-gib", str(a.min_free_gib), "--execute"]
@@ -366,11 +367,13 @@ def main(argv=None):
         if a.execute:
             monitor = lambda: check_space([a.db.parent], a.min_free_gib)
             monitor()
-            with closing(sqlite3.connect(a.db.as_uri() + "?mode=rw", uri=True)) as conn:
+            with closing(sqlite3.connect(a.db.as_uri() + "?mode=rw", uri=True)) as conn, closing(sqlite3.connect(a.prior_db.as_uri() + "?mode=ro", uri=True)) as prior:
                 conn.row_factory = sqlite3.Row
+                prior.row_factory = sqlite3.Row
+                prior.execute("BEGIN")
                 with conn:
                     conn.execute("BEGIN IMMEDIATE")
-                    counts = refresh(conn, a.filed_review_xml_root, check_space=monitor)
+                    counts = refresh(conn, a.filed_review_xml_root, check_space=monitor, comparison_source=prior)
                 print(json.dumps(counts, sort_keys=True))
         return 0
     if argv[:1] == ["review-filed-recipients"]:

@@ -104,6 +104,23 @@ def test_comparisons_survive_a_changed_legacy_alias_and_are_grant_specific():
     assert conflict.choose_competing(idx,REPORTED,council,dict(grant,grantor_ein=REPORTED),*key[1:])[1]==conflict.HOLD
 
 
+@pytest.mark.parametrize("remaining", [REPORTED, COMPETITOR])
+def test_a_missing_previously_competing_filer_keeps_the_grant_open(remaining):
+    idx = resolver.OrgIndex(enable_fuzzy=False)
+    idx.add(profile(remaining, "River Trust", 3))
+    grant = dict(grant_id=4, filing_id="donor", grantor_name="River Fund", grantor_ein="987654321",
+                 recipient_ein=REPORTED, business_name_line1_txt="River Trust", business_name_line2_txt="",
+                 recipient_city="SALEM", recipient_state="OR", recipient_zip="97301", recipient_address1="110 BROADWAY",
+                 filed_tax_year=2023, tax_year=2023, return_type="990", purpose_of_grant_txt="Operations",
+                 ircsection_desc="501(c)(3)", cash_grant_amt=100, non_cash_assistance_amt=0)
+    options = resolver.parse_args([])
+    assert resolver.resolve_with_options(grant, idx, options).resolved_ein == remaining
+    idx.comparisons[resolver.comparison_key(grant)] = {COMPETITOR}
+    result = resolver.resolve_with_options(grant, idx, options)
+    assert (result.resolved_ein, result.match_method) == ("", conflict.HOLD)
+    assert "competing_ein="+COMPETITOR in result.warning_flags
+
+
 def test_documentary_queue_skips_only_groups_with_every_grant_confirmed(monkeypatch):
     import grant_recipient_source_reviews as reviews
     from test_enhanced_grant_queries import build_fixture_db
@@ -162,6 +179,68 @@ def test_changed_tax_class_of_the_remote_rival_reopens_the_grant(tmp_path):
         sql=f"SELECT {columns} FROM grant_recipient_resolved ORDER BY grant_id"
         assert c.execute(sql).fetchall()==ref.execute(sql).fetchall()
         assert c.execute("SELECT match_method FROM grant_recipient_resolved WHERE grant_id=10").fetchone()[0]==conflict.HOLD
+
+
+def test_new_competing_eins_use_originals_in_the_same_update_and_roll_back_a_bad_source(tmp_path):
+    from test_incremental_grant_matching import raw_main, clone_fixture
+    xml = tmp_path / "originals"
+    xml.mkdir()
+    sources = (("trust", REPORTED, "Employer Benefit Plan Number Nine", '<Organization501cInd organization501cTypeTxt="9">X</Organization501cInd>'),
+               ("school", COMPETITOR, "Coastal University", "<Organization501c3Ind>X</Organization501c3Ind>"))
+    for filing, ein, name, subtype in sources:
+        (xml / (filing + ".xml")).write_text(f"""<Return><ReturnHeader><ReturnTypeCd>990</ReturnTypeCd><TaxYr>2023</TaxYr>
+          <Filer><EIN>{ein}</EIN><BusinessName><BusinessNameLine1Txt>{name}</BusinessNameLine1Txt></BusinessName>
+          <USAddress><AddressLine1Txt>110 Broadway</AddressLine1Txt><CityNm>Salem</CityNm>
+          <StateAbbreviationCd>OR</StateAbbreviationCd><ZIPCd>97301</ZIPCd></USAddress></Filer></ReturnHeader>
+          <ReturnData><IRS990>{subtype}</IRS990></ReturnData></Return>""")
+    prior, updated, full = (tmp_path / name for name in ("prior.db", "updated.db", "full.db"))
+    raw_main(prior)
+    with closing(sqlite3.connect(prior)) as c:
+        c.row_factory = sqlite3.Row
+        loader.load_data(c, [xml], workers=1, chunksize=1, commit_every=1)
+        c.execute(f"DELETE FROM {filer.FACTS}")
+        loader.rebuild_canonical(c)
+        c.commit()
+    resolver.main(["--db", str(prior), "--full-refresh", "--track-updates"])
+    clone_fixture(prior, updated)
+    with closing(sqlite3.connect(updated)) as c:
+        c.executemany("""INSERT INTO grants(id,filing_id,recipient_ein,business_name_line1_txt,us_address_line1_txt,
+             us_city_nm,us_state_abbreviation_cd,us_zip_cd,ircsection_desc) VALUES(?,'grantor',?,'Coastal University',
+             '110 Broadway','Salem','OR','97301',?)""", [(10, REPORTED, "501(c)(3)"), (11, REPORTED, "")])
+        c.commit()
+    clone_fixture(updated, full)
+    without_xml = tmp_path / "without-originals.db"
+    clone_fixture(updated, without_xml)
+    resolver.main(["--db", str(without_xml), "--update-from", str(prior)])
+    with closing(sqlite3.connect(without_xml)) as historical, closing(sqlite3.connect(full)) as target:
+        historical.row_factory = target.row_factory = sqlite3.Row
+        assert historical.execute(f"SELECT count(*) FROM {conflict.COMPARISONS}").fetchone()[0] == 1
+        assert historical.execute("SELECT resolved_ein FROM grant_recipient_resolved WHERE grant_id=10").fetchone()[0] == ""
+        target.execute("UPDATE grants SET us_address_line1_txt='A different address' WHERE id IN (10,11)")
+        backfill.capture_comparisons(target, source=historical)
+        assert [r[0] for r in target.execute(f"SELECT street FROM {conflict.COMPARISONS}")] == ["110 BROADWAY"]
+        target.rollback()
+    args = ["--db", str(updated), "--update-from", str(prior), "--filed-xml-root", str(xml), "--min-free-gib", "0"]
+    path = xml / "trust.xml"
+    original = path.read_bytes()
+    path.write_bytes(original.replace(b"Plan Number Nine", b"Changed Name"))
+    with pytest.raises(ValueError, match="differs"):
+        resolver.main(args)
+    with closing(sqlite3.connect(updated)) as c:
+        assert not c.execute("SELECT 1 FROM grant_recipient_resolved WHERE grant_id>=10").fetchone()
+        assert not c.execute(f"SELECT 1 FROM {conflict.COMPARISONS}").fetchone()
+        assert not c.execute(f"SELECT 1 FROM {filer.FACTS}").fetchone()
+    path.write_bytes(original)
+    resolver.main(args)
+    resolver.main(["--db", str(full), "--full-refresh", "--track-updates", "--filed-xml-root", str(xml), "--min-free-gib", "0"])
+    query = "SELECT grant_id,resolved_ein,match_method,warning_flags FROM grant_recipient_resolved ORDER BY grant_id"
+    with closing(sqlite3.connect(updated)) as c, closing(sqlite3.connect(full)) as ref:
+        actual = c.execute(query).fetchall()
+        assert actual == ref.execute(query).fetchall()
+        assert [r[1:3] for r in actual[-2:]] == [(COMPETITOR, conflict.CORRECTED), ("", conflict.HOLD)]
+        assert c.execute(f"SELECT reported,alternate,example_grant_id FROM {conflict.COMPARISONS}").fetchall() == [(REPORTED, COMPETITOR, 10)]
+        assert c.execute(f"SELECT count(*) FROM {filer.FACTS}").fetchone()[0] == 2
+    resolver.main(args)
 
 
 def test_independently_named_candidates_in_the_grant_makers_own_return():

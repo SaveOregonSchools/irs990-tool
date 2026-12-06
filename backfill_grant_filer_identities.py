@@ -46,14 +46,19 @@ def conflict_eins(conn):
     return {ein for _, reported, alternate in competing_pairs(conn) for ein in (reported, alternate)}
 
 
-def capture_comparisons(conn):
-    import resolve_grant_recipients as resolver
+def create_comparison_schema(conn):
     conn.execute(f"""CREATE TABLE IF NOT EXISTS {conflicts.COMPARISONS}(
         reported TEXT, name TEXT, street TEXT, city TEXT, state TEXT, zip5 TEXT, alternate TEXT,
         example_grant_id INTEGER NOT NULL, example_filing_id TEXT NOT NULL,
         PRIMARY KEY(reported,name,street,city,state,zip5,alternate)) WITHOUT ROWID""")
-    for gid, reported, alternate in competing_pairs(conn):
-        raw = conn.execute(f"SELECT g.filing_id,{resolver.RECIPIENT_LOOKUP_COLUMNS} FROM grants g WHERE g.id=?", (gid,)).fetchone()
+
+
+def capture_comparisons(conn, *, source=None):
+    import resolve_grant_recipients as resolver
+    create_comparison_schema(conn)
+    source = conn if source is None else source
+    for gid, reported, alternate in competing_pairs(source):
+        raw = source.execute(f"SELECT g.filing_id,{resolver.RECIPIENT_LOOKUP_COLUMNS} FROM grants g WHERE g.id=?", (gid,)).fetchone()
         if raw and resolver.digits9(raw["recipient_ein"]) == reported:
             key = resolver.comparison_key(raw)
             if key[1]:
@@ -94,17 +99,18 @@ def original_return(row, root):
     return xml, header
 
 
-def refresh_disclosures(conn, root, check_space):
+def refresh_disclosures(conn, root, check_space, *, filings=None):
     from grant_filer_names import disclosures
     import grant_review_evidence as evidence
     import rebuild_irs990_slim_clean as loader
-    sql = conflict_query(conn)
     counts = Counter()
-    if not sql:
-        return counts
-    pending = {r[0] for r in conn.execute(f"""SELECT DISTINCT g.filing_id FROM ({sql}) d
-        CROSS JOIN grants g ON g.id=d.grant_id""")}
-    for i, fid in enumerate(sorted(pending)):
+    if filings is None:
+        sql = conflict_query(conn)
+        if not sql:
+            return counts
+        filings = {r[0] for r in conn.execute(f"""SELECT DISTINCT g.filing_id FROM ({sql}) d
+            CROSS JOIN grants g ON g.id=d.grant_id""")}
+    for i, fid in enumerate(sorted(filings)):
         if i % 250 == 0:
             check_space()
         if conn.execute(f"SELECT 1 FROM {disclosures.SOURCES} WHERE filing_id=?", (fid,)).fetchone():
@@ -130,13 +136,13 @@ def refresh_disclosures(conn, root, check_space):
     return counts
 
 
-def refresh(conn, xml_root, *, eins=None, check_space=lambda: None):
+def refresh(conn, xml_root, *, eins=None, check_space=lambda: None, comparison_source=None):
     """Run inside the caller's transaction. Missing XML cannot certify an identity."""
     root = Path(xml_root).resolve(strict=True)
     if not root.is_dir():
         raise ValueError("The original XML root must be a directory.")
     include_donors = eins is None
-    eins = capture_comparisons(conn) if include_donors else set(eins)
+    eins = capture_comparisons(conn, source=comparison_source) if include_donors else set(eins)
     names.create_schema(conn)
     counts = Counter(organizations=len(eins))
     for ein in sorted(eins):
@@ -161,3 +167,52 @@ def refresh(conn, xml_root, *, eins=None, check_space=lambda: None):
         counts.update(refresh_disclosures(conn, root, check_space))
     check_space()
     return dict(counts)
+
+
+class FilingDiscoveries:
+    """Collect new competing parties and donor filings before certifying this release."""
+
+    def __init__(self, conn, root, check_space):
+        self.root = Path(root).resolve(strict=True) if root is not None else None
+        if self.root is not None and not self.root.is_dir():
+            raise ValueError("The original XML root must be a directory.")
+        self.conn = conn
+        self.check_space = check_space
+        self.leads = {}
+        self.donors = set()
+        self.checked_donors = set()
+        if self.root is not None:
+            names.create_schema(conn)
+
+    def observe(self, row, result, index):
+        warnings = result.warning_flags
+        if "competing_ein=" not in warnings and "compared_filed_ein=" not in warnings:
+            return
+        import resolve_grant_recipients as resolver
+        key = resolver.comparison_key(row)
+        if not key[1]:
+            return
+        known = index.comparisons.get(key, ())
+        for alternate in re.findall(r"(?:competing_ein|compared_filed_ein)=([0-9]{9})\b", warnings):
+            if alternate != key[0] and alternate not in known:
+                self.leads.setdefault((*key, alternate), (result.grant_id, result.filing_id))
+        donor = result.filing_id
+        if self.root is not None and donor not in self.checked_donors:
+            self.checked_donors.add(donor)
+            if not self.conn.execute(f"SELECT 1 FROM {names.disclosures.SOURCES} WHERE filing_id=?", (donor,)).fetchone():
+                self.donors.add(donor)
+
+    def apply(self):
+        self.check_space()
+        eins = {ein for key in self.leads for ein in (key[0], key[-1])}
+        create_comparison_schema(self.conn)
+        self.conn.executemany(f"INSERT OR IGNORE INTO {conflicts.COMPARISONS} VALUES (?,?,?,?,?,?,?,?,?)",
+                              ((*key, *example) for key, example in self.leads.items()))
+        counts = {}
+        if self.root is not None:
+            if eins:
+                counts = refresh(self.conn, self.root, eins=eins, check_space=self.check_space)
+            counts.update(refresh_disclosures(self.conn, self.root, self.check_space, filings=self.donors))
+        print(f"Rechecking {len(self.leads):,} new competing recipient identities and {len(self.donors):,} grant-maker filings: {counts}", flush=True)
+        self.leads.clear()
+        self.donors.clear()
