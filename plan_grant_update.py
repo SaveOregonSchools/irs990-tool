@@ -12,7 +12,7 @@ from pathlib import Path
 import sqlite3
 
 import common
-from grant_filer_names import matching_names
+from grant_filer_names import TABLE as FILER_NAMES, matching_names
 from grant_candidate_reuse import LookupChanges, add_identity
 import grant_ai_assist_v1 as enhanced
 import rebuild_irs990_slim_clean as loader
@@ -67,21 +67,70 @@ def compare_bmf(old_dir, new_dir, changes):
     return report
 
 
-def plan(conn, xml_dirs=(), bmf_before=None, bmf_after=None):
-    if bool(bmf_before) != bool(bmf_after):
-        raise ValueError("Supply both the installed and proposed BMF directories.")
-    first, second = LookupChanges(), LookupChanges()
-    canonical_filings = set()
-    new_grants = 0
+def xml_inputs(conn, xml_dirs, coverage):
     for path in xml_dirs:
         if not path.is_dir():
             raise ValueError(f"XML directory does not exist: {path}")
     files, xml = loader.select_xml_files(xml_dirs, True, conn)
+    coverage.update(xml)
     for filename in files:
         filing = loader.extract_file(filename)
         if "error" in filing:
             raise ValueError(filing["error"])
-        h = filing["header"]
+        yield filing["header"], len(filing["grants"])
+
+
+def staged_inputs(conn, path, coverage):
+    """Read the loader's raw grant counts and filed names in a single snapshot."""
+    path = Path(path).resolve(strict=True)
+    if any(row[2] and path.samefile(row[2]) for row in conn.execute("PRAGMA database_list")):
+        raise ValueError("The extracted filing database must be separate from the installed pair.")
+    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as data:
+        data.row_factory = sqlite3.Row
+        data.execute("PRAGMA query_only=ON")
+        data.execute("BEGIN")
+        if not data.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?", (FILER_NAMES,)).fetchone():
+            raise ValueError("The extracted database lacks filed-name provenance. Use the local XML directories.")
+        pending = {}
+        for (filing_id,) in data.execute("SELECT filing_id FROM returns"):
+            object_id = loader.object_id_from_filing_id(filing_id)
+            if not object_id or object_id in pending:
+                raise ValueError(f"Missing or duplicate filing object ID in the extracted database: {filing_id!r}")
+            pending[object_id] = filing_id
+        total = len(pending)
+        grant_counts = dict(data.execute("SELECT filing_id,count(*) FROM grants GROUP BY filing_id"))
+        if not grant_counts.keys() <= set(pending.values()):
+            raise ValueError("The extracted database contains grants without a parent filing.")
+        if pending:
+            for (existing,) in conn.execute("SELECT filing_id FROM main.returns"):
+                pending.pop(loader.object_id_from_filing_id(existing), None)
+                if not pending:
+                    break
+        remaining = set(pending.values())
+        coverage.update(total=total, selected=len(remaining), skipped_existing=total-len(remaining), skipped_duplicate_input=0)
+        if not remaining:
+            return
+        for row in data.execute(f"""SELECT r.filing_id,r.ein,r.tax_year,r.org_name,r.dba_name,r.us_address_line1,r.city,r.state,r.zip,
+                    f.legal_name,f.dba_name AS filed_dba FROM returns r
+                    LEFT JOIN {FILER_NAMES} f ON f.filing_id=r.filing_id AND f.ein=r.ein"""):
+            if row["filing_id"] in remaining:
+                header = dict(row)
+                if row["legal_name"] is not None:
+                    header["grant_matching_names"] = (row["legal_name"], row["filed_dba"])
+                yield header, grant_counts.get(row["filing_id"], 0)
+
+
+def plan(conn, xml_dirs=(), bmf_before=None, bmf_after=None, *, staged_filings_db=None):
+    if bool(bmf_before) != bool(bmf_after):
+        raise ValueError("Supply both the installed and proposed BMF directories.")
+    if xml_dirs and staged_filings_db is not None:
+        raise ValueError("Choose one filing input for the preview.")
+    first, second = LookupChanges(), LookupChanges()
+    canonical_filings = set()
+    new_grants = 0
+    xml = {}
+    inputs = staged_inputs(conn, staged_filings_db, xml) if staged_filings_db is not None else xml_inputs(conn, xml_dirs, xml)
+    for h, grant_count in inputs:
         names = matching_names(h)
         if resolver.clean_text(h["org_name"]):
             for keys, matcher in ((first, resolver), (second, enhanced)):
@@ -90,15 +139,15 @@ def plan(conn, xml_dirs=(), bmf_before=None, bmf_after=None):
         canonical_filings.update(row[0] for row in conn.execute(
             "SELECT filing_id FROM canonical_by_ein_year WHERE ein=? AND tax_year=?", (h["ein"], h["tax_year"])
         ))
-        new_grants += len(filing["grants"])
+        new_grants += grant_count
     bmf = compare_bmf(bmf_before, bmf_after, second) if bmf_before else {}
 
     # Check every previously resolved status, including strong matches. A new
     # identity can destroy uniqueness. The guided first pass has fuzzy disabled.
     old_grants = 0
     if first.eins or canonical_filings:
-        sql, params = resolver.grant_sql(False, None, None)
-        for row in conn.execute(sql, params):
+        sql = f"SELECT g.filing_id,{resolver.RECIPIENT_LOOKUP_COLUMNS} FROM main.grants g"
+        for row in conn.execute(sql):
             if row["filing_id"] in canonical_filings or grant_hits(first, row):
                 old_grants += 1
 
@@ -129,19 +178,24 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--db", type=Path, default=common.DB_PATH)
     parser.add_argument("--work-db", type=Path, default=common.GRANT_WORK_DB_PATH)
-    parser.add_argument("--xml-dir", type=Path, action="append", default=[])
+    filings = parser.add_mutually_exclusive_group()
+    filings.add_argument("--xml-dir", type=Path, action="append", default=[])
+    filings.add_argument("--staged-filings-db", type=Path, help="Read proposed filings from a separate, locally extracted database")
     parser.add_argument("--bmf-before", type=Path)
     parser.add_argument("--bmf-after", type=Path)
     args = parser.parse_args(argv)
-    if not args.xml_dir and not args.bmf_after:
-        parser.error("Specify local XML directories or a BMF before/after pair.")
+    if not (args.xml_dir or args.staged_filings_db or args.bmf_after):
+        parser.error("Specify local filings or a BMF before/after pair.")
     with closing(sqlite3.connect(args.db.resolve().as_uri() + "?mode=ro", uri=True)) as conn:
         conn.row_factory = sqlite3.Row
         conn.execute("ATTACH DATABASE ? AS work", (args.work_db.resolve().as_uri() + "?mode=ro",))
         conn.execute("PRAGMA query_only=ON")
         conn.execute("BEGIN")
         conn.execute("SELECT (SELECT count(*) FROM main.sqlite_schema), (SELECT count(*) FROM work.sqlite_schema)")
-        print(json.dumps(plan(conn, args.xml_dir, args.bmf_before, args.bmf_after), indent=2))
+        result = plan(conn, args.xml_dir, args.bmf_before, args.bmf_after, staged_filings_db=args.staged_filings_db)
+        if args.staged_filings_db:
+            result["staged_filings_db"] = str(args.staged_filings_db.resolve())
+        print(json.dumps(result, indent=2))
 
 
 if __name__ == "__main__":

@@ -377,6 +377,16 @@ def build_org_index(conn: sqlite3.Connection, progress_every: int = 250_000, *, 
     return idx
 
 
+RECIPIENT_LOOKUP_COLUMNS = """
+      g.recipient_ein,
+      g.business_name_line1_txt,
+      g.business_name_line2_txt,
+      COALESCE(g.us_city_nm, g.foreign_city_nm) AS recipient_city,
+      COALESCE(g.us_state_abbreviation_cd, g.foreign_province_or_state_nm) AS recipient_state,
+      g.us_zip_cd AS recipient_zip,
+      COALESCE(g.us_address_line1_txt, g.foreign_address_line1_txt) AS recipient_address1"""
+
+
 def grant_sql(only_unresolved: bool, min_grant_id: Optional[int], max_grant_id: Optional[int]) -> Tuple[str, List[object]]:
     clauses = []
     params: List[object] = []
@@ -397,13 +407,7 @@ def grant_sql(only_unresolved: bool, min_grant_id: Optional[int], max_grant_id: 
       COALESCE(g.filer_name, rf.org_name) AS grantor_name,
       c.tax_year,
       c.return_type,
-      g.recipient_ein,
-      g.business_name_line1_txt,
-      g.business_name_line2_txt,
-      COALESCE(g.us_city_nm, g.foreign_city_nm) AS recipient_city,
-      COALESCE(g.us_state_abbreviation_cd, g.foreign_province_or_state_nm) AS recipient_state,
-      g.us_zip_cd AS recipient_zip,
-      COALESCE(g.us_address_line1_txt, g.foreign_address_line1_txt) AS recipient_address1,
+      {RECIPIENT_LOOKUP_COLUMNS},
       g.cash_grant_amt,
       g.non_cash_assistance_amt,
       g.purpose_of_grant_txt

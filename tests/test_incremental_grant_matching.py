@@ -754,6 +754,40 @@ def test_impact_preview_xml_bmf_and_no_change(tmp_path):
         assert combined["existing_signatures_with_changed_identity_keys"] > bmf["existing_signatures_with_changed_identity_keys"]
 
 
+def test_staged_filing_preview_reproduces_xml_impact(tmp_path):
+    main, work = workspace(tmp_path / "installed")
+    delta = tmp_path / "extracted.db"
+    xml = tmp_path / "xml"
+    xml.mkdir()
+    for object_id, amount in (("123", 25), ("456", 50)):
+        (xml / f"{object_id}_public.xml").write_text(f"""<Return><ReturnHeader><ReturnTypeCd>990</ReturnTypeCd>
+            <TaxYr>2024</TaxYr><Filer><EIN>555555555</EIN><BusinessName><BusinessNameLine1Txt>Eastern River</BusinessNameLine1Txt>
+            <BusinessNameLine2Txt>Trust</BusinessNameLine2Txt></BusinessName></Filer></ReturnHeader><ReturnData><IRS990/>
+            <IRS990ScheduleI><RecipientTable><CashGrantAmt>{amount}</CashGrantAmt></RecipientTable></IRS990ScheduleI>
+            </ReturnData></Return>""", encoding="utf-8")
+    with closing(sqlite3.connect(delta)) as db:
+        loader.build_schema(db)
+        assert loader.load_data(db, [xml], 1, 1, 1) == 2
+    with closing(sqlite3.connect(main)) as db:
+        db.row_factory = sqlite3.Row
+        loader.build_schema(db)
+        ai.create_decision_schema(db)
+        db.execute("ATTACH DATABASE ? AS work", (str(work),))
+        db.execute("INSERT INTO returns(filing_id) VALUES (' 456_PUBLIC ')")
+        db.execute("INSERT INTO grants(id,filing_id,business_name_line1_txt) VALUES(1,'old','Eastern River Trust')")
+        reference = planner.plan(db, [xml])
+        assert reference["xml"] == {"total": 2, "selected": 1, "skipped_existing": 1, "skipped_duplicate_input": 0}
+        assert reference["new_grant_rows"] == reference["historical_first_pass_grants_to_check"] == 1
+        assert planner.plan(db, staged_filings_db=delta) == reference
+        with pytest.raises(ValueError, match="separate"):
+            planner.plan(db, staged_filings_db=main)
+        with closing(sqlite3.connect(delta)) as extracted:
+            extracted.execute("INSERT INTO grants(filing_id) VALUES('missing')")
+            extracted.commit()
+        with pytest.raises(ValueError, match="parent filing"):
+            planner.plan(db, staged_filings_db=delta)
+
+
 def test_staged_release_bootstrap_then_incremental(tmp_path, monkeypatch):
     # Run the real maintenance commands on tiny databases. All BMF inputs are local.
     monkeypatch.setenv("PYTHON_DOTENV_DISABLED", "1")
