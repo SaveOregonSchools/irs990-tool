@@ -2645,6 +2645,54 @@ AI_DECISION_SCHEMA = {
 }
 
 
+def attach_adjudication_parent(conn, paths):
+    for schema, path in zip(("review_parent_main", "review_parent_work"), paths):
+        source = _require_existing_database_file(path, "Prior adjudication")
+        conn.execute(f"ATTACH DATABASE ? AS {schema}", (source.as_uri() + "?mode=ro",))
+    # Fail before the exporter can replace any old packet files.
+    for schema, table in (("review_parent_main", DECISION_TABLE), ("review_parent_work", SIG_BASE),
+                          ("review_parent_work", SIG_GRANT_BASE), ("review_parent_work", CAND_BASE)):
+        conn.execute(f"SELECT signature_hash FROM {schema}.{table} LIMIT 0")
+
+
+def changed_adjudication_evidence_sql():
+    """Compare the packet evidence and its contributing grants with the preceding release."""
+    parent_sigs = f"review_parent_work.{SIG_BASE}"
+    parent_grants = f"review_parent_work.{SIG_GRANT_BASE}"
+    parent_candidates = f"review_parent_work.{CAND_BASE}"
+    # These are the stored inputs to build_ai_input. Row IDs, timestamps and
+    # candidate generator run metadata can all change on an equivalent rebuild.
+    signature_fields = (
+        "reported_ein recipient_name recipient_name_norm street street_norm city state zip5 country "
+        "grant_count total_amount sample_purpose sample_grantor_ein sample_grantor_name "
+        "first_pass_statuses_json first_pass_methods_json first_pass_warning_flags "
+        "first_pass_min_confidence first_pass_max_confidence first_pass_avg_confidence"
+    ).split()
+    candidate_fields = (
+        "candidate_rank ein candidate_name source street city state zip5 name_score address_score "
+        "zip_match city_state_match state_match exact_name exact_address reported_ein_match "
+        "candidate_score candidate_reason"
+    ).split()
+    same_signature = " AND ".join(f"p.{field} IS s.{field}" for field in signature_fields)
+    same_candidate = " AND ".join(f"p.{field} IS c.{field}" for field in candidate_fields)
+
+    def missing_member(rows, other, key, evidence=""):
+        return f"""EXISTS (SELECT 1 FROM {rows} c WHERE c.signature_hash=s.signature_hash
+                   AND NOT EXISTS (SELECT 1 FROM {other} p WHERE p.signature_hash=c.signature_hash
+                                   AND p.{key}=c.{key} {evidence}))"""
+
+    return "(" + " OR ".join((
+        f"NOT EXISTS (SELECT 1 FROM {parent_sigs} p WHERE p.signature_hash=s.signature_hash AND {same_signature})",
+        # A formerly reviewed case can reopen even when the displayed fields still agree.
+        f"(EXISTS (SELECT 1 FROM review_parent_main.{DECISION_TABLE} d WHERE d.signature_hash=s.signature_hash) "
+        f"AND NOT EXISTS (SELECT 1 FROM main.{DECISION_TABLE} d WHERE d.signature_hash=s.signature_hash))",
+        missing_member(SIG_GRANT_TABLE, parent_grants, "grant_id"),
+        missing_member(parent_grants, SIG_GRANT_TABLE, "grant_id"),
+        missing_member(CAND_TABLE, parent_candidates, "candidate_id", "AND " + same_candidate),
+        missing_member(parent_candidates, CAND_TABLE, "candidate_id"),
+    )) + ")"
+
+
 def iter_signatures_for_adjudication(conn: sqlite3.Connection, args: argparse.Namespace, *, prioritize: bool = True) -> Iterator[sqlite3.Row]:
     clauses = [f"EXISTS (SELECT 1 FROM {CAND_TABLE} c WHERE c.signature_hash = s.signature_hash)"]
     params: List[Any] = []
@@ -2667,6 +2715,8 @@ def iter_signatures_for_adjudication(conn: sqlite3.Connection, args: argparse.Na
     if args.min_total_amount is not None:
         clauses.append("s.total_amount >= ?")
         params.append(args.min_total_amount)
+    if getattr(args, "changed_since", None):
+        clauses.append(changed_adjudication_evidence_sql())
     where = "WHERE " + " AND ".join(clauses)
     limit = f"LIMIT {int(args.limit)}" if args.limit else ""
     order = "ORDER BY s.total_amount DESC, s.grant_count DESC" if prioritize or limit else ""
@@ -4280,17 +4330,26 @@ def cmd_export_adjudication_batches(args: argparse.Namespace) -> None:
     but writes multiple files of --batch-size packets plus a manifest JSON.
     """
     conn = connect(args.db, readonly=True)
+    try:
+        _export_adjudication_batches(conn, args)
+    finally:
+        conn.close()
+
+
+def _export_adjudication_batches(conn, args):
     if not table_exists(conn, CAND_TABLE):
         raise RuntimeError(f"Missing {CAND_TABLE}. Run generate-candidates first.")
     if not table_exists(conn, SIG_TABLE):
         raise RuntimeError(f"Missing {SIG_TABLE}. Run build-signatures first.")
 
+    changed_since = getattr(args, "changed_since", None)
+    if changed_since:
+        attach_adjudication_parent(conn, changed_since)
+        conn.execute("BEGIN")
     if getattr(args, "estimate_thresholds", None) is not None:
-        try:
+        if not conn.in_transaction:
             conn.execute("BEGIN")
-            print(json.dumps({"thresholds": estimate_adjudication_workload(conn, args)}, indent=2))
-        finally:
-            conn.close()
+        print(json.dumps({"thresholds": estimate_adjudication_workload(conn, args)}, indent=2))
         return
 
     out_dir = Path(args.out_dir)
@@ -4426,6 +4485,7 @@ def cmd_export_adjudication_batches(args: argparse.Namespace) -> None:
         "prefix": packet_prefix,
         "filters": {
             "state": args.state,
+            "changed_since": [str(path) for path in changed_since] if changed_since else None,
             "min_total_amount": args.min_total_amount,
             "max_total_amount": args.max_total_amount,
             "limit": args.limit,
@@ -9231,6 +9291,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--estimate-thresholds", type=float, nargs="+", metavar="DOLLARS",
                    help="Print eligible recipient groups, grants and dollars for each inclusive minimum in one read-only pass.")
     p.add_argument("--review-holds-csv", help="Exclude archive-only decisions awaiting reconciliation in this release's archive audit")
+    p.add_argument("--changed-since", nargs=2, metavar=("PRIOR_MAIN", "PRIOR_WORK"),
+                   help="Limit estimates and packets to new, changed or reopened groups compared with this read-only prior release.")
     p.add_argument("--out-dir", default="exports/ai_packets", help="Directory for packet JSONL batch files")
     p.add_argument("--prefix", default="adjudication_packets", help="Filename prefix; files are PREFIX_000001.jsonl, etc.")
     p.add_argument("--manifest", default=None, help="Manifest JSON path. Default: OUT_DIR/PREFIX_manifest.json")

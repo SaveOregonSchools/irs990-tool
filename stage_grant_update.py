@@ -35,6 +35,8 @@ def arguments(argv):
     p.add_argument("--payee-xml-root", type=Path, default=argparse.SUPPRESS, help="Root of the retained XML for --payee-evidence (default: IRS_XML_ROOT)")
     p.add_argument("--bootstrap", action="store_true", help="Certify a first release using complete resolver and candidate passes")
     p.add_argument("--ai", action="store_true", help="Run Ollama on the eligible undecided queue after deterministic application")
+    p.add_argument("--ai-include-backlog", action="store_true", default=argparse.SUPPRESS,
+                   help="With --ai, include unchanged groups deferred in earlier releases")
     p.add_argument("--ai-min-total-amount", type=float, default=0, help="Inclusive total dollars across grants sharing a recipient signature")
     p.add_argument("--model", default=os.getenv("IRS_GRANT_AI_MODEL") or ai.DEFAULT_MODEL)
     p.add_argument("--ollama-url", default=os.getenv("IRS_GRANT_AI_OLLAMA_URL") or ai.DEFAULT_OLLAMA_URL)
@@ -43,6 +45,8 @@ def arguments(argv):
     p.add_argument("--execute", action="store_true", help="Write to the staging pair and run directory. Default prints the plan.")
     p.add_argument("--resume", action="store_true", help="Continue the same isolated staging run from its first incomplete step")
     args = p.parse_args(argv)
+    if getattr(args, "ai_include_backlog", False) and not args.ai:
+        p.error("--ai-include-backlog requires --ai.")
     for key in ("db", "work_db", "prior_db", "prior_work_db", "run_dir", "bmf_dir", "archive_root"):
         setattr(args, key, getattr(args, key).expanduser().resolve())
     if args.prior_review_audit:
@@ -122,8 +126,9 @@ def commands(a):
     yield "archive", archive + (["--prior-review-audit", str(a.prior_review_audit)] if a.prior_review_audit else [])
     if a.ai:
         packets, decisions = a.run_dir / "packets", a.run_dir / "decisions"
+        scope = [] if a.bootstrap or getattr(a, "ai_include_backlog", False) else ["--changed-since", a.prior_db, a.prior_work_db]
         yield "export_ai", enhancement("export-adjudication-batches", "--out-dir", packets, "--batch-size", "250",
-                                       "--min-total-amount", a.ai_min_total_amount, "--review-holds-csv", archive_report, "--overwrite")
+                                       "--min-total-amount", a.ai_min_total_amount, "--review-holds-csv", archive_report, *scope, "--overwrite")
         worker = [sys.executable, str(ROOT / "grant_ai_batch_worker.py"), "--input-dir", str(packets),
                   "--output-dir", str(decisions), "--model", a.model, "--ollama-url", a.ollama_url, "--stop-on-error"]
         yield "ai", worker + (["--omit-system-message"] if a.omit_system_message else [])
@@ -287,6 +292,8 @@ def main(argv=None):
     # Freeze this run's selected inputs and steps. Resume assumes the operator
     # has kept the named prior release, staged XML and BMF snapshot isolated.
     settings = {key: str(value) for key, value in vars(a).items() if key not in ("execute", "resume")}
+    if a.ai and not a.bootstrap and not getattr(a, "ai_include_backlog", False):
+        settings["ai_scope"] = "changed_since_prior_release"
     paths = [a.db.parent, a.work_db.parent, Path(tempfile.gettempdir())]
     check_space(paths, a.min_free_gib)
     if not a.resume:
@@ -315,6 +322,12 @@ def main(argv=None):
         inputs = input_hashes(a)
         if a.resume:
             state = json.loads(state_path.read_text(encoding="utf-8"))
+            # Before changed-only exports, an incremental AI run always covered
+            # the backlog. Resume its existing packets only with explicit opt-in.
+            recorded = state["settings"]
+            if (getattr(a, "ai_include_backlog", False) and recorded.get("ai") == "True"
+                    and "ai_scope" not in recorded and "ai_include_backlog" not in recorded):
+                recorded["ai_include_backlog"] = "True"
             if (state["settings"], state["sources"], state["input_sha256"]) != (settings, sources, inputs):
                 raise ValueError("Inputs or settings differ from the recorded staging run.")
             if not state.get("running") and state.get("targets") != [sqlite_stamp(a.db), sqlite_stamp(a.work_db)]:

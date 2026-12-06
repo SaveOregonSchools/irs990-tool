@@ -216,6 +216,70 @@ def test_adjudication_estimate_matches_exported_packets_and_preserves_existing_o
             ai.cmd_export_adjudication_batches(args)
 
 
+def test_incremental_ai_export_uses_changed_evidence_and_grant_membership(tmp_path, capsys):
+    prior, prior_work = tmp_path / "reviewed.db", tmp_path / "reviewed-work.db"
+    main, work = tmp_path / "current.db", tmp_path / "current-work.db"
+    ai.configure_grant_work_sidecar(str(prior), str(prior_work))
+    names = ("stable", "metadata", "reopened", "representative", "rank", "drop_candidate", "grant_swap",
+             "new_group", "first_pass", "candidate_address", "decided", "held", "total", "added_candidate")
+    with closing(ai.connect(str(prior))) as conn:
+        ai.create_signature_schema(conn)
+        ai.create_candidate_schema(conn)
+        ai.create_decision_schema(conn)
+        for number, name in enumerate(names):
+            if name == "new_group":
+                continue
+            conn.execute(f"INSERT INTO {ai.SIG_TABLE}(signature_hash,recipient_name,grant_count,total_amount) VALUES (?,?,1,100)", (name, name))
+            conn.execute(f"INSERT INTO {ai.SIG_GRANT_TABLE} VALUES (?,?)", (name, number))
+            conn.executemany(f"INSERT INTO {ai.CAND_TABLE} (signature_hash,candidate_id,candidate_rank,ein,candidate_name) VALUES (?,?,?,?,?)",
+                             [(name, "C1", 1, "111111111", "North"), (name, "C2", 2, "222222222", "South")])
+        conn.executemany(f"INSERT INTO {ai.DECISION_TABLE} (signature_hash) VALUES (?)", [("reopened",), ("decided",)])
+        conn.commit()
+    clone_fixture(prior, main)
+    clone_fixture(prior_work, work)
+    ai.configure_grant_work_sidecar(str(main), str(work))
+    stamp = [p.read_bytes() for p in (prior, prior_work)]
+    with closing(ai.connect(str(main))) as conn:
+        conn.execute(f"DELETE FROM {ai.DECISION_TABLE} WHERE signature_hash='reopened'")
+        conn.execute(f"UPDATE {ai.SIG_TABLE} SET sample_purpose='medical research' WHERE signature_hash='representative'")
+        conn.execute(f"UPDATE {ai.CAND_TABLE} SET candidate_rank=3-candidate_rank WHERE signature_hash='rank'")
+        conn.execute(f"DELETE FROM {ai.CAND_TABLE} WHERE signature_hash='drop_candidate' AND candidate_id='C2'")
+        conn.execute(f"INSERT INTO {ai.CAND_TABLE} (signature_hash,candidate_id,candidate_rank,ein) VALUES ('added_candidate','C3',3,'333333333')")
+        conn.execute(f"UPDATE {ai.SIG_GRANT_TABLE} SET grant_id=77777 WHERE signature_hash='grant_swap'")
+        conn.execute(f"UPDATE {ai.SIG_TABLE} SET first_pass_warning_flags='changed' WHERE signature_hash='first_pass'")
+        conn.execute(f"UPDATE {ai.CAND_TABLE} SET street='Other street' WHERE signature_hash='candidate_address'")
+        conn.execute(f"UPDATE {ai.SIG_TABLE} SET total_amount=150 WHERE signature_hash IN ('total','decided','held')")
+        conn.execute(f"UPDATE {ai.CAND_TABLE} SET identity_id=400,created_at='new timestamp' WHERE signature_hash='metadata'")
+        conn.execute(f"UPDATE {ai.SIG_TABLE} SET candidate_generation_run_id='new run' WHERE signature_hash='metadata'")
+        conn.execute(f"INSERT INTO {ai.SIG_TABLE} (signature_hash,recipient_name,grant_count,total_amount) VALUES ('new_group','New Recipient',1,100)")
+        conn.execute(f"INSERT INTO {ai.SIG_GRANT_TABLE} VALUES ('new_group',1234)")
+        conn.execute(f"INSERT INTO {ai.CAND_TABLE} (signature_hash,candidate_id,candidate_rank,ein) VALUES ('new_group','C1',1,'111111111')")
+        conn.commit()
+    holds = tmp_path / "holds.csv"
+    holds.write_text("signature_hash,hold_for_archive_review\nheld,1\n", encoding="utf8")
+    common_flags = ["export-adjudication-batches", "--db", str(main), "--work-db", str(work), "--review-holds-csv", str(holds)]
+    incremental = ["--changed-since", str(prior), str(prior_work)]
+    def export(label, flags):
+        folder = tmp_path / label
+        args = ai.build_parser().parse_args([*common_flags, "--out-dir", str(folder), *flags])
+        ai.cmd_export_adjudication_batches(args)
+        return {json.loads(line)["signature_hash"] for file in folder.glob("*.jsonl") for line in file.read_text(encoding="utf8").splitlines()}
+    expected = set(names) - {"stable", "metadata", "decided", "held"}
+    assert export("changed", incremental) == expected
+    assert export("backlog", []) == expected | {"stable", "metadata"}
+    assert export("threshold", [*incremental, "--min-total-amount", "150"]) == {"total"}
+    capsys.readouterr()
+    args = ai.build_parser().parse_args([*common_flags, *incremental, "--estimate-thresholds", "100", "150"])
+    ai.cmd_export_adjudication_batches(args)
+    assert [row["eligible_signatures"] for row in json.loads(capsys.readouterr().out)["thresholds"]] == [len(expected), 1]
+    assert [p.read_bytes() for p in (prior, prior_work)] == stamp
+    assert export("repeat", ["--changed-since", str(main), str(work)]) == set()
+    missing = tmp_path / "missing.db"
+    with pytest.raises((FileNotFoundError, RuntimeError)):
+        export("changed", ["--changed-since", str(prior), str(missing), "--overwrite"])
+    assert not missing.exists() and any((tmp_path / "changed").glob("*.jsonl"))
+
+
 def test_balanced_refuses_identity_change_after_fast(tmp_path):
     target = workspace(tmp_path / "stage")
     generate(target, "fast", "--stable-order")
@@ -905,6 +969,13 @@ def test_staged_release_bootstrap_then_incremental(tmp_path, monkeypatch):
     configured = [(name, cmd) for name, cmd in stage.commands(stage.arguments(second + ["--ai","--ai-min-total-amount","500"]))]
     export = dict(configured)["export_ai"]
     assert export[export.index("--min-total-amount") + 1] == "500.0"
+    start = export.index("--changed-since") + 1
+    assert export[start:start + 2] == [str(baseline), str(work)]
+    backlog = dict(stage.commands(stage.arguments(second + ["--ai", "--ai-include-backlog"])))["export_ai"]
+    assert "--changed-since" not in backlog
+    assert "--changed-since" not in dict(stage.commands(stage.arguments(first + ["--bootstrap", "--ai"])))["export_ai"]
+    with pytest.raises(SystemExit):
+        stage.arguments(second + ["--ai-include-backlog"])
     assert "--regenerate" not in export and "--stop-on-error" in dict(configured)["ai"]
 
 
