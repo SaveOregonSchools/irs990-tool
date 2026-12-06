@@ -7,6 +7,7 @@ import pytest
 
 import grant_ai_assist_v1 as grant_ai
 import resolve_grant_recipients as grant_resolver
+import stage_grant_update as stage
 from risk_source_identity import (
     ensure_risk_source_identity,
     read_risk_source_identity,
@@ -192,6 +193,46 @@ def _seed_source_identity(path: Path):
         return identity
     finally:
         conn.close()
+
+
+def test_staged_reconciliation_matches_full_rebuild_and_preserves_unchanged_timestamps(tmp_path, monkeypatch):
+    prior_main, prior_work = tmp_path / "prior.db", tmp_path / "prior-work.db"
+    main, work = tmp_path / "stage.db", tmp_path / "work.db"
+    reference, ref_work = tmp_path / "full.db", tmp_path / "full-work.db"
+    for db in (prior_main, main, reference):
+        _build_main(db)
+    for db in (prior_work, work, ref_work):
+        _build_work(db)
+    a = argparse.Namespace(db=main, work_db=work, prior_db=prior_main, prior_work_db=prior_work, min_free_gib=0)
+    assert stage.reconcile_applied(a) == (1, 1, 1)
+    grant_ai.cmd_apply_decisions(_args(reference, ref_work))
+    actual, visible = _visible_layer(main)
+    ref, ref_visible = _visible_layer(reference)
+    assert [r[:-1] for r in actual] == [r[:-1] for r in ref] and visible == ref_visible
+    with sqlite3.connect(main) as c:
+        c.execute("UPDATE grant_recipient_ai_applied SET applied_at='original time'")
+    assert stage.reconcile_applied(a) == (1, 0, 0)
+    assert _visible_layer(main)[0][0][-1] == "original time"
+    with sqlite3.connect(main) as c:
+        c.execute("UPDATE grant_recipient_ai_decision SET selected_name='Updated name'")
+    assert stage.reconcile_applied(a) == (1, 1, 0)
+    assert _visible_layer(main)[0][0][3] == "Updated name"
+    with sqlite3.connect(main) as c:
+        c.execute("UPDATE grant_recipient_ai_decision SET auto_accept=0")
+    before = _visible_layer(main)
+    with monkeypatch.context() as patch:
+        def fail(conn):
+            raise RuntimeError("interrupted publication")
+        patch.setattr(grant_ai, "_create_final_view", fail)
+        with pytest.raises(RuntimeError, match="interrupted publication"):
+            stage.reconcile_applied(a)
+    assert _visible_layer(main) == before
+    assert stage.reconcile_applied(a) == (0, 0, 1)
+    assert _visible_layer(main)[0] == []
+    a.db = prior_main
+    with pytest.raises((ValueError, RuntimeError), match="database"):
+        stage.reconcile_applied(a)
+    assert _visible_layer(prior_main)[0][0][1] == "SIG_OLD"
 
 
 def test_apply_full_refresh_refuses_typo_without_creating_work_db(tmp_path):
@@ -519,7 +560,7 @@ def test_deterministic_resolver_preserves_database_id_and_rotates_revision(
     sqlite3.connect(main).close()
     identity_before = _seed_source_identity(main)
 
-    monkeypatch.setattr(grant_resolver, "build_org_index", lambda _conn: object())
+    monkeypatch.setattr(grant_resolver, "build_org_index", lambda _conn, *, enable_fuzzy: object())
     monkeypatch.setattr(
         grant_resolver,
         "process",

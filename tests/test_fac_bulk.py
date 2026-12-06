@@ -21,6 +21,50 @@ def write_csv(path: Path, headers, rows) -> None:
 
 
 class FacBulkTests(unittest.TestCase):
+    def test_current_narratives_after_sample_keep_quotes_commas_and_newlines(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "findings_text.csv"
+            narrative = 'The auditor wrote "check, again".\r\nThe next line includes a | symbol.'
+            rows = [{"report_id": "r1", "finding_text": "x" * 140_000},
+                    {"report_id": "r2", "finding_text": narrative}]
+            write_csv(path, ["report_id", "finding_text"], rows)
+            candidate, = fac_bulk.discover_sources([path])
+            self.assertEqual(list(fac_bulk._iter_csv_rows(candidate)), list(enumerate(rows, 2)))
+
+    def test_current_csv_sample_can_end_inside_utf8_character(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "general.csv"
+            header = b"report_id,auditee_name\nr1,"
+            prefix = b"x" * (128 * 1024 - len(header) - 1)
+            path.write_bytes(header + prefix + "é\n".encode("utf-8"))
+            candidate, = fac_bulk.discover_sources([path])
+            _, row = next(fac_bulk._iter_csv_rows(candidate))
+            self.assertEqual(row["auditee_name"], prefix.decode("ascii") + "é")
+
+    def test_malformed_current_record_preserves_previous_release(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            path = root / "general.csv"
+            write_csv(path, ["report_id", "auditee_name"], [{"report_id": "r1", "auditee_name": "First"}])
+            db = root / "fac.db"
+            fac_bulk.build_fac_database([path], db)
+            original = db.read_bytes()
+            for malformed in ('r2,Extra,Field\n', 'r2\n', 'r2,"Incomplete\n'):
+                with self.subTest(record=malformed):
+                    path.write_text("report_id,auditee_name\n" + malformed, encoding="utf-8")
+                    with self.assertRaisesRegex(ValueError, "general.csv"):
+                        fac_bulk.build_fac_database([path], db, replace=True, restart=True)
+                    self.assertEqual(db.read_bytes(), original)
+
+    def test_parser_change_invalidates_current_checkpoints(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "general.csv"
+            write_csv(path, ["report_id", "auditee_name"], [{"report_id": "r1", "auditee_name": "First"}])
+            sources = fac_bulk.fingerprint_sources(fac_bulk.discover_sources([path]))
+            signature = fac_bulk._manifest_signature(sources)
+            with mock.patch.object(fac_bulk, "CURRENT_CSV_PARSER_VERSION", "old"):
+                self.assertNotEqual(signature, fac_bulk._manifest_signature(sources))
+
     def test_migration_placeholder_is_not_a_uei(self):
         self.assertIsNone(fac_bulk._clean_uei("GSA_MIGRATION"))
         self.assertIsNone(fac_bulk._clean_uei("GSAMIGRATION"))

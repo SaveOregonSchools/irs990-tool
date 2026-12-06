@@ -50,6 +50,7 @@ Enable fuzzy fallback conservatively:
 from __future__ import annotations
 
 import argparse
+import grant_filed_payees
 import csv
 import os
 import re
@@ -63,6 +64,7 @@ from pathlib import Path
 from typing import Dict, Iterable, Iterator, List, Optional, Sequence, Tuple
 
 from risk_source_identity import rotate_risk_source_revision
+from grant_filer_names import org_input_sql
 
 DEFAULT_DB = str(Path(__file__).resolve().parent / "db" / "irs990.db")
 RESOLVED_TABLE = "grant_recipient_resolved"
@@ -137,7 +139,7 @@ def now_stamp() -> str:
 
 def connect(db_path: str, readonly: bool = False) -> sqlite3.Connection:
     if readonly:
-        uri = f"file:{db_path}?mode=ro"
+        uri = Path(db_path).expanduser().resolve().as_uri() + "?mode=ro"
         conn = sqlite3.connect(uri, uri=True)
     else:
         conn = sqlite3.connect(db_path)
@@ -206,11 +208,10 @@ def ratio(a: str, b: str) -> float:
 def exact_unique(candidates: Sequence[OrgCandidate]) -> Optional[OrgCandidate]:
     if not candidates:
         return None
-    eins = {c.ein for c in candidates}
-    if len(eins) == 1:
-        # choose latest row for that EIN
-        return sorted(candidates, key=lambda c: (c.tax_year or 0, c.filing_id), reverse=True)[0]
-    return None
+    first_ein = candidates[0].ein
+    if any(candidate.ein != first_ein for candidate in candidates):
+        return None
+    return max(candidates, key=lambda candidate: (candidate.tax_year or 0, candidate.filing_id))
 
 
 def best_by_fuzzy(name_norm: str, candidates: Sequence[OrgCandidate], threshold: float) -> Tuple[Optional[OrgCandidate], float, int]:
@@ -273,7 +274,8 @@ def accept_address_unique(name_norm: str, addr_norm: str, candidates: Sequence[O
 
 
 class OrgIndex:
-    def __init__(self) -> None:
+    def __init__(self, *, enable_fuzzy: bool = True) -> None:
+        self.enable_fuzzy = enable_fuzzy
         self.by_ein: Dict[str, OrgCandidate] = {}
         self.by_name_zip: Dict[Tuple[str, str], List[OrgCandidate]] = defaultdict(list)
         self.by_name_state: Dict[Tuple[str, str], List[OrgCandidate]] = defaultdict(list)
@@ -283,8 +285,6 @@ class OrgIndex:
         self.by_name_addr_city_state: Dict[Tuple[str, str, str, str], List[OrgCandidate]] = defaultdict(list)
         self.by_addr_zip: Dict[Tuple[str, str], List[OrgCandidate]] = defaultdict(list)
         self.by_addr_city_state: Dict[Tuple[str, str, str], List[OrgCandidate]] = defaultdict(list)
-        self.fuzzy_pool_addr_zip: Dict[Tuple[str, str], List[OrgCandidate]] = defaultdict(list)
-        self.fuzzy_pool_addr_city_state: Dict[Tuple[str, str, str], List[OrgCandidate]] = defaultdict(list)
         self.fuzzy_pool_zip: Dict[str, List[OrgCandidate]] = defaultdict(list)
         self.fuzzy_pool_state: Dict[str, List[OrgCandidate]] = defaultdict(list)
         self.fuzzy_pool_city_state: Dict[Tuple[str, str], List[OrgCandidate]] = defaultdict(list)
@@ -303,21 +303,22 @@ class OrgIndex:
         if cand.address_norm and cand.zip5:
             self.by_addr_zip[(cand.address_norm, cand.zip5)].append(cand)
             self.by_name_addr_zip[(cand.name_norm, cand.address_norm, cand.zip5)].append(cand)
-            self.fuzzy_pool_addr_zip[(cand.address_norm, cand.zip5)].append(cand)
         if cand.address_norm and cand.city and cand.state:
             self.by_addr_city_state[(cand.address_norm, cand.city, cand.state)].append(cand)
             self.by_name_addr_city_state[(cand.name_norm, cand.address_norm, cand.city, cand.state)].append(cand)
-            self.fuzzy_pool_addr_city_state[(cand.address_norm, cand.city, cand.state)].append(cand)
 
         if cand.zip5:
             self.by_name_zip[(cand.name_norm, cand.zip5)].append(cand)
-            self.fuzzy_pool_zip[cand.zip5].append(cand)
+            if self.enable_fuzzy:
+                self.fuzzy_pool_zip[cand.zip5].append(cand)
         if cand.state:
             self.by_name_state[(cand.name_norm, cand.state)].append(cand)
-            self.fuzzy_pool_state[cand.state].append(cand)
+            if self.enable_fuzzy:
+                self.fuzzy_pool_state[cand.state].append(cand)
         if cand.city and cand.state:
             self.by_name_city_state[(cand.name_norm, cand.city, cand.state)].append(cand)
-            self.fuzzy_pool_city_state[(cand.city, cand.state)].append(cand)
+            if self.enable_fuzzy:
+                self.fuzzy_pool_city_state[(cand.city, cand.state)].append(cand)
 
 
 def iter_org_candidates(conn: sqlite3.Connection) -> Iterator[OrgCandidate]:
@@ -328,17 +329,7 @@ def iter_org_candidates(conn: sqlite3.Connection) -> Iterator[OrgCandidate]:
     index keeps the latest row for direct EIN matching but keeps aliases for
     name/address matching.
     """
-    sql = """
-    SELECT
-      r.ein, r.org_name, r.dba_name,
-      r.city, r.state, r.zip, r.us_address_line1, r.filing_id,
-      COALESCE(c.tax_year, r.tax_year) AS tax_year
-    FROM returns r
-    LEFT JOIN canonical_by_ein_year c ON c.filing_id = r.filing_id
-    WHERE r.ein IS NOT NULL AND TRIM(r.ein) <> ''
-      AND r.org_name IS NOT NULL AND TRIM(r.org_name) <> ''
-    """
-    for r in conn.execute(sql):
+    for r in conn.execute(org_input_sql(conn)):
         ein = digits9(r["ein"])
         name = clean_text(r["org_name"])
         if not ein or not name:
@@ -374,8 +365,8 @@ def iter_org_candidates(conn: sqlite3.Connection) -> Iterator[OrgCandidate]:
             )
 
 
-def build_org_index(conn: sqlite3.Connection, progress_every: int = 250_000) -> OrgIndex:
-    idx = OrgIndex()
+def build_org_index(conn: sqlite3.Connection, progress_every: int = 250_000, *, enable_fuzzy: bool = True) -> OrgIndex:
+    idx = OrgIndex(enable_fuzzy=enable_fuzzy)
     count = 0
     for cand in iter_org_candidates(conn):
         idx.add(cand)
@@ -384,6 +375,16 @@ def build_org_index(conn: sqlite3.Connection, progress_every: int = 250_000) -> 
             print(f"Loaded {count:,} organization identity rows...", flush=True)
     print(f"Loaded {count:,} organization identity rows; {len(idx.by_ein):,} unique EINs.", flush=True)
     return idx
+
+
+RECIPIENT_LOOKUP_COLUMNS = """
+      g.recipient_ein,
+      g.business_name_line1_txt,
+      g.business_name_line2_txt,
+      COALESCE(g.us_city_nm, g.foreign_city_nm) AS recipient_city,
+      COALESCE(g.us_state_abbreviation_cd, g.foreign_province_or_state_nm) AS recipient_state,
+      g.us_zip_cd AS recipient_zip,
+      COALESCE(g.us_address_line1_txt, g.foreign_address_line1_txt) AS recipient_address1"""
 
 
 def grant_sql(only_unresolved: bool, min_grant_id: Optional[int], max_grant_id: Optional[int]) -> Tuple[str, List[object]]:
@@ -406,13 +407,7 @@ def grant_sql(only_unresolved: bool, min_grant_id: Optional[int], max_grant_id: 
       COALESCE(g.filer_name, rf.org_name) AS grantor_name,
       c.tax_year,
       c.return_type,
-      g.recipient_ein,
-      g.business_name_line1_txt,
-      g.business_name_line2_txt,
-      COALESCE(g.us_city_nm, g.foreign_city_nm) AS recipient_city,
-      COALESCE(g.us_state_abbreviation_cd, g.foreign_province_or_state_nm) AS recipient_state,
-      g.us_zip_cd AS recipient_zip,
-      COALESCE(g.us_address_line1_txt, g.foreign_address_line1_txt) AS recipient_address1,
+      {RECIPIENT_LOOKUP_COLUMNS},
       g.cash_grant_amt,
       g.non_cash_assistance_amt,
       g.purpose_of_grant_txt
@@ -434,10 +429,12 @@ def candidate_to_fields(c: Optional[OrgCandidate]) -> Tuple[str, str, str, str, 
 def resolve_one(row: sqlite3.Row, idx: OrgIndex, enable_fuzzy: bool, fuzzy_threshold: float,
                 bad_ein_name_threshold: float, accepted_ein_name_threshold: float,
                 address_unique_min_name_score: float, address_name_threshold: float,
-                address_name_margin: float) -> MatchResult:
+                address_name_margin: float, *, filed_reason: str = "") -> MatchResult:
     grant_id = int(row["grant_id"])
     reported_ein = digits9(row["recipient_ein"])
     recipient_name = join_name(row["business_name_line1_txt"], row["business_name_line2_txt"])
+    if filed_reason and (recipient_name or clean_text(row["recipient_ein"])):
+        raise ValueError(f"Filed payee hold contradicts the recipient fields for grant {grant_id}.")
     name_norm = normalize_name(recipient_name)
     city = clean_text(row["recipient_city"]).upper()
     state = clean_text(row["recipient_state"]).upper()
@@ -499,7 +496,7 @@ def resolve_one(row: sqlite3.Row, idx: OrgIndex, enable_fuzzy: bool, fuzzy_thres
     # is known at an exact street+ZIP or street+city/state, accept it unless the
     # name is wildly different. If multiple EINs share the address, use the
     # address to narrow candidates and require a clear best name winner.
-    if cand is None and addr_norm:
+    if cand is None and addr_norm and not filed_reason:
         address_pools: List[Tuple[str, Sequence[OrgCandidate], float]] = []
         if z5:
             address_pools.append(("address_zip_unique", idx.by_addr_zip.get((addr_norm, z5), []), 0.90))
@@ -565,9 +562,9 @@ def resolve_one(row: sqlite3.Row, idx: OrgIndex, enable_fuzzy: bool, fuzzy_thres
     if cand is None and enable_fuzzy and name_norm:
         fuzzy_pools: List[Tuple[str, Sequence[OrgCandidate], float]] = []
         if addr_norm and z5:
-            fuzzy_pools.append(("fuzzy_name_within_address_zip", idx.fuzzy_pool_addr_zip.get((addr_norm, z5), []), 0.92))
+            fuzzy_pools.append(("fuzzy_name_within_address_zip", idx.by_addr_zip.get((addr_norm, z5), []), 0.92))
         if addr_norm and city and state:
-            fuzzy_pools.append(("fuzzy_name_within_address_city_state", idx.fuzzy_pool_addr_city_state.get((addr_norm, city, state), []), 0.90))
+            fuzzy_pools.append(("fuzzy_name_within_address_city_state", idx.by_addr_city_state.get((addr_norm, city, state), []), 0.90))
         if z5:
             fuzzy_pools.append(("fuzzy_name_within_zip", idx.fuzzy_pool_zip.get(z5, []), 0.90))
         if city and state:
@@ -605,8 +602,10 @@ def resolve_one(row: sqlite3.Row, idx: OrgIndex, enable_fuzzy: bool, fuzzy_thres
             status = "reported_ein_not_found_name_matched"
 
     if cand is None:
-        method = method or "none"
-        status = "unresolved"
+        method = filed_reason or method or "none"
+        status = grant_filed_payees.STATUS if filed_reason else "unresolved"
+        if filed_reason:
+            warnings.append(filed_reason)
         confidence = 0.0
         nscore = 0.0
         ascore = 0.0
@@ -744,7 +743,7 @@ def full_refresh_table(conn: sqlite3.Connection, defer_indexes: bool = True) -> 
     create_resolved_table(conn, create_indexes=not defer_indexes)
 
 
-def insert_batch(conn: sqlite3.Connection, batch: Sequence[MatchResult], *, upsert: bool) -> None:
+def insert_batch(conn: sqlite3.Connection, batch: Sequence[MatchResult], *, upsert: bool, commit: bool = True) -> None:
     placeholders = ",".join("?" for _ in FIELDNAMES)
     cols = ",".join(FIELDNAMES)
     if upsert:
@@ -757,12 +756,23 @@ def insert_batch(conn: sqlite3.Connection, batch: Sequence[MatchResult], *, upse
         # Full-refresh loads an empty table, so plain INSERT is faster than UPSERT.
         sql = f"INSERT INTO {RESOLVED_TABLE} ({cols}) VALUES ({placeholders})"
     conn.executemany(sql, [result_to_tuple(r) for r in batch])
-    conn.commit()
+    if commit:
+        conn.commit()
+
+
+def resolve_with_options(row, idx, args, *, filed_reason=""):
+    return resolve_one(
+        row, idx, enable_fuzzy=args.enable_fuzzy, fuzzy_threshold=args.fuzzy_threshold,
+        bad_ein_name_threshold=args.bad_ein_name_threshold, accepted_ein_name_threshold=args.accepted_ein_name_threshold,
+        address_unique_min_name_score=args.address_unique_min_name_score, address_name_threshold=args.address_name_threshold,
+        address_name_margin=args.address_name_margin, filed_reason=filed_reason,
+    )
 
 
 def process(conn: sqlite3.Connection, idx: OrgIndex, args: argparse.Namespace) -> Counter:
     only_unresolved = (not args.full_refresh) and (not args.dry_run)
     bulk_insert_mode = (not args.dry_run) and args.full_refresh
+    held, _ = grant_filed_payees.snapshot(conn)
     sql, params = grant_sql(only_unresolved, args.min_grant_id, args.max_grant_id)
     cur = conn.execute(sql, params)
 
@@ -782,16 +792,7 @@ def process(conn: sqlite3.Connection, idx: OrgIndex, args: argparse.Namespace) -
     started = time.time()
     try:
         for row in cur:
-            result = resolve_one(
-                row, idx,
-                enable_fuzzy=args.enable_fuzzy,
-                fuzzy_threshold=args.fuzzy_threshold,
-                bad_ein_name_threshold=args.bad_ein_name_threshold,
-                accepted_ein_name_threshold=args.accepted_ein_name_threshold,
-                address_unique_min_name_score=args.address_unique_min_name_score,
-                address_name_threshold=args.address_name_threshold,
-                address_name_margin=args.address_name_margin,
-            )
+            result = resolve_with_options(row, idx, args, filed_reason=held.get(row["grant_id"], ""))
             counts["processed"] += 1
             counts[result.match_status] += 1
             if result.warning_flags:
@@ -833,6 +834,9 @@ def process(conn: sqlite3.Connection, idx: OrgIndex, args: argparse.Namespace) -
 def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Resolve raw IRS 990 grant recipients to likely organization EINs.")
     p.add_argument("--db", default=os.getenv("IRS_DB_PATH", DEFAULT_DB), help="Path to SQLite IRS 990 database.")
+    updates = p.add_mutually_exclusive_group()
+    updates.add_argument("--track-updates", action="store_true", help="Certify a complete deterministic baseline for staged updates")
+    updates.add_argument("--update-from", metavar="PRIOR_MAIN_DB", help="Update changed grant matches in a staged copy of a certified prior release")
     p.add_argument("--dry-run", action="store_true", help="Do not write DB table; write results to CSV instead.")
     p.add_argument("--csv-out", default="grant_recipient_resolved_dry_run.csv", help="CSV output path for --dry-run.")
     p.add_argument("--full-refresh", action="store_true", help="Drop/recreate grant_recipient_resolved before processing all grants.")
@@ -859,11 +863,23 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         print(f"ERROR: database not found: {args.db}", file=sys.stderr)
         return 2
 
+    if args.track_updates or args.update_from:
+        if args.dry_run or args.enable_fuzzy or args.limit or args.min_grant_id is not None or args.max_grant_id is not None:
+            raise ValueError("Incremental resolution requires an unfiltered deterministic run.")
+        if args.track_updates != args.full_refresh:
+            raise ValueError("Use --track-updates with --full-refresh, or --update-from on its own.")
+        if args.update_from and Path(args.db).samefile(args.update_from):
+            raise ValueError("The prior release and staging main database must be distinct.")
+
     if args.dry_run and args.full_refresh:
         print("Note: --full-refresh has no effect in --dry-run mode.", flush=True)
 
     conn = connect(args.db, readonly=args.dry_run)
     try:
+        if args.update_from:
+            from grant_resolver_updates import update_from
+            update_from(conn, args)
+            return 0
         defer_indexes = args.full_refresh and not args.no_defer_indexes
         if not args.dry_run:
             # This revision change is intentionally in the caller's transaction.
@@ -880,7 +896,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 create_resolved_table(conn, create_indexes=True)
 
         print("Building organization identity index from returns...", flush=True)
-        idx = build_org_index(conn)
+        idx = build_org_index(conn, enable_fuzzy=args.enable_fuzzy)
 
         print("Resolving grant recipient rows...", flush=True)
         counts = process(conn, idx, args)
@@ -888,6 +904,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         if (not args.dry_run) and defer_indexes:
             print("Bulk load complete; creating indexes after load...", flush=True)
             create_resolved_indexes(conn)
+        if not args.dry_run:
+            from grant_resolver_updates import enforce_first_pass_exclusions
+            with conn:
+                enforce_first_pass_exclusions(conn)
+        if args.track_updates:
+            from grant_resolver_updates import certify_full_run
+            certify_full_run(conn, args)
 
         print("\nDone.")
         print(f"Processed: {counts['processed']:,}")

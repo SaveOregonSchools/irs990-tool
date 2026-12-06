@@ -1,0 +1,170 @@
+# Automatic updates and grant matching
+
+The grant stage can update a versioned staging pair using the prior release as a read-only reference. Scheduled discovery checks the IRS indexes, BMF, screening sources, FAC and OLMS and records the result for each provider. The IRS coverage report tracks object IDs across the published database and extracted XML directories. The existing web import keeps its established full-refresh workflow.
+
+## Source inventory and update boundaries
+
+| Data used by the app | Existing record of what we have | Proposed check and work triggered by a change |
+|---|---|---|
+| IRS Forms 990, 990-EZ and 990-PF XML, including schedules, grants, officers and contractors | Main `returns.filing_id` and `source_file`, plus the XML inventory's `source_files`, `loaded_filings`, scan time, relative paths and duplicate hashes. An inventory scan date alone cannot establish when a ZIP was obtained. | Compare IRS year indexes and posted monthly batches against loaded object IDs and the extracted XML tree. Record archive coverage even after intentional ZIP disposal. Preflight and append genuinely new members. Review a changed payload under an existing ID as a correction. Recalculate canonical filings, grant matching and dependent statistics. [IRS XML indexes and batches](https://www.irs.gov/charities-non-profits/form-990-series-downloads) |
+| IRS Exempt Organizations Business Master File | Four local region files in `eo-bmf`. The grant workspace records identities, aliases and sources. The new runner records all four input SHA-256s per run. | Check the published snapshot date and four regional files as a set. Compare old and new EIN, legal/alternate name and location evidence, including removals. Refresh BMF attributes even when the change affects no grant matches. [IRS EO BMF extracts](https://www.irs.gov/charities-non-profits/exempt-organizations-business-master-file-extract-eo-bmf) |
+| DOL OLMS annual labor-organization reports and payment schedules | Unpacked annual data and metadata files under `OLMS_DATA_ROOT`. The sidecar records import runs, source and schema hashes, row counts and combined year fingerprints. | Compare annual packages, including older years that DOL republishes. Refresh affected years with the existing importer and validate its filing, detail and orphan audits. Revisit OLMS-to-IRS crosswalks when relevant IRS data changes. OLMS payment matching has its own rules. [DOL yearly data](https://olmsapps.dol.gov/olpdr/) and [local importer](olms.md) |
+| FAC Single Audits, current and historical | The FAC sidecar records source era, file URL, snapshot date, hashes, coverage and rejected rows. The builder has resumable checkpoints. | Compare the current multi-table release as a group. Check the historical archive's published checksum separately and reuse the local archive when it agrees. Rebuild the affected FAC release in staging and validate report, award, finding and identifier joins. [Current FAC data](https://www.fac.gov/data/download/current/), [historical FAC data](https://www.fac.gov/data/download/historic/) and [local importer](fac-offline.md) |
+| IRS Publication 78 eligibility and automatic revocations | The screening cache and sidecar record source URLs, retrieval/source dates, checksums and counts for the two lists. | Compare both current IRS snapshots, validate EINs and date fields, and carry additions, removals and reinstatements into screening. [IRS TEOS bulk downloads](https://www.irs.gov/charities-non-profits/tax-exempt-organization-search-bulk-data-downloads) |
+| OFAC SDN and consolidated non-SDN sanctions | Cached source groups include primary, alias and address files and their provenance. | Check both groups for replacements, then validate primary/alias/address relationships and removals. [OFAC Sanctions List Service](https://ofac.treasury.gov/sanctions-list-service) |
+| HHS-OIG List of Excluded Individuals/Entities | The screening sidecar records the active exclusion snapshot, dates, checksums and counts. | Compare the full active list. Validate its schema and reconcile additions and removals, including reinstatements. Build the complete screening sidecar from the changed and previously verified groups together. A single-family build produces a single-family output. [HHS-OIG downloads](https://oig.hhs.gov/exclusions/leie-database-supplement-downloads/) and [screening runbook](screening-data.md) |
+| Live FAC, SAM.gov entity and exclusion searches, USAspending recipient lookup, OpenFEC committees and federal LDA clients, registrants and filings | The query plugins make on-demand requests. FAC also has the offline release above. | Keep provider health, credentials, rate-limit and cache-expiry checks separate from bulk imports. A failed lookup stays unavailable. These calls do not start NGO grant matching. [External lookups](../queries/_risk_external.py) and [federal lobbying query](../queries/federal_lobbying.py) |
+| Derived grant work, applied decisions, risk network, XML inventory and app statistics | Each has its own local tables, source stamps, build metadata or manifests. The risk network tracks the main database identity and revision. | Refresh downstream artifacts from the same validated release. Check network coverage before advancing its source stamp. [Risk network](risk-network.md) and [XML inventory](database-build.md) |
+
+## Grant matching on a staged release
+
+1. Prepare one consistent staged main database from the published version, then append validated local XML to that stage. Keep the published main/work pair accessible. A fresh staging work filename is sufficient. Use a SQLite-consistent checkpoint or backup when preparing the main stage. Reserve room for this **one** stage, temporary indexes, journals and the free-space floor before creating it.
+2. The first certified run uses `--bootstrap`. This performs a full deterministic resolver pass and full fast/balanced candidate generation with repeatable ordering for tied lookups. Earlier runs recorded counts and signature coverage but did not bind the exact identity/token snapshot, tied rankings and candidate evidence to that release. The published version continues serving queries during bootstrap.
+3. Subsequent runs compare ordered streams of previous and current resolver inputs. New grants are matched. A changed or removed return contributes its old and new EIN, name, DBA and address lookup keys. Previously successful and unsuccessful matches whose lookup keys intersect are revisited. Raw-grant edits, deletes and changed canonical filing information are also detected. The remaining resolved rows keep their original processing timestamps. BMF changes alone require zero first-pass scoring.
+4. Rebuild enhanced identities and grant-recipient signatures on the stage. Compare actual identity profiles and token geography, including deletions, to the certified prior work database. Reuse unaffected fast positives, balanced positives and proven misses. Re-score new signatures and any signature that could gain or lose a candidate through an exact or geographical token lookup. Map copied candidates to current identity IDs through stable identity keys and preserve rank, scores, reasons and evidence. Changed scoring settings or an incomplete prior run prevent reuse.
+5. Revalidate historical non-rule decisions before running the reported-EIN, unidentifiable-recipient and candidate rules. The staged migration accepts an empty target decision layer or verifies that its rows exactly match the read-only source before replacing the staged copies. A current independent edit stops the migration. Eligible reviews retain their original input/output, model, options, prompt hash, timestamp and acceptance history. The staged policy also compares the evidence presented to the reviewer. Grant count, aggregate dollars and frequencies of otherwise identical first-pass statuses/methods can change. A changed ranked candidate, EIN, identity evidence, warning or missing review context sends the complete former decision to `held-reviews.jsonl`. The CSV accounts for every prior non-rule decision. The source release retains every original decision. Rule decisions are regenerated using current evidence.
+6. Apply the deterministic results and compare locally saved batch outputs against the current queue. `archive-reconciliation.csv` records each archived signature, its current disposition, output variants and original file and line. Set `--archive-root` to the decision directory or its parent containing `ai_decisions_*` folders. The default is `imports`. Supply the prior **applied** migration CSV with `--prior-review-audit`. The migration can restore a preserved adjudication when the original candidates and full review evidence return. An archived batch output by itself requires original-packet reconciliation. A previously quarantined case with materially changed candidates can enter the optional fresh-AI queue.
+7. With `--ai`, export eligible undecided groups, run the batch worker against the configured Ollama endpoint, strictly import its decisions and apply again. On an incremental update, a group enters the queue if it is new, a prior decision has reopened, its member grants have changed, or its packet evidence or ranked candidates have changed. The comparison uses the preceding main and grant-work databases. Regenerated timestamps and identity row numbers do not trigger a review. The first certified build considers the whole eligible queue when AI is enabled.
+
+   `--ai-min-total-amount` is inclusive and uses all grants grouped under the recipient signature. For example, two grants of $60,000 and $45,000 cross a $100,000 threshold together. To catch up after leaving AI off or lowering the threshold, use `--ai --ai-include-backlog` with the desired minimum. Archive holds, existing decisions and deterministic shortcuts still apply. An empty queue skips the worker. A model failure leaves the packet open for retry. Late results must match the SHA-256 of the entire current input, including amounts and ranked candidates.
+8. Review the retained/held decisions and grant statistics. The runner checks both SQLite files, the candidate run ledger, exact counts, signature-to-grant coverage, adjudicated decision references and the final query view. `run-state.json` records inputs, settings, timing and completion. `matching.log` reports the counts re-scored and reused. Publication is a separate operation.
+
+The read-only preview accepts `--xml-dir` repeatedly and/or `--bmf-before` and `--bmf-after`. It handles a BMF-only check, skips unchanged regions by hash and reports historical work that may be affected. XML estimates assume an append. The local XML inventory's conflict review handles changed bytes under an existing object ID.
+
+The preview also checks historical filings with verified legal or DBA names against the prior first-pass policy and stored candidate identities. It includes both the old and corrected name lookups. The `historical_filed_name_changes` counts drop independently as each matching pass adopts the filed names.
+
+When the proposed filings have already been extracted into a separate database, pass `--staged-filings-db` with that file. The preview reads its grant counts and filed legal names and DBAs directly. It skips object IDs already installed, including historical filename variants. An extract with duplicate object IDs or grants missing their parent filing requires review. The original local XML path remains available for extracts that predate filed-name provenance.
+
+```powershell
+python plan_grant_update.py --db $publishedMain --work-db $publishedWork --xml-dir $newXml
+python plan_grant_update.py --db $publishedMain --work-db $publishedWork --staged-filings-db $extractedFilings --bmf-before $oldBmf --bmf-after $newBmf
+python plan_grant_update.py --db $publishedMain --work-db $publishedWork --bmf-before $oldBmf --bmf-after $newBmf
+python audit_grant_review_archive.py --db $publishedMain --work-db $publishedWork --archive-root imports --prior-review-audit $previousMigrationCsv
+
+$grantStage = @('--prior-db', $publishedMain, '--prior-work-db', $publishedWork,
+               '--db', $stagedMain, '--work-db', $stagedWork, '--bmf-dir', $newBmf,
+               '--run-dir', $newRunDirectory, '--prior-review-audit', $previousMigrationCsv)
+python stage_grant_update.py @grantStage
+```
+
+The last command prints the plan. Add `--execute --bootstrap` to build the first certified stage, or `--execute` for later staged updates. AI defaults off. Add `--ai --ai-min-total-amount 100000` for the example threshold. Supply `--model` and `--ollama-url` for the grant worker, or use `IRS_GRANT_AI_MODEL` and `IRS_GRANT_AI_OLLAMA_URL`. Use `--omit-system-message` for a grant Modelfile that embeds the system prompt. Keep the same frozen inputs and run directory for `--resume`. If a review migration reports that its database transaction committed before its reports were published, recover the named audit artifacts before resuming. [Decision migration recovery](grant-matching.md)
+
+To compare AI workloads before enabling the worker, run the batch exporter in estimate mode against a verified staging pair. It prints the eligible recipient groups, represented grant rows and dollars at each inclusive cutoff. Supply the archive reconciliation from the same run so held historical decisions stay out of the queue.
+
+```powershell
+python grant_ai_assist_v1.py export-adjudication-batches --db $stagedMain --work-db $stagedWork `
+  --review-holds-csv "$runDirectory/archive-reconciliation.csv" --changed-since $priorMain $priorWork `
+  --estimate-thresholds 0 100000 1000000
+```
+
+Omit `--changed-since` to estimate the entire eligible backlog. Either estimate reads the databases without exporting packets or contacting Ollama.
+
+The staged runner defaults to a 200 GiB free-space reserve, estimates workspace growth before execution, and checks available space while subprocesses run with an additional 5 GiB buffer. The resolver and candidate verification read the complete key streams. Identities and signature aggregates still use bulk builds.
+
+The first release builds the applied grant table in full. Later releases reconcile the existing staged table against the current accepted decisions and grant mappings in one transaction. New links are inserted, changed links are replaced and revoked or removed links are deleted. Unaffected grants retain their application timestamps. Before committing, the runner checks the complete row count and every grant ID, signature, selected EIN, recipient name, confidence, decision and model. The same reconciliation runs after optional AI adjudication.
+
+A reviewed case with a previously verified original grant can survive a change in the example shown in the current packet. Its receipt binds the original decision, the filed grant and its signature, the verified candidate and first-pass evidence, and any independently corroborating records. The staged migration checks those records again. A missing or amended example or a material change to the evidence returns the decision to review. Filed payee conflicts can also exclude a specific EIN for a particular recipient signature. The updater archives any superseded selection and checks both the applied result and the first-pass fallback before certifying the release.
+
+The staged database also retains a complete copy of each quarantined original adjudication in `grant_review_quarantined_original`, keyed by its signature and decision hash. The original prompt, candidate evidence, output, model and timestamps remain available across subsequent releases. The migration CSV and quarantine JSONL explain each run's outcome. A wrong or unsupported first-pass EIN is archived before withdrawal. A later release that lifts that exclusion rechecks the affected grants.
+
+If a ranked candidate set changes and later returns, the updater can revalidate an eligible archived adjudication without calling a model. Both the candidate fingerprint and the complete original review evidence must agree, including the donor, purpose, recipient, first-pass evidence and candidate details. The ordinary decision validator then checks the original output. A newer decision, competing original, explicit evidence hold or separate filed-source receipt keeps the case outside this replay path. Selections relying on a legacy filing's second name line require independent evidence. The migration report identifies restored archive rows with `decision_origin=archived_original`.
+
+For newly imported XML, both grant matchers read the two lines of the filer's legal name together. A separate alias requires a DBA filing field or an explicit DBA label in the filed name. Older rows keep their recorded names until their XML establishes the distinction. The first incremental update from a legacy checkpoint compares the names that actually produced the old matches with the newly verified names. Changes to either name bring affected historical grants back into matching.
+
+When a newly imported paid-grant group supplies a person-name field, the raw grant retains the filed label, its XML tag, the group type and its ordinal within the filing. A paid group with neither a reported EIN nor a business name receives a grant-specific organization-matching hold. This includes unnamed paid groups. Its amount and purpose stay available, and the person label stays separate from the business name. A shared address cannot assign an organization EIN to that grant. The enhanced matcher also leaves it out of the AI queue. A different grant at the same address can still qualify. Older records acquire this protection when their filed payee evidence is populated. The incremental checkpoint detects additions, changes and removal of that evidence.
+
+### Review recipient EIN changes before publication
+
+After matching finishes, compare the completed stage to the prior published grant database. This read-only audit lists grants in groups with an archived review where the grantor's reported EIN still agrees with the formerly applied non-rule decision and staging assigns a different EIN. The CSV includes both organizations, the grant amount, filing ID and matching method. The command also reports the grant count, distinct recipient groups and total dollars.
+
+~~~text
+python audit_grant_recipient_conflicts.py --db STAGED_MAIN.db --prior-db PRIOR_MAIN.db --csv recipient-ein-conflicts.csv
+~~~
+
+Review the largest amounts against the grant XML and each candidate’s full legal name or explicit DBA. Use a new output filename for each release or pass `--replace-report` to replace a previous CSV after the audit succeeds. Blank recipients and newly filed grants fall outside this comparison.
+
+### Backfill older grant records
+
+Historical grants can acquire the same payee protection from retained XML before matching. Supply `--payee-evidence` and `--payee-xml-root` to the staging runner. It verifies the reviewed source rows and fills the missing raw fields in one transaction before the first-pass resolver runs. The file remains local. The evidence database hash is part of the resumable run's input record.
+
+The evidence database has a `files` table keyed by `filing_id`, with `xml_relative` and `sha256`. Its `evidence` table is keyed by `grant_id` and includes `filing_id`, `xml_ordinal`, `raw_sha256`, `group_name`, `source_field`, `filed_label`, `assessment` and `other_fields`. The ordinal starts at one among all paid groups in that filing. Approved assessments are `filed_person_field_only` and `no_filed_identity_field`, with empty `other_fields`. The verifier checks the filed bytes, group type, label and source ordinal against the original grant, including amount, purpose and recipient address. A conflict rolls back the staging step. A read-only check can be run separately.
+
+```powershell
+python backfill_grant_payees.py --db $stagedMain --prior-db $publishedMain --evidence-db $payeeEvidence --xml-root $existingIrsFiles
+```
+
+## Check the annual IRS index
+
+`check_irs_filing_index.py` compares an existing annual CSV or a changed provider index with the selected release, the XML inventory and an optional scan of extracted filenames. The check reads the source databases in read-only mode. It records the result in a separate discovery ledger.
+
+```powershell
+python check_irs_filing_index.py --year 2026 --index $localAnnualIndex --check-remote `
+  --db $publishedMain --inventory-db $xmlInventory --xml-root $extractedRoot --ledger $discoveryLedger
+```
+
+For an offline check, omit `--check-remote`. The provider check requests metadata for the annual CSV. It reuses a previously verified index when the provider validators agree. If the local index has the advertised size and its relationship to the provider revision is unknown, the check compares the local file and reports that uncertainty. A demonstrably different provider index can be read directly into the ledger. Filing archives and individual XML payloads are outside this operation.
+
+The ledger records check attempts and failures, the full index SHA-256, its first verified time, provider validators, object IDs, batch membership and corrections between successive observations. Coverage distinguishes loaded filings, loaded metadata conflicts, files found on disk, historical inventory records, unlocated objects and forms outside the loader's scope. The initial observation establishes a comparison point. Previously loaded object IDs still count when a ZIP was discarded or an index batch label differs from the extraction directory. Investigate a changed or removed member before altering an existing filing. The report's `archive_downloads` and `index_transfer_bytes` show what the check transferred.
+
+## Stage new IRS monthly batches
+
+The monthly batch checker compares the actual ZIP directory with the annual index and rechecks the published returns, XML inventory and local filenames. Supply roots covering the existing extracted XML and archive collections. A fully covered batch requires zero archive requests. For a new batch the checker can inspect the ZIP central directory using bounded HTTP range requests. An unexpected member or unmapped batch label goes to review.
+
+```powershell
+python stage_irs_filing_batches.py --ledger $discoveryLedger --db $publishedMain --inventory-db $xmlInventory `
+  --xml-root $existingIrsFiles --archive-dir $oldZipDirectory --staging-root $newFilingDirectory `
+  --batch 2026_TEOS_XML_07A
+```
+
+Add `--execute` to extract staged XML and run the existing loader preflight on each file. Repeat `--batch` for multiple releases. An existing local ZIP takes precedence. A network transfer requires a completely unlocated batch with verified membership. A partially obtained batch with a discarded ZIP stays in the discovery report for individual recovery. Interrupted transfers resume against the recorded IRS revision. The run keeps its own complete temporary ZIP until extraction and verification finish, then discards it.
+
+Each batch receipt in `.acquisition` records the source, archive checksum, member CRCs, XML hashes, original filenames and per-filing preflight results. Inspect `review` rows and the recorded caveats before selecting XML for an append. A repeat run validates the saved files. When the extractor changes, it reruns preflight from local XML and records the new verification time. The old results stay available while the new checks run. After verification, `preflight_versions` retains the earlier dispositions and warnings. The acquisition date stays tied to the original download. The prepared inputs can then feed the grant impact preview and the staged append as a separate release.
+
+## Check the reference datasets
+
+Run discovery against the installed sidecars and the local source directories used to build them.
+
+```powershell
+python check_reference_updates.py --db-dir $installedDatabaseDirectory --screening-cache $screeningCache `
+  --bmf-dir $installedBmf --olms-zips $localDolArchives --report-dir $sourceChecks
+```
+
+The dated report records the provider, the installed evidence, the comparison result and the bytes read for each asset. Use `--screening-db`, `--fac-db` and `--olms-db` for sidecars in other locations. The checker validates a BMF group manifest when present and uses the versioned screening-cache manifest and the installed component's checksum for conditional requests. It checks the seven current FAC inputs and compares the published historical checksum with the verified import receipt. A `--fac-revision` report can supply provider validators tied to the imported file hashes.
+
+For DOL, discovery checks the public annual-download form, including newly listed years and years missing from the catalog. It compares the data and schema member hashes in local ZIPs with the installed import. After archive disposal, `--olms-receipts` can identify the saved per-year acquisition reports. Each report supplies the year, DOL URL, ZIP size and SHA-256, and the member-to-SHA-256 mapping. The installed year must match the member receipts before its archive metadata is used.
+
+A different byte length or a different verified prefix establishes an asset change. A complete checksum or a provider validation tied to the installed receipt can establish equivalence. A matching prefix on a large file leaves the comparison open. A provider error or missing sidecar is recorded in the report so the other checks can finish. After obtaining a changed DOL ZIP, compare the individual data and metadata hashes with the imported year before deciding which tables need revisiting.
+
+If an OLMS bulk payer row has an ambiguous address delimiter, the original filed LM-2 Schedule 14 can resolve it. Pass the saved `--payer-address-reviews` manifest to the OLMS importer on subsequent releases. It rechecks the original row, report, receipt totals and filing identity before including the payer. [OLMS filed repair evidence](olms.md#parsing-repairs-and-quarantine)
+
+## Scheduling and publication
+
+Run the same discovery command interactively or from Windows Task Scheduler. Supply the existing IRS ledger and include each retained or staged XML tree. The command opens the installed data for reading. It writes the annual-index ledger and a small history database.
+
+```powershell
+python check_source_updates.py --state-dir $sourceChecks --irs-ledger $discoveryLedger `
+  --db $publishedMain --inventory-db $xmlInventory --xml-root $existingIrsFiles --xml-root $newFilingDirectory `
+  --db-dir $installedDatabaseDirectory --screening-cache $screeningCache --bmf-dir $installedBmf `
+  --olms-zips $localDolArchives
+```
+
+The default checks the current and preceding IRS index years. Set `--since-year` to the earliest year to keep watching for revisions. Reference sources accept the same sidecar and acquisition-receipt overrides as the individual checker. A shared state directory permits one active discovery run. Completed source observations survive a later provider failure or an interrupted run.
+
+For a **14-day** cadence, choose a weekly trigger that repeats every two weeks. A monthly trigger can invoke the same command. Use the full virtual-environment Python path as the program, the absolute script path as the first argument and a quoted `"@C:\path to\discovery.args"` as the second. Put one option or value per line in the arguments file and use absolute paths. Enable “Run task as soon as possible after a scheduled start is missed” and “Do not start a new instance.” Task Scheduler receives exit code 2 if a provider was unavailable and code 0 after a completed check, including one that found pending changes or evidence requiring review.
+
+`source-checks.sqlite` records each run and each provider's check time, status and original observations. The FAC observation includes its current downloads and its historical archive. The screening observation includes the individual IRS, OFAC and HHS files. Each asset retains its own dataset name, status and source evidence. This read-only query retrieves each monitored source's latest observation.
+
+```sql
+SELECT o.source, o.checked_at, o.status, o.details_json
+FROM observations o
+WHERE o.run_id = (SELECT max(i.run_id) FROM observations i WHERE i.source = o.source)
+ORDER BY o.source;
+```
+
+The IRS annual index has a discovery ledger and each acquired XML batch has a member receipt. The other bulk sources have discovery reports and importer-specific receipts. A scheduled publication workflow still needs to associate each installed release with its validated input and artifact receipts, store its publication time and handle coordinated rollback. An extracted batch receipt can establish coverage after deliberate archive disposal. Backfill existing holdings from the XML tree, inventory and database before enabling acquisition.
+
+At each check, compare provider metadata with the ledger, stage only changed assets, validate schemas and member counts, and review unexplained corrections, large deletions and conflicting identities. Rebuild only dependent products. Retain the last published version and separate failure state if a provider, extraction or verification fails. Publish a verified main/work pair together, refresh dependent caches and the risk network for that revision, smoke-test representative web queries, and retain the prior version for the rollback window. Track changed rows, represented dollars, held reviews, remaining AI workload, elapsed time and peak disk use in the release report.
+
+FAC can publish another snapshot during a long import. Record that revision separately from the one being verified. A local rehearsal reconstructed two revised CSVs by combining the cached prefixes with small HTTP byte ranges requested with `If-Match`. It checked the multipart ETag across each complete reconstructed file, using the part size already verified against the original download, and recorded a new SHA-256. Use this approach only when the provider returns the requested range and the complete reconstruction matches the pinned validator. The ordinary discovery command records pending revisions.
+
+The OLMS annual download can return a ZIP without an ETag or modification date and can ignore a byte-range request. A matching prefix and length leave the release inconclusive. When a package does change, compare its member hashes and records. The staging rehearsal found two versions of a 2010 filing file with different byte hashes and the same 24,103 physical lines when compared without regard to order and line endings. Keep the source versions in the acquisition history and check record keys and import provenance before reusing a derived table.

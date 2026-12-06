@@ -45,6 +45,7 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures as futures
+import hashlib
 import json
 import os
 import re
@@ -106,6 +107,11 @@ def packet_signature(packet: Dict[str, Any]) -> str:
     return clean_text(packet.get("signature_hash") or (packet.get("input") or {}).get("grant_recipient_signature", {}).get("signature_hash"))
 
 
+def packet_input_sha256(input_obj: Dict[str, Any]) -> str:
+    encoded = json.dumps(input_obj, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+
+
 def packet_candidates(packet: Dict[str, Any]) -> List[Dict[str, Any]]:
     inp = packet.get("input") or {}
     cands = inp.get("candidates") or []
@@ -130,19 +136,17 @@ def error_output_path(input_path: Path, output_dir: Path) -> Path:
     return output_dir / f"errors_{stem}.jsonl"
 
 
-def existing_decision_signatures(path: Path) -> set[str]:
-    seen: set[str] = set()
+def existing_decision_inputs(path: Path) -> Dict[str, Optional[str]]:
+    seen: Dict[str, Optional[str]] = {}
     if not path.exists():
         return seen
-    try:
-        for obj in read_jsonl(path):
-            sig = clean_text(obj.get("signature_hash") or (obj.get("output") or {}).get("signature_hash"))
-            if sig:
-                seen.add(sig)
-    except Exception:
-        # If the existing output is corrupt, fail loudly by returning a sentinel
-        # impossible to silently skip everything.
-        raise
+    for obj in read_jsonl(path):
+        sig = clean_text(obj.get("signature_hash") or (obj.get("output") or {}).get("signature_hash"))
+        if sig:
+            digest = obj.get("input_sha256")
+            if sig in seen and digest != seen[sig]:
+                raise ValueError(f"Conflicting saved packets for {sig} in {path}.")
+            seen[sig] = digest
     return seen
 
 
@@ -474,6 +478,7 @@ def process_one(packet: Dict[str, Any], args: argparse.Namespace) -> Tuple[str, 
             output, cid_retries = call_with_candidate_id_retries(packet, args)
             rec = {
                 "signature_hash": sig,
+                "input_sha256": packet_input_sha256(packet.get("input") or {}),
                 "output": output,
                 "worker": {
                     "processed_at": now_stamp(),
@@ -499,6 +504,7 @@ def process_one(packet: Dict[str, Any], args: argparse.Namespace) -> Tuple[str, 
             if args.write_failures_as_human_review:
                 rec = {
                     "signature_hash": sig,
+                    "input_sha256": packet_input_sha256(packet.get("input") or {}),
                     "output": {
                         "decision": "HUMAN_REVIEW",
                         "candidate_id": "",
@@ -535,13 +541,15 @@ def process_file(input_path: Path, args: argparse.Namespace) -> Tuple[int, int, 
         out_path.unlink(missing_ok=True)
         err_path.unlink(missing_ok=True)
 
-    done = existing_decision_signatures(out_path) if args.resume else set()
+    done = existing_decision_inputs(out_path) if args.resume else {}
     packets = []
     for packet in read_jsonl(input_path):
         sig = packet_signature(packet)
         if not sig:
             continue
         if sig in done:
+            if done[sig] is not None and done[sig] != packet_input_sha256(packet.get("input") or {}):
+                raise ValueError(f"Packet changed for {sig}. Use a new output directory for this release.")
             continue
         packets.append(packet)
         if args.limit and len(packets) >= args.limit:
@@ -566,6 +574,8 @@ def process_file(input_path: Path, args: argparse.Namespace) -> Tuple[int, int, 
                 if err is not None:
                     err_fh.write(json.dumps(err, ensure_ascii=False, sort_keys=True) + "\n")
                     err_count += 1
+                    if getattr(args, "stop_on_error", False):
+                        raise RuntimeError(f"Adjudication failed for {sig}. See {err_path} and resume this batch after recovery.")
                 if processed % args.flush_every == 0:
                     out_fh.flush(); err_fh.flush()
                 if processed % args.progress_every == 0:
@@ -625,6 +635,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--run-manifest", default="worker_run_manifest.json", help="Run-level settings manifest written once to --output-dir. Default: worker_run_manifest.json")
     p.add_argument("--think", action="store_true", help="Enable Ollama thinking. Default is off and recommended for this workflow.")
     p.add_argument("--parallel-workers", type=int, default=1)
+    p.add_argument("--stop-on-error", action="store_true", help="Stop a sequential worker after a packet exhausts its retries")
     p.add_argument("--limit", type=int, default=None, help="Limit records per input file; mostly for testing")
     p.add_argument("--max-files", type=int, default=None)
     p.add_argument("--resume", action="store_true", default=True, help="Skip signatures already present in the output decision file. Default true.")
@@ -638,6 +649,8 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     args = build_parser().parse_args(argv)
+    if args.stop_on_error and (args.parallel_workers != 1 or args.write_failures_as_human_review):
+        raise ValueError("--stop-on-error requires one worker and retryable error records.")
     files = iter_packet_files(args)
     if args.max_files:
         files = files[: args.max_files]

@@ -284,6 +284,10 @@ references. `fac_report_eins` provides a union of primary and additional EINs.
 3. Review `fac_rejected_rows`, source row counts, and coverage metadata.
    The coverage JSON also reports detail rows whose report identifier was not
    present in the supplied general/header files.
+   Count CSV records with a reader that preserves escaped quotes and embedded
+   newlines. A single finding or corrective plan can span many physical lines.
+   The builder rejects malformed current CSV records and checks the parser
+   version before resuming a partially imported current snapshot.
 4. Run the test suite and verify several known EINs through
    `lookup_fac_by_ein`.
 5. Set `FAC_DB_PATH` only when the sidecar is stored outside `db/` and restart

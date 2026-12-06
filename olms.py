@@ -22,6 +22,8 @@ from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Dict, Iterable, Iterator, List, Optional, Sequence, TextIO, Tuple
 
+import olms_payer_reviews
+
 
 SCHEMA_VERSION = "1"
 RULE_VERSION = "LMRDA_ANNUAL_90_DAY_V1"
@@ -116,6 +118,7 @@ class ParseResult:
     values: Optional[List[object]] = None
     repair_type: Optional[str] = None
     error: Optional[str] = None
+    repair_reason: Optional[str] = None
 
     @property
     def ok(self) -> bool:
@@ -550,7 +553,50 @@ def _record_hash(values: Sequence[object]) -> str:
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
-def import_source(conn: sqlite3.Connection, run_id: int, source: SourceSpec) -> Dict[str, int]:
+def _corroborate_payer_address(record: LogicalRecord, source: SourceSpec, reviews: dict) -> None:
+    """Resolve one extra delimiter only when the filing independently supplies its address lines."""
+    if record.start_line != record.end_line or "equally plausible repairs" not in (record.result.error or ""):
+        return
+    raw_sha = hashlib.sha256(record.raw.encode("utf-8")).hexdigest()
+    review = reviews.get((source.year, source.schema_hash, raw_sha))
+    if review is None:
+        return
+    parts = record.raw.split("|")
+    address_fields = ("name", "po_box", "street", "city", "state", "zip")
+    names = [column.sql_name for column in source.columns]
+    amount_fields = ("itemized", "non_itemized", "total")
+    required = {*address_fields, *amount_fields, "type_or_class", "rpt_id", "payer_payee_type", "rcpt_disb_type"}
+    if len(parts) != len(names) + 1 or not required.issubset(names):
+        return
+    matches = []
+    for i, column in enumerate(source.columns):
+        if column.sql_name not in address_fields or not column.can_absorb_pipe:
+            continue
+        merged = [*parts[:i], "|".join(parts[i:i+2]), *parts[i+2:]]
+        values = _try_values(merged, source.columns)
+        if values is None:
+            continue
+        row = dict(zip(names, values))
+        address = tuple(" ".join(str(row[field] or "").split()) for field in address_fields)
+        payer = (*address, normalize_text(row["type_or_class"]), *(row[field] for field in amount_fields))
+        if (row["rpt_id"], row["payer_payee_type"], row["rcpt_disb_type"]) == (review.report_id, 1001, 1201) and payer in review.payers:
+            matches.append(values)
+    if len(matches) == 1:
+        record.result = ParseResult(values=matches[0], repair_type="FILED_PAYER_ADDRESS", repair_reason=review.reason)
+
+
+def _verify_filed_payer_parents(conn, run_id, reviews):
+    for year, schema, raw in conn.execute("""
+        SELECT r.source_year,s.schema_hash,r.raw_record FROM import_repairs r
+        JOIN import_sources s ON s.import_source_id=r.import_source_id
+        WHERE r.import_run_id=? AND r.repair_type='FILED_PAYER_ADDRESS'""", (run_id,)):
+        review = reviews[year, schema, hashlib.sha256(raw.encode("utf-8")).hexdigest()]
+        filing = conn.execute("SELECT f_num,pd_covered_to,form_type FROM filings WHERE rpt_id=?", (review.report_id,)).fetchone()
+        if filing is None or tuple(filing) != (review.file_number, review.period_end, "LM-2"):
+            raise ValueError(f"OLMS filing {review.report_id} differs from the retained LM-2 address evidence.")
+
+
+def import_source(conn: sqlite3.Connection, run_id: int, source: SourceSpec, *, payer_reviews=None) -> Dict[str, int]:
     data_hash, encoding = _file_hash_and_encoding(source.data_path)
     meta_hash = hashlib.sha256(source.meta_path.read_bytes()).hexdigest()
     cur = conn.execute(
@@ -606,6 +652,8 @@ def import_source(conn: sqlite3.Connection, run_id: int, source: SourceSpec) -> 
             )
         for logical in iter_logical_records(handle, source.columns):
             stats["attempted"] += 1
+            if not logical.result.ok and payer_reviews and source.table_name == "payer_payee":
+                _corroborate_payer_address(logical, source, payer_reviews)
             if not logical.result.ok:
                 severity = "ERROR" if source.table_name == "filings" else "WARNING"
                 conn.execute(
@@ -649,7 +697,7 @@ def import_source(conn: sqlite3.Connection, run_id: int, source: SourceSpec) -> 
                     (
                         run_id, source_id, source.year, source.table_name,
                         logical.start_line, logical.end_line, logical.result.repair_type,
-                        "Schema-guided repair produced one valid interpretation.",
+                        logical.result.repair_reason or "Schema-guided repair produced one valid interpretation.",
                         logical.raw,
                         json.dumps(values, ensure_ascii=False),
                     ),
@@ -1849,10 +1897,12 @@ def build_database(
     irs_match_overrides: Optional[Path] = None,
     skip_irs_matching: bool = False,
     match_counterparties: bool = True,
+    payer_address_reviews: Optional[Path] = None,
 ) -> Dict[str, object]:
     input_root = Path(input_root).expanduser().resolve()
     db_path = Path(db_path).expanduser().resolve()
     sources = discover_sources(input_root, years)
+    payer_reviews = olms_payer_reviews.load_reviews(payer_address_reviews)
     selected_years = sorted({source.year for source in sources})
     db_path.parent.mkdir(parents=True, exist_ok=True)
     temp_path = db_path.parent / f".{db_path.stem}.build-{uuid.uuid4().hex}.db"
@@ -1885,7 +1935,7 @@ def build_database(
         )
         year_hashes: Dict[int, List[Tuple[str, str]]] = defaultdict(list)
         for source in sources:
-            stats = import_source(conn, run_id, source)
+            stats = import_source(conn, run_id, source, payer_reviews=payer_reviews)
             year_hashes[source.year].extend(
                 [
                     (source.data_path.name, str(stats["data_hash"])),
@@ -1906,6 +1956,8 @@ def build_database(
         identical, conflicting = deduplicate_sources(conn, run_id)
         orphan_count = record_orphans(conn, run_id)
         create_source_indexes(conn)
+        if payer_reviews:
+            _verify_filed_payer_parents(conn, run_id, payer_reviews)
         data_as_of = rebuild_derived(
             conn,
             as_of_date=as_of_date,

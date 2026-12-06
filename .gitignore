@@ -15,6 +15,8 @@ db/*.db
 db/*.db-shm
 db/*.db-wal
 *.db-journal
+*.grant-update-lock
+*.grant-update-lock-journal
 db/backup/
 db/_risk_network_tmp/
 

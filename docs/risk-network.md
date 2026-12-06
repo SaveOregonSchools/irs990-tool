@@ -172,6 +172,12 @@ finally {
 }
 ```
 
+On a large graph, `rebuild --sort-hub-validation` compares every edge's hub
+degree and suppression flag with the node statistics using an external sort.
+The default uses indexed lookups and consumes less temporary space. The sort
+can use several GiB on the SQLite temporary volume. Include that space in the
+disk reserve when selecting this option.
+
 The full rebuild is a large, hours-long operation. It records the portable
 source identity/snapshot, SQLite `data_version`, journal mode, empty-WAL
 checkpoint condition, enhanced grant counts, independent selected-filing count,
