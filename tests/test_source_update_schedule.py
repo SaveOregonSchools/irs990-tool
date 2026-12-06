@@ -69,3 +69,30 @@ def test_busy_discovery_and_output_aliases_preserve_existing_files(tmp_path):
     with pytest.raises(ValueError, match="automatic update history"):
         discovery.discover(args)
     assert target.read_bytes() == before
+
+
+def test_detailed_fac_and_screening_families_survive_scheduled_discovery(tmp_path, monkeypatch):
+    args = settings(tmp_path)
+    args.since_year = datetime.now(timezone.utc).year
+    refs = discovery.references
+    monkeypatch.setattr(discovery.filings, "check", lambda *a, **kw: {"change": None, "supported_objects": {"loaded": 7}})
+    monkeypatch.setattr(refs, "check_bmf", lambda *a: [dict(family="eo_bmf", asset="eo1.csv", status="unchanged")])
+    monkeypatch.setattr(refs, "check_olms", lambda *a: [dict(family="olms", asset="2026", status="unchanged")])
+    monkeypatch.setattr(refs, "probe", lambda *a, **kw: dict(status="unchanged"))
+    def fac(root, inspect, opener, database, revision):
+        inspect("fac_current", "general.csv", "local", None, 100)
+        return [dict(family="fac_historic", asset="historic.zip", status="changed")]
+    def screening(root, cache, inspect, database):
+        inspect("irs_pub78", "pub78.zip", "local", None, 100)
+        inspect("ofac_sdn", "sdn.csv", "local", None, 100)
+        return [dict(family="screening", asset="leie.zip", status="not_in_release")]
+    monkeypatch.setattr(refs, "check_fac", fac)
+    monkeypatch.setattr(refs, "check_screening", screening)
+    result = discovery.discover(args)
+    assert result["status"] == "complete" and result["sources"]["fac"] == result["sources"]["screening"] == "pending"
+    with closing(sqlite3.connect(result["history"])) as conn:
+        rows = {k: json.loads(raw)["assets"] for k, raw in conn.execute(
+            "SELECT source,details_json FROM observations WHERE source IN ('fac','screening')")}
+    assert {x["family"] for x in rows["fac"]} == {"fac_current", "fac_historic"}
+    assert {x["family"] for x in rows["screening"]} == {"irs_pub78", "ofac_sdn", "screening"}
+    assert all(x["source_group"] == key for key, items in rows.items() for x in items)

@@ -413,6 +413,7 @@ def scan(
         ("fac", check_fac, (root, inspect, opener, fac_db, fac_revision)),
         ("olms", check_olms, (root, olms_zips, inspect, opener, olms_db, olms_receipts)),
     ):
+        first = len(results)
         try:
             results.extend(check(*args))
         except (OSError, sqlite3.Error, ValueError, KeyError, TypeError, RuntimeError) as exc:
@@ -425,6 +426,10 @@ def scan(
                     detail=str(exc),
                 )
             )
+        # Keep both the bulk source and its finer dataset (e.g. FAC historic
+        # or OFAC SDN) for consumers that schedule one job per sidecar.
+        for item in results[first:]:
+            item["source_group"] = family
     groups = defaultdict(Counter)
     for item in results:
         groups[item["family"]][item["status"]] += 1

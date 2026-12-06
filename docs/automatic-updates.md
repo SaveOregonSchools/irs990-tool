@@ -140,7 +140,7 @@ The default checks the current and preceding IRS index years. Set `--since-year`
 
 For a **14-day** cadence, choose a weekly trigger that repeats every two weeks. A monthly trigger can invoke the same command. Use the full virtual-environment Python path as the program, the absolute script path as the first argument and a quoted `"@C:\path to\discovery.args"` as the second. Put one option or value per line in the arguments file and use absolute paths. Enable “Run task as soon as possible after a scheduled start is missed” and “Do not start a new instance.” Task Scheduler receives exit code 2 if a provider was unavailable and code 0 after a completed check, including one that found pending changes or evidence requiring review.
 
-`source-checks.sqlite` records each run and each provider's check time, status and original observations. For example, this read-only query retrieves the latest observation for each monitored source.
+`source-checks.sqlite` records each run and each provider's check time, status and original observations. The FAC observation includes its current downloads and its historical archive. The screening observation includes the individual IRS, OFAC and HHS files. Each asset retains its own dataset name, status and source evidence. This read-only query retrieves each monitored source's latest observation.
 
 ```sql
 SELECT o.source, o.checked_at, o.status, o.details_json

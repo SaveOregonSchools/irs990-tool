@@ -127,7 +127,10 @@ def discover(args):
                 else:
                     groups = defaultdict(list)
                     for item in report["assets"]:
-                        groups[item["family"]].append(item)
+                        source = item.get("source_group", item["family"])
+                        if source not in FAMILIES:
+                            raise ValueError(f"Unknown bulk source {source} for {item['family']}")
+                        groups[source].append(item)
                     installed = dict(eo_bmf=args.bmf_dir, screening=args.screening_db or args.db_dir / "screening_data.db",
                                      fac=args.fac_db or args.db_dir / "fac_audits.db", olms=args.olms_db or args.db_dir / "olms.db")
                     for family in FAMILIES:
