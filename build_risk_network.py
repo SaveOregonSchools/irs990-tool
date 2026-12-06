@@ -236,6 +236,7 @@ class BuildConfig:
     contractor_hub_threshold: int = 50
     batch_size: int = 500
     canonical_only: bool = True
+    sort_hub_validation: bool = False
 
 
 @dataclass(frozen=True)
@@ -1816,6 +1817,7 @@ def validate_completed_sidecar(
     expected_scope: str,
     source_snapshot: SourceSnapshot,
     full_preflight: Optional[FullSourcePreflight] = None,
+    sort_hubs: bool = False,
 ) -> None:
     """Reopen and validate the completed temporary database before publication."""
 
@@ -1900,8 +1902,23 @@ def validate_completed_sidecar(
             raise RuntimeError(
                 f"Temporary risk-network sidecar has an edge without filing state: {orphan_edge[0]!r}"
             )
-        hub_mismatch = conn.execute(
-            """SELECT e.edge_id
+        if sort_hubs:
+            # External sorting reads both large tables in physical order. Keep
+            # every distinct degree and suppression value for a given target.
+            conn.execute("PRAGMA temp_store=FILE")
+            hub_query = """
+                WITH mismatch(target_key, degree, suppressed) AS (
+                    SELECT target_key,hub_degree,hub_suppressed FROM risk_network_edge NOT INDEXED
+                    EXCEPT
+                    SELECT target_key,distinct_org_count,is_hub FROM risk_network_node_stats NOT INDEXED
+                    ORDER BY 1,2,3 LIMIT 1
+                )
+                SELECT e.edge_id FROM mismatch AS m
+                CROSS JOIN risk_network_edge AS e ON e.target_key=m.target_key
+                    AND e.hub_degree=m.degree AND e.hub_suppressed=m.suppressed
+                LIMIT 1"""
+        else:
+            hub_query = """SELECT e.edge_id
                FROM risk_network_edge AS e
                LEFT JOIN risk_network_node_stats AS node
                  ON node.target_key=e.target_key
@@ -1909,7 +1926,7 @@ def validate_completed_sidecar(
                   OR e.hub_degree<>node.distinct_org_count
                   OR e.hub_suppressed<>node.is_hub
                LIMIT 1"""
-        ).fetchone()
+        hub_mismatch = conn.execute(hub_query).fetchone()
         if hub_mismatch is not None:
             raise RuntimeError(
                 f"Temporary risk-network sidecar has inconsistent hub metadata: {hub_mismatch[0]!r}"
@@ -2286,6 +2303,7 @@ def rebuild_sidecar(source_path: Path, sidecar_path: Path, filings: Sequence[Fil
             expected_edges=edge_count,
             expected_scope="selected",
             source_snapshot=snapshot,
+            sort_hubs=config.sort_hub_validation,
         )
         assert_source_path_matches_snapshot(source_path, snapshot)
         assert_source_portable_stamp_matches_snapshot(source_path, snapshot)
@@ -2423,6 +2441,7 @@ def rebuild_full_sidecar(
             expected_scope=scope,
             source_snapshot=snapshot,
             full_preflight=full_preflight,
+            sort_hubs=config.sort_hub_validation,
         )
         assert_source_path_matches_snapshot(source_path, snapshot)
         assert_source_portable_stamp_matches_snapshot(source_path, snapshot)
@@ -2594,6 +2613,8 @@ def build_parser() -> argparse.ArgumentParser:
             p.add_argument("--full", action="store_true", help="Plan or run an unbounded, streaming full-database rebuild")
         if command == "rebuild":
             p.add_argument("--yes", action="store_true", help="Confirm replacement of the destination sidecar")
+            p.add_argument("--sort-hub-validation", action="store_true",
+                           help="Use SQLite temporary disk space to compare all edge and node hub values in sorted order")
     return parser
 
 
@@ -2626,6 +2647,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         contractor_hub_threshold=max(1, int(args.contractor_hub_threshold)),
         batch_size=min(900, max(1, int(args.batch_size))),
         canonical_only=not bool(args.include_noncanonical),
+        sort_hub_validation=getattr(args, "sort_hub_validation", False),
     )
     if args.command == "plan" and args.full:
         selected_count: Optional[int] = None
