@@ -12,6 +12,7 @@ IRS 990 database.
 
 from __future__ import annotations
 
+import codecs
 import csv
 import hashlib
 import io
@@ -33,6 +34,7 @@ from typing import Any, BinaryIO, Callable, Iterable, Iterator, Mapping, Optiona
 
 
 SCHEMA_VERSION = "1"
+CURRENT_CSV_PARSER_VERSION = "2"
 APP_ROOT = Path(__file__).resolve().parent
 
 try:
@@ -1396,11 +1398,19 @@ def _detect_csv(candidate: SourceCandidate) -> tuple[str, csv.Dialect]:
     with _open_binary(candidate) as stream:
         sample = stream.read(128 * 1024)
     try:
-        sample_text = sample.decode("utf-8-sig")
+        if candidate.source_era == "current":
+            # The sample can end in the middle of a valid UTF-8 character.
+            sample_text = codecs.getincrementaldecoder("utf-8-sig")().decode(sample, final=False)
+        else:
+            sample_text = sample.decode("utf-8-sig")
         encoding = "utf-8-sig"
     except UnicodeDecodeError:
         sample_text = sample.decode("cp1252", errors="replace")
         encoding = "cp1252"
+    if candidate.source_era == "current":
+        # Narrative data can contain doubled quotes and span thousands of lines.
+        # Only the header is needed to identify the field separator.
+        sample_text = sample_text.partition("\n")[0]
     try:
         dialect = csv.Sniffer().sniff(sample_text, delimiters=",\t|")
     except csv.Error:
@@ -1412,12 +1422,21 @@ def _iter_csv_rows(candidate: SourceCandidate) -> Iterator[tuple[int, dict[str, 
     encoding, dialect = _detect_csv(candidate)
     csv.field_size_limit(64 * 1024 * 1024)
     with _open_binary(candidate) as binary:
-        with io.TextIOWrapper(binary, encoding=encoding, errors="replace", newline="") as text_stream:
-            reader = csv.DictReader(text_stream, dialect=dialect)
+        current = candidate.source_era == "current"
+        with io.TextIOWrapper(binary, encoding=encoding, errors="strict" if current else "replace", newline="") as text_stream:
+            if current:
+                reader = csv.DictReader(text_stream, delimiter=dialect.delimiter, strict=True)
+            else:
+                reader = csv.DictReader(text_stream, dialect=dialect)
             if not reader.fieldnames:
                 raise RuntimeError(f"FAC source has no CSV header: {candidate.display_name}")
-            for row_number, raw_row in enumerate(reader, start=2):
-                yield row_number, _clean_row(raw_row)
+            try:
+                for row_number, raw_row in enumerate(reader, start=2):
+                    if current and (None in raw_row or None in raw_row.values()):
+                        raise ValueError(f"Wrong column count in {candidate.display_name} at record {row_number}")
+                    yield row_number, _clean_row(raw_row)
+            except csv.Error as exc:
+                raise ValueError(f"Invalid FAC CSV in {candidate.display_name} near line {reader.line_num}: {exc}") from exc
 
 
 def _import_candidate(
@@ -1551,6 +1570,7 @@ def _manifest_signature(fingerprints: Sequence[SourceFingerprint]) -> str:
             "size_bytes": item.size_bytes,
             "logical_table": item.candidate.logical_table,
             "source_era": item.candidate.source_era,
+            **({"csv_parser": CURRENT_CSV_PARSER_VERSION} if item.candidate.source_era == "current" else {}),
         }
         for item in fingerprints
     ]
