@@ -59,6 +59,8 @@ def build_parser() -> argparse.ArgumentParser:
         help="Complete despite quarantined/conflicting central filing rows (audit review required)",
     )
     parser.add_argument("--exports-dir", default=str(APP_ROOT / "exports"), help="Audit CSV output directory")
+    parser.add_argument("--payer-address-reviews", type=Path,
+                        help="Local LM-2 Schedule 14 review manifest for ambiguous payer address delimiters")
     parser.add_argument(
         "--scope-overrides",
         default=str(APP_ROOT / "config" / "olms_scope_overrides.csv"),
@@ -98,6 +100,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         irs_match_overrides=Path(args.irs_match_overrides),
         skip_irs_matching=args.skip_irs_matching,
         match_counterparties=not args.skip_counterparty_irs_matching,
+        payer_address_reviews=args.payer_address_reviews,
     )
     print(json.dumps(summary, indent=2, sort_keys=True))
     return 0

@@ -118,6 +118,8 @@ For DOL, discovery checks the public annual-download form, including newly liste
 
 A different byte length or a different verified prefix establishes an asset change. A complete checksum or a provider validation tied to the installed receipt can establish equivalence. A matching prefix on a large file leaves the comparison open. A provider error or missing sidecar is recorded in the report so the other checks can finish. After obtaining a changed DOL ZIP, compare the individual data and metadata hashes with the imported year before deciding which tables need revisiting.
 
+If an OLMS bulk payer row has an ambiguous address delimiter, the original filed LM-2 Schedule 14 can resolve it. Pass the saved `--payer-address-reviews` manifest to the OLMS importer on subsequent releases. It rechecks the original row, report, receipt totals and filing identity before including the payer. [OLMS filed repair evidence](olms.md#parsing-repairs-and-quarantine)
+
 ## Scheduling and publication
 
 Run the same discovery command interactively or from Windows Task Scheduler. Supply the existing IRS ledger and include each retained or staged XML tree. The command opens the installed data for reading. It writes the annual-index ledger and a small history database.
