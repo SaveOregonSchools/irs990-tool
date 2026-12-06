@@ -45,6 +45,13 @@ python stage_grant_update.py @grantStage
 
 The last command prints the plan. Add `--execute --bootstrap` to build the first certified stage, or `--execute` for later staged updates. AI defaults off. Add `--ai --ai-min-total-amount 100000` for the example threshold. Supply `--model` and `--ollama-url` for the grant worker, or use `IRS_GRANT_AI_MODEL` and `IRS_GRANT_AI_OLLAMA_URL`. Use `--omit-system-message` for a grant Modelfile that embeds the system prompt. Keep the same frozen inputs and run directory for `--resume`. If a review migration reports that its database transaction committed before its reports were published, recover the named audit artifacts before resuming. [Decision migration recovery](grant-matching.md)
 
+To compare AI workloads before enabling the worker, run the batch exporter in estimate mode against a verified staging pair. It prints the eligible recipient groups, represented grant rows and dollars at each inclusive cutoff. Supply the archive reconciliation from the same run so held historical decisions stay out of the queue.
+
+```powershell
+python grant_ai_assist_v1.py export-adjudication-batches --db $stagedMain --work-db $stagedWork `
+  --review-holds-csv "$runDirectory/archive-reconciliation.csv" --estimate-thresholds 0 100000 1000000
+```
+
 The staged runner defaults to a 200 GiB free-space reserve, estimates workspace growth before execution, and checks available space while subprocesses run with an additional 5 GiB buffer. The resolver and candidate verification read the complete key streams. Identities and signature aggregates still use bulk builds.
 
 The first release builds the applied grant table in full. Later releases reconcile the existing staged table against the current accepted decisions and grant mappings in one transaction. New links are inserted, changed links are replaced and revoked or removed links are deleted. Unaffected grants retain their application timestamps. Before committing, the runner checks the complete row count and every grant ID, signature, selected EIN, recipient name, confidence, decision and model. The same reconciliation runs after optional AI adjudication.

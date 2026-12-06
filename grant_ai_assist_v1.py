@@ -151,6 +151,7 @@ import argparse
 import csv
 import hashlib
 import json
+import math
 import os
 import re
 import sqlite3
@@ -160,6 +161,7 @@ import urllib.error
 import urllib.request
 from collections import Counter, defaultdict
 from dataclasses import dataclass, asdict
+from decimal import Decimal
 from difflib import SequenceMatcher
 from functools import lru_cache
 from itertools import islice, zip_longest
@@ -2643,7 +2645,7 @@ AI_DECISION_SCHEMA = {
 }
 
 
-def iter_signatures_for_adjudication(conn: sqlite3.Connection, args: argparse.Namespace) -> Iterator[sqlite3.Row]:
+def iter_signatures_for_adjudication(conn: sqlite3.Connection, args: argparse.Namespace, *, prioritize: bool = True) -> Iterator[sqlite3.Row]:
     clauses = [f"EXISTS (SELECT 1 FROM {CAND_TABLE} c WHERE c.signature_hash = s.signature_hash)"]
     params: List[Any] = []
     if not args.regenerate:
@@ -2667,11 +2669,12 @@ def iter_signatures_for_adjudication(conn: sqlite3.Connection, args: argparse.Na
         params.append(args.min_total_amount)
     where = "WHERE " + " AND ".join(clauses)
     limit = f"LIMIT {int(args.limit)}" if args.limit else ""
+    order = "ORDER BY s.total_amount DESC, s.grant_count DESC" if prioritize or limit else ""
     sql = f"""
     SELECT s.*
     FROM {SIG_TABLE} s
     {where}
-    ORDER BY s.total_amount DESC, s.grant_count DESC
+    {order}
     {limit}
     """
     yield from conn.execute(sql, params)
@@ -4151,6 +4154,62 @@ def export_packet_for_signature(sig: sqlite3.Row, candidates: Sequence[sqlite3.R
     return packet
 
 
+def adjudication_export_shortcut(conn, sig, candidates, args) -> bool:
+    placeholder = recipient_name_nonadjudicable_reason(sig["recipient_name"] if "recipient_name" in sig.keys() else "")
+    if placeholder and not getattr(args, "include_nonadjudicable_placeholders", False):
+        return True
+    if args.include_reported_ein_shortcut_eligible or getattr(args, "include_reported_ein_nonconflicts", False):
+        return False
+    reported = clean_text(sig["reported_ein"] if "reported_ein" in sig.keys() else "")
+    if not reported and not placeholder:
+        return False
+    if candidates is None:
+        candidates = candidates_for_signature(conn, sig["signature_hash"], args.max_candidates)
+    triage, _ = reported_ein_triage_decision_row(
+        conn, sig, candidates,
+        min_name_score=args.reported_ein_shortcut_min_name_score,
+        allow_contradictions=args.reported_ein_shortcut_allow_contradictions,
+        unverified_action=getattr(args, "reported_ein_unverified_action", "keep"),
+        unsafe_action=getattr(args, "reported_ein_unsafe_action", "human_review"),
+        unverified_confidence=getattr(args, "reported_ein_unverified_confidence", 0.935),
+        invalid_ein_action=getattr(args, "invalid_reported_ein_action", "ollama"),
+        placeholder_action=getattr(args, "nonadjudicable_action", "no_match"),
+    )
+    return triage is not None
+
+
+def estimate_adjudication_workload(conn, args):
+    """Count the actual batch-export queue at each inclusive recipient-group dollar threshold."""
+    cutoffs = sorted(set(args.estimate_thresholds))
+    if not cutoffs or any(not math.isfinite(value) or value < 0 for value in cutoffs):
+        raise ValueError("Supply finite, nonnegative adjudication thresholds.")
+    settings = argparse.Namespace(**vars(args))
+    settings.min_total_amount = max(cutoffs[0], args.min_total_amount) if args.min_total_amount is not None else cutoffs[0]
+    totals = {minimum: [0, 0, Decimal(0)] for minimum in cutoffs}
+    # Queue membership already requires a candidate. Most rows have no reported
+    # EIN, so counting them needs no detailed candidate query or packet construction.
+    if args.max_candidates != 0:
+        for sig in iter_signatures_for_adjudication(conn, settings, prioritize=False):
+            raw_amount = sig["total_amount"] or 0
+            amount = float(raw_amount)
+            if amount < settings.min_total_amount or (args.max_total_amount is not None and amount > args.max_total_amount):
+                continue
+            if adjudication_export_shortcut(conn, sig, None, args):
+                continue
+            money = Decimal(str(raw_amount))
+            for minimum in cutoffs:
+                if amount < minimum or (isinstance(raw_amount, int) and raw_amount < minimum):
+                    break
+                counts = totals[minimum]
+                counts[0] += 1
+                counts[1] += int(sig["grant_count"] or 0)
+                counts[2] += money
+    return [
+        dict(inclusive_minimum=minimum, eligible_signatures=count, associated_grants=grants, represented_dollars=str(amount))
+        for minimum, (count, grants, amount) in totals.items()
+    ]
+
+
 def cmd_export_adjudication_packets(args: argparse.Namespace) -> None:
     """Export signatures+candidates for external/ChatGPT-assisted adjudication."""
     conn = connect(args.db, readonly=True)
@@ -4185,27 +4244,9 @@ def cmd_export_adjudication_packets(args: argparse.Namespace) -> None:
                 cands = candidates_for_signature(conn, sig["signature_hash"], args.max_candidates)
                 if not cands:
                     continue
-                if not getattr(args, "include_nonadjudicable_placeholders", False):
-                    nonadj_reason = recipient_name_nonadjudicable_reason(sig["recipient_name"] if "recipient_name" in sig.keys() else "")
-                    if nonadj_reason:
-                        skipped_shortcut += 1
-                        continue
-                if not args.include_reported_ein_shortcut_eligible and not getattr(args, "include_reported_ein_nonconflicts", False):
-                    triage_row, _triage_reason = reported_ein_triage_decision_row(
-                        conn,
-                        sig,
-                        cands,
-                        min_name_score=args.reported_ein_shortcut_min_name_score,
-                        allow_contradictions=args.reported_ein_shortcut_allow_contradictions,
-                        unverified_action=getattr(args, "reported_ein_unverified_action", "keep"),
-                        unsafe_action=getattr(args, "reported_ein_unsafe_action", "human_review"),
-                        unverified_confidence=getattr(args, "reported_ein_unverified_confidence", 0.935),
-                        invalid_ein_action=getattr(args, "invalid_reported_ein_action", "ollama"),
-                        placeholder_action=getattr(args, "nonadjudicable_action", "no_match"),
-                    )
-                    if triage_row is not None:
-                        skipped_shortcut += 1
-                        continue
+                if adjudication_export_shortcut(conn, sig, cands, args):
+                    skipped_shortcut += 1
+                    continue
                 packet = export_packet_for_signature(sig, cands, include_schema=args.include_schema)
                 if args.format == "jsonl":
                     out_fh.write(json.dumps(packet, ensure_ascii=False, sort_keys=True) + "\n")
@@ -4243,6 +4284,14 @@ def cmd_export_adjudication_batches(args: argparse.Namespace) -> None:
         raise RuntimeError(f"Missing {CAND_TABLE}. Run generate-candidates first.")
     if not table_exists(conn, SIG_TABLE):
         raise RuntimeError(f"Missing {SIG_TABLE}. Run build-signatures first.")
+
+    if getattr(args, "estimate_thresholds", None) is not None:
+        try:
+            conn.execute("BEGIN")
+            print(json.dumps({"thresholds": estimate_adjudication_workload(conn, args)}, indent=2))
+        finally:
+            conn.close()
+        return
 
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -4322,28 +4371,9 @@ def cmd_export_adjudication_batches(args: argparse.Namespace) -> None:
                 skipped_no_candidates += 1
                 continue
 
-            if not getattr(args, "include_nonadjudicable_placeholders", False):
-                nonadj_reason = recipient_name_nonadjudicable_reason(sig["recipient_name"] if "recipient_name" in sig.keys() else "")
-                if nonadj_reason:
-                    skipped_shortcut += 1
-                    continue
-
-            if not args.include_reported_ein_shortcut_eligible and not getattr(args, "include_reported_ein_nonconflicts", False):
-                triage_row, _triage_reason = reported_ein_triage_decision_row(
-                    conn,
-                    sig,
-                    cands,
-                    min_name_score=args.reported_ein_shortcut_min_name_score,
-                    allow_contradictions=args.reported_ein_shortcut_allow_contradictions,
-                    unverified_action=getattr(args, "reported_ein_unverified_action", "keep"),
-                    unsafe_action=getattr(args, "reported_ein_unsafe_action", "human_review"),
-                    unverified_confidence=getattr(args, "reported_ein_unverified_confidence", 0.935),
-                    invalid_ein_action=getattr(args, "invalid_reported_ein_action", "ollama"),
-                    placeholder_action=getattr(args, "nonadjudicable_action", "no_match"),
-                )
-                if triage_row is not None:
-                    skipped_shortcut += 1
-                    continue
+            if adjudication_export_shortcut(conn, sig, cands, args):
+                skipped_shortcut += 1
+                continue
 
             if out_fh is None:
                 current_path = out_dir / f"{packet_prefix}_{batch_index:06d}.jsonl"
@@ -9198,6 +9228,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser("export-adjudication-batches", help="Export remaining adjudication packets into many JSONL batch files for Linux/Ollama processing")
     add_common_db(p)
+    p.add_argument("--estimate-thresholds", type=float, nargs="+", metavar="DOLLARS",
+                   help="Print eligible recipient groups, grants and dollars for each inclusive minimum in one read-only pass.")
     p.add_argument("--review-holds-csv", help="Exclude archive-only decisions awaiting reconciliation in this release's archive audit")
     p.add_argument("--out-dir", default="exports/ai_packets", help="Directory for packet JSONL batch files")
     p.add_argument("--prefix", default="adjudication_packets", help="Filename prefix; files are PREFIX_000001.jsonl, etc.")

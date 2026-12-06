@@ -164,6 +164,58 @@ def test_file_sorted_identity_profiles_preserve_the_original_certificate(tmp_pat
         assert (list(reuse.identity_profiles(WithoutJson(), digest)), digest.hexdigest()) == reference
 
 
+def test_adjudication_estimate_matches_exported_packets_and_preserves_existing_output(tmp_path, capsys):
+    main, work = workspace(tmp_path / "eligibility", updated=True)
+    generate((main, work), "fast", "--stable-order")
+    generate((main, work), "balanced", "--stable-order")
+    with closing(ai.connect(str(main))) as conn:
+        ai.create_decision_schema(conn)
+        keys = [r[0] for r in conn.execute(f"SELECT signature_hash FROM {ai.SIG_TABLE} WHERE candidate_count>0 ORDER BY signature_hash")]
+        assert len(keys) >= 5
+        conn.execute(f"UPDATE {ai.SIG_TABLE} SET total_amount=55.25")
+        conn.executemany(f"UPDATE {ai.SIG_TABLE} SET total_amount=?,grant_count=? WHERE signature_hash=?",
+                         [(100.25, 2, keys[0]), (400, 3, keys[1]), (300, 4, keys[2]), (250, 5, keys[3])])
+        conn.execute(f"UPDATE {ai.SIG_TABLE} SET recipient_name='See attached schedule' WHERE signature_hash=?", (keys[1],))
+        conn.execute(f"UPDATE {ai.SIG_TABLE} SET reported_ein=(SELECT ein FROM {ai.CAND_TABLE} WHERE signature_hash=? ORDER BY candidate_rank LIMIT 1) WHERE signature_hash=?",
+                     (keys[2], keys[2]))
+        conn.commit()
+    held = tmp_path / "archive.csv"
+    held.write_text("signature_hash,hold_for_archive_review\n" + keys[3] + ",1\n", encoding="utf8")
+    folder = tmp_path / "untouched"
+    folder.mkdir()
+    existing = folder / "adjudication_packets_000001.jsonl"
+    existing.write_bytes(b"prior packet output")
+    base = ["export-adjudication-batches", "--db", str(main), "--work-db", str(work), "--review-holds-csv", str(held)]
+    parser = ai.build_parser()
+    capsys.readouterr()
+    variants = ([], ["--include-nonadjudicable-placeholders", "--include-reported-ein-shortcut-eligible", "--max-total-amount", "350", "--limit", "5"])
+    for i, flags in enumerate(variants):
+        args = parser.parse_args([*base, *flags, "--out-dir", str(folder), "--overwrite", "--estimate-thresholds", "401", "0", "100.25"])
+        ai.cmd_export_adjudication_batches(args)
+        report = json.loads(capsys.readouterr().out)["thresholds"]
+        assert [row["inclusive_minimum"] for row in report] == [0, 100.25, 401]
+        for j, row in enumerate(report):
+            out = tmp_path / f"export-{i}-{j}"
+            args = parser.parse_args([*base, *flags, "--min-total-amount", str(row["inclusive_minimum"]), "--out-dir", str(out)])
+            ai.cmd_export_adjudication_batches(args)
+            packets = [json.loads(line)["input"]["grant_recipient_signature"] for path in out.glob("*.jsonl") for line in path.read_text(encoding="utf8").splitlines()]
+            assert row["eligible_signatures"] == len(packets)
+            assert row["associated_grants"] == sum(p["grant_count"] for p in packets)
+            assert float(row["represented_dollars"]) == sum(p["total_amount"] for p in packets)
+            assert all(p["signature_hash"] != keys[3] for p in packets)
+            capsys.readouterr()
+        assert report[0]["eligible_signatures"] > report[-1]["eligible_signatures"] == 0
+    assert existing.read_bytes() == b"prior packet output"
+    assert list(folder.iterdir()) == [existing]
+    args = parser.parse_args([*base, "--out-dir", str(folder), "--max-candidates", "0", "--estimate-thresholds", "0"])
+    ai.cmd_export_adjudication_batches(args)
+    assert json.loads(capsys.readouterr().out)["thresholds"][0]["eligible_signatures"] == 0
+    for invalid in ("-1", "nan", "inf"):
+        args = parser.parse_args([*base, "--out-dir", str(folder), "--estimate-thresholds", invalid])
+        with pytest.raises(ValueError, match="nonnegative"):
+            ai.cmd_export_adjudication_batches(args)
+
+
 def test_balanced_refuses_identity_change_after_fast(tmp_path):
     target = workspace(tmp_path / "stage")
     generate(target, "fast", "--stable-order")
