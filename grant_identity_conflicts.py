@@ -13,9 +13,14 @@ SCHEDULE_CORRECTED = "filed_schedule_corrected"
 DOCUMENTED_REPORTED = "reported_ein_corroborated_filing"
 CHECK_DONOR = "check_filed_donor_identity"
 DONOR_PENDING = "reported_ein_needs_filed_donor"
+SCHOOL_PARENT = "filed_school_parent_confirmed"
+UNIVERSITY_SUPPORT = "filed_university_foundation_support"
+NAMED_PAYEE = "filed_payee_schedule_and_address"
+OTHER_NAMED = "filed_counterparty_identified"
 FILED_METHODS_SQL = """('filed_identity_reported','filed_identity_corrected','filed_schedule_reported',
     'filed_schedule_corrected','reported_ein_filed_name_and_address','reported_ein_corroborated_filing',
-    'reported_ein_needs_filed_donor')"""
+    'reported_ein_needs_filed_donor','filed_school_parent_confirmed','filed_university_foundation_support',
+    'filed_payee_schedule_and_address','filed_counterparty_identified')"""
 
 
 def grant_subsection(value):
@@ -91,6 +96,27 @@ def dated_evidence(profiles, year, name, address, city, state, zipcode):
     return pick(exact), pick(related), (classes.pop() if len(classes)==1 else None)
 
 
+def university_support(profiles, rivals, row, name, address, city, state, zipcode):
+    from resolve_grant_recipients import normalize_name
+    if "UNIVERSITY" not in name.split() or "grantor_name" not in row.keys():
+        return None
+    if normalize_name(row["grantor_name"]) != name + " FOUNDATION":
+        return None
+    if normalize_name(row["purpose_of_grant_txt"]) not in ("SUPPORT FOR " + name, "SUPPORT FOR THE " + name):
+        return None
+    # Keep the civic street and house number. Only the office within a university building may differ.
+    road = re.match(r"^(\d+ [A-Z0-9 ]+?\b(?:ST|AVE|BLVD|RD|DR|LN|WAY|PL|CT)) \d+\b", payment_street(address))
+    if not road or not rivals or any(evidence_name(p.name_norm) == name or
+            (p.zip5 == zipcode and (payment_street(p.address_norm) == road[1] or
+                                    payment_street(p.address_norm).startswith(road[1] + " "))) for p in rivals):
+        return None
+    matches = [p for p in profiles if evidence_name(p.name_norm) == name and p.name_norm != name
+               and (p.city, p.state, p.zip5) == (city, state, zipcode)
+               and payment_street(p.address_norm).startswith(road[1] + " ")
+               and re.search(r"\b(?:MC\s*\d+|MAIL CODE|HAB)\b", payment_street(p.address_norm))]
+    return max(matches, key=lambda p:(p.tax_year,p.filing_id), default=None)
+
+
 def choose(index, reported, alternate, row, name, address, city, state, zipcode):
     year = row["filed_tax_year"] if "filed_tax_year" in row.keys() else row["tax_year"]
     purpose = str(row["purpose_of_grant_txt"] or "").upper()
@@ -107,6 +133,8 @@ def choose(index, reported, alternate, row, name, address, city, state, zipcode)
                 and address and zipcode and other.zip5 == zipcode and payment_street(other.address_norm) == payment_street(address)
                 and (not given or not other.subsection or other.subsection == given)):
             return None, HOLD
+    actual = {ein: [p for p in index.filed_by_ein.get(ein, ()) if p.tax_year is not None and 0 <= year-p.tax_year <= 5]
+              for ein in (reported,alternate)}
     if "filing_id" in row.keys():
         declared = index.disclosure_names(row["filing_id"])
         named = {ein for ein, names in declared.items() if name in names}
@@ -119,18 +147,42 @@ def choose(index, reported, alternate, row, name, address, city, state, zipcode)
             other_names = {p.name_norm for p in index.filed_by_ein.get(rival,()) if p.tax_year is not None and 0 <= year-p.tax_year <= 5}
             if own and other_names.intersection(declared[rival]):
                 return max(own,key=lambda p:(p.tax_year,p.filing_id)), method
+        if given and old_class == given and new_class and new_class != given:
+            parents = [p for p in actual[reported] if (p.city,p.state,p.zip5)==(city,state,zipcode) and zipcode
+                       and {ein for ein, labels in declared.items() if p.name_norm in labels} == {reported}
+                       and name.startswith(p.name_norm + " SCHOOL OF ")]
+            if parents and not any(p.name_norm == name for p in actual[alternate]):
+                return max(parents, key=lambda p:(p.tax_year,p.filing_id)), SCHOOL_PARENT
+        for choice, target, rival, tax in ((old, reported, alternate, old_class), (proposed, alternate, reported, new_class)):
+            if not choice or not actual[rival] or (given and tax and given != tax):
+                continue
+            competing_names = {evidence_name(p.name_norm) for p in actual[rival]}
+            if evidence_name(name) in competing_names:
+                continue
+            # A schedule naming only the proposed replacement cannot override a different EIN on the payment.
+            if target == reported and named == {reported}:
+                return choice, NAMED_PAYEE
+            # The donor identifies the competing EIN elsewhere under its own different name.
+            other_labels = declared.get(rival, set())
+            if (not named and any(p.name_norm in other_labels for p in actual[rival])
+                    and not any(p.zip5 == zipcode and payment_street(p.address_norm) == payment_street(address) for p in actual[rival])):
+                return choice, OTHER_NAMED
     if (old or related) and given and old_class == given and new_class and new_class != given:
         return old or related, REPORTED
     if proposed and given and new_class == given and old_class and old_class != given:
         return proposed, CORRECTED
     # A shared office or the same registered name under a second EIN needs independent proof.
-    competing_profiles = [p for p in index.filed_by_ein.get(alternate, ())
-                          if p.tax_year is not None and 0 <= year - p.tax_year <= 5]
+    competing_profiles = actual[alternate]
     overlapping = any(evidence_name(p.name_norm) == evidence_name(name)
                       or (zipcode and p.zip5 == zipcode and address and payment_street(p.address_norm) == payment_street(address))
                       for p in competing_profiles)
     if old and competing_profiles and not proposed and not overlapping and (not given or not old_class or old_class == given):
         return old, REPORTED
+    if (not given or not old_class or old_class == given) and city and state and zipcode:
+        university = university_support(actual[reported], competing_profiles, row, name, address, city, state, zipcode)
+        if university and not any(p.ein not in (reported,alternate) and p.tax_year is not None and 0 <= year-p.tax_year <= 5
+                                  for p in index.by_name_zip.get((name,zipcode), ())):
+            return university, UNIVERSITY_SUPPORT
     return None, HOLD
 
 

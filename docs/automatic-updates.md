@@ -99,6 +99,8 @@ The stage also tracks additional EINs cited in the documentary review and other 
 
 For a shorter grant label, the resolver can verify the principal name in an explicit DBA or former-name annotation on the recipient's own dated return. It checks the filed address and retains suite numbers. A matching grant-maker disclosure can distinguish affiliates at one office or confirm a named campus building. Conflicting EINs in the disclosures and co-located claimants using the same payee name keep the grant open.
 
+For disputed payments, a donor's separate filing schedule can confirm a university's parent EIN when the grant specifies a school and the competing trust files under a different tax class. A university foundation's explicit payment for the university can match its statutory trustees at the same numbered campus street when the competitor files under another name at other premises. A correction to a reported EIN can also use the donor's explicit identification of that EIN under a different legal name, together with the actual payee's own filed name and payment address.
+
 ### Backfill older grant records
 
 Historical grants can acquire the same payee protection from retained XML before matching. Supply `--payee-evidence` and `--payee-xml-root` to the staging runner. It verifies the reviewed source rows and fills the missing raw fields in one transaction before the first-pass resolver runs. The file remains local. The evidence database hash is part of the resumable run's input record.

@@ -341,3 +341,48 @@ def test_new_donor_evidence_and_a_colocated_claimant_reopen_a_short_name(tmp_pat
     resolver.main(["--db",str(disputed),"--update-from",str(updated)])
     resolver.main(["--db",str(full),"--full-refresh","--track-updates"])
     assert result(disputed) == result(full) and result(full)[0] == ""
+
+
+def test_donor_schedule_confirms_a_university_school_and_distinguishes_a_wrong_ein():
+    idx = resolver.OrgIndex(enable_fuzzy=False)
+    owner = profile(REPORTED,"Coastal University",3,street="20 Academic Rd")
+    trust = profile(COMPETITOR,"Coastal University School of Medicine VEBA Trust",9,street="50 Clinic Ave")
+    for p in (owner,trust):
+        idx.add(p)
+    grant = dict(filed_tax_year=2023,filing_id="return",grantor_ein="987654321",purpose_of_grant_txt="Clinical education",ircsection_desc="501(c)(3)")
+    args = (idx,REPORTED,COMPETITOR,grant,"COASTAL UNIVERSITY SCHOOL OF MEDICINE","200 BROADWAY","SALEM","OR","97301")
+    idx.disclosure_names = lambda f: {REPORTED:{"COASTAL UNIVERSITY"}}
+    assert conflict.choose(*args) == (owner,conflict.SCHOOL_PARENT)
+    assert conflict.choose(*args[:3],dict(grant,ircsection_desc=""),*args[4:])[1] == conflict.HOLD
+    idx.disclosure_names = lambda f: {REPORTED:{"COASTAL UNIVERSITY"}, "345678901":{"COASTAL UNIVERSITY"}}
+    assert conflict.choose(*args)[1] == conflict.HOLD
+
+    idx = resolver.OrgIndex(enable_fuzzy=False)
+    wrong = profile(REPORTED,"Regional Housing Ministries",3,street="500 Other Rd")
+    actual = profile(COMPETITOR,"Coastal Communities",3)
+    for p in (wrong,actual):
+        idx.add(p)
+    args = (idx,REPORTED,COMPETITOR,grant,"COASTAL COMMUNITIES","110 BROADWAY","SALEM","OR","97301")
+    idx.disclosure_names = lambda f: {REPORTED:{"REGIONAL HOUSING MINISTRIES"}}
+    assert conflict.choose(*args) == (actual,conflict.OTHER_NAMED)
+    idx.add(replace(wrong,address_norm=actual.address_norm))
+    assert conflict.choose(*args)[1] == conflict.HOLD
+    idx.disclosure_names = lambda f: {COMPETITOR:{"COASTAL COMMUNITIES"}}
+    assert conflict.choose(*args)[1] == conflict.HOLD
+
+
+def test_university_foundation_payment_requires_the_statutory_recipient_and_the_same_premises():
+    idx = resolver.OrgIndex(enable_fuzzy=False)
+    owner = profile(REPORTED,"The Board of Trustees of Coastal University",None,street="506 S Wright St 209 HAB NO MC339")
+    council = profile(COMPETITOR,"Engineering Council at Coastal University",3,street="100 Engineering Rd")
+    for p in (owner,council):
+        idx.add(p)
+    grant = dict(filed_tax_year=2023,grantor_ein="987654321",grantor_name="Coastal University Foundation",
+                 purpose_of_grant_txt="Support for the Coastal University",ircsection_desc="501(c)(3)")
+    args = (idx,REPORTED,COMPETITOR,grant,"COASTAL UNIVERSITY","506 S WRIGHT ST 108 ADMIN","SALEM","OR","97301")
+    assert conflict.choose(*args) == (owner,conflict.UNIVERSITY_SUPPORT)
+    assert conflict.choose(*args[:3],dict(grant,grantor_name="Regional Foundation"),*args[4:])[1] == conflict.HOLD
+    assert conflict.choose(*args[:3],dict(grant,purpose_of_grant_txt="Student engineering program"),*args[4:])[1] == conflict.HOLD
+    assert conflict.choose(*args[:5],"507 S WRIGHT ST 108 ADMIN",*args[6:])[1] == conflict.HOLD
+    idx.add(replace(council,address_norm="506 S WRIGHT ST"))
+    assert conflict.choose(*args)[1] == conflict.HOLD
