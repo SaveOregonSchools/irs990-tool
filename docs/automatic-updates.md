@@ -1,6 +1,6 @@
 # Automatic updates and grant matching
 
-The grant stage can now update a versioned staging pair using the prior release as a read-only reference. Discovery of provider releases, unattended scheduling and switching the running Flask app to a new release are proposed below. The existing web import continues to use its established full-refresh workflow.
+The grant stage can update a versioned staging pair using the prior release as a read-only reference. The IRS index check reports filing coverage by object ID and batch. Unattended scheduling and release publication are described below. The existing web import keeps its established full-refresh workflow.
 
 ## Source inventory and update boundaries
 
@@ -42,12 +42,35 @@ python stage_grant_update.py @grantStage
 
 The last command prints the plan. Add `--execute --bootstrap` to build the first certified stage, or `--execute` for later staged updates. AI defaults off. Add `--ai --ai-min-total-amount 100000` for the example threshold. Supply `--model` and `--ollama-url` for the grant worker, or use `IRS_GRANT_AI_MODEL` and `IRS_GRANT_AI_OLLAMA_URL`. Use `--omit-system-message` for a grant Modelfile that embeds the system prompt. Keep the same frozen inputs and run directory for `--resume`. If a review migration reports that its database transaction committed before its reports were published, recover the named audit artifacts before resuming. [Decision migration recovery](grant-matching.md)
 
-The staged runner defaults to a 200 GiB free-space reserve, estimates workspace growth before execution, and checks available space while subprocesses run with an additional 5 GiB buffer. It creates neither database copies nor downloads. The resolver and candidate verification still read the full key streams. Identities, signature aggregates and the applied layer still use bulk builds. Production elapsed time and peak scratch space require a representative staged measurement.
+The staged runner defaults to a 200 GiB free-space reserve, estimates workspace growth before execution, and checks available space while subprocesses run with an additional 5 GiB buffer. The resolver and candidate verification read the complete key streams. Identities and signature aggregates still use bulk builds.
+
+The first release builds the applied grant table in full. Later releases reconcile the existing staged table against the current accepted decisions and grant mappings in one transaction. New links are inserted, changed links are replaced and revoked or removed links are deleted. Unaffected grants retain their application timestamps. Before committing, the runner checks the complete row count and every grant ID, signature, selected EIN, recipient name, confidence, decision and model. The same reconciliation runs after optional AI adjudication.
+
+A reviewed case with a previously verified original grant can survive a change in the example shown in the current packet. Its receipt binds the original decision, the filed grant and its signature, the verified candidate and first-pass evidence, and any independently corroborating records. The staged migration checks those records again. A missing or amended example or a material change to the evidence returns the decision to review. Filed payee conflicts can also exclude a specific EIN for a particular recipient signature. The updater archives any superseded selection and checks both the applied result and the first-pass fallback before certifying the release.
+
+The staged database also retains a complete copy of each quarantined original adjudication in `grant_review_quarantined_original`, keyed by its signature and decision hash. The original prompt, candidate evidence, output, model and timestamps remain available across subsequent releases. The migration CSV and quarantine JSONL explain each run's outcome. A wrong or unsupported first-pass EIN is archived before withdrawal. A later release that lifts that exclusion rechecks the affected grants.
+
+If a ranked candidate set changes and later returns, the updater can revalidate an eligible archived adjudication without calling a model. Both the candidate fingerprint and the complete original review evidence must agree, including the donor, purpose, recipient, first-pass evidence and candidate details. The ordinary decision validator then checks the original output. A newer decision, competing original, explicit evidence hold or separate filed-source receipt keeps the case outside this replay path. Selections relying on a legacy filing's second name line require independent evidence. The migration report identifies restored archive rows with `decision_origin=archived_original`.
+
+For newly imported XML, both grant matchers read the two lines of the filer's legal name together. A separate alias requires a DBA filing field or an explicit DBA label in the filed name. Older rows keep their recorded names until their XML establishes the distinction. The first incremental update from a legacy checkpoint compares the names that actually produced the old matches with the newly verified names. Changes to either name bring affected historical grants back into matching.
+
+## Check the annual IRS index
+
+`check_irs_filing_index.py` compares an existing annual CSV or a changed provider index with the selected release, the XML inventory and an optional scan of extracted filenames. The check reads the source databases in read-only mode. It records the result in a separate discovery ledger.
+
+```powershell
+python check_irs_filing_index.py --year 2026 --index $localAnnualIndex --check-remote `
+  --db $publishedMain --inventory-db $xmlInventory --xml-root $extractedRoot --ledger $discoveryLedger
+```
+
+For an offline check, omit `--check-remote`. The provider check requests metadata for the annual CSV. It reuses a previously verified index when the provider validators agree. If the local index has the advertised size and its relationship to the provider revision is unknown, the check compares the local file and reports that uncertainty. A demonstrably different provider index can be read directly into the ledger. Filing archives and individual XML payloads are outside this operation.
+
+The ledger records check attempts and failures, the full index SHA-256, its first verified time, provider validators, object IDs, batch membership and corrections between successive observations. Coverage distinguishes loaded filings, loaded metadata conflicts, files found on disk, historical inventory records, unlocated objects and forms outside the loader's scope. The initial observation establishes a comparison point. Previously loaded object IDs still count when a ZIP was discarded or an index batch label differs from the extraction directory. Investigate a changed or removed member before altering an existing filing. The report's `archive_downloads` and `index_transfer_bytes` show what the check transferred.
 
 ## Scheduling and publication
 
 A Windows Task Scheduler job every **14 days** is a reasonable first cadence for discovery. A monthly calendar trigger can use the same job. Run it outside Flask with one active update per installation, a catch-up check after downtime and separate last-checked and last-successful-release times for every provider.
 
-The remaining development is a persistent acquisition ledger and source-specific discovery and publication jobs. Store provider and release IDs, asset URLs, advertised dates and validators, byte sizes and verified hashes, expected coverage, fetch/validation/publication times, and the retained extracted location. For previously obtained ZIPs record `extracted, archive discarded` with their member coverage. Backfill from the local XML tree, inventory and database before enabling network acquisition. When an old release has uncertain coverage, report the missing object IDs first.
+The IRS annual index has a discovery ledger. Remaining work includes acquisition and publication receipts for each provider, release-group validation and scheduling. Record provider and release IDs, asset URLs, advertised dates and validators, byte sizes and verified hashes, expected coverage, fetch/validation/publication times, and the retained extracted location. For previously obtained ZIPs record `extracted, archive discarded` when the source evidence establishes their member coverage. Backfill from the local XML tree, inventory and database before enabling acquisition.
 
 At each check, compare provider metadata with the ledger, stage only changed assets, validate schemas and member counts, and review unexplained corrections, large deletions and conflicting identities. Rebuild only dependent products. Retain the last published version and separate failure state if a provider, extraction or verification fails. Publish a verified main/work pair together, refresh dependent caches and the risk network for that revision, smoke-test representative web queries, and retain the prior version for the rollback window. Track changed rows, represented dollars, held reviews, remaining AI workload, elapsed time and peak disk use in the release report.
