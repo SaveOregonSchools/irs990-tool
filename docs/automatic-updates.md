@@ -31,6 +31,8 @@ The grant stage can update a versioned staging pair using the prior release as a
 
 The read-only preview accepts `--xml-dir` repeatedly and/or `--bmf-before` and `--bmf-after`. It handles a BMF-only check, skips unchanged regions by hash and reports historical work that may be affected. XML estimates assume an append. The local XML inventory's conflict review handles changed bytes under an existing object ID.
 
+The preview also checks historical filings with verified legal or DBA names against the prior first-pass policy and stored candidate identities. It includes both the old and corrected name lookups. The `historical_filed_name_changes` counts drop independently as each matching pass adopts the filed names.
+
 When the proposed filings have already been extracted into a separate database, pass `--staged-filings-db` with that file. The preview reads its grant counts and filed legal names and DBAs directly. It skips object IDs already installed, including historical filename variants. An extract with duplicate object IDs or grants missing their parent filing requires review. The original local XML path remains available for extracts that predate filed-name provenance.
 
 ```powershell

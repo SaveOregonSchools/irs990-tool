@@ -17,7 +17,7 @@ from grant_candidate_reuse import LookupChanges, add_identity
 import grant_ai_assist_v1 as enhanced
 import rebuild_irs990_slim_clean as loader
 import resolve_grant_recipients as resolver
-from grant_resolver_updates import grant_hits
+from grant_resolver_updates import TABLE as RESOLVER_CHECKPOINT, grant_hits
 
 
 def file_digest(path):
@@ -120,12 +120,54 @@ def staged_inputs(conn, path, coverage):
                 yield header, grant_counts.get(row["filing_id"], 0)
 
 
+def historical_filed_name_changes(conn, first, second):
+    """Include installed filed names that the previous matching pass has not used."""
+    counts = {"first_pass_filings": 0, "candidate_identity_filings": 0}
+    tables = {r[0] for r in conn.execute("SELECT name FROM main.sqlite_schema WHERE type='table'")}
+    if FILER_NAMES not in tables:
+        return counts
+    checkpoint = None
+    if RESOLVER_CHECKPOINT in tables:
+        checkpoint = conn.execute(f"SELECT policy FROM main.{RESOLVER_CHECKPOINT} WHERE id=1").fetchone()
+    legacy = checkpoint is None or json.loads(checkpoint[0])[0] == "nonfuzzy_v1"
+    has_identities = conn.execute("SELECT 1 FROM work.sqlite_schema WHERE type='table' AND name='org_identity'").fetchone()
+    for row in conn.execute(f"""
+        SELECT r.filing_id,r.ein,r.org_name,r.dba_name,f.legal_name,f.dba_name AS filed_dba,
+               r.us_address_line1,r.city,r.state,r.zip FROM main.{FILER_NAMES} f
+        CROSS JOIN main.returns r ON r.filing_id=f.filing_id AND r.ein=f.ein
+        WHERE trim(coalesce(r.ein,''))<>'' AND trim(coalesce(r.org_name,''))<>''"""):
+        old = (row["org_name"], row["dba_name"])
+        new = (row["legal_name"], row["filed_dba"])
+        location = (row["us_address_line1"], row["city"], row["state"], row["zip"])
+        if legacy and old != new:
+            counts["first_pass_filings"] += 1
+            add_identity(first, resolver, row["ein"], old + new, *location)
+        legal, alias = map(enhanced.clean_text, new)
+        expected = set()
+        if enhanced.normalize_name(legal):
+            expected.add(("returns_org_name", legal, ""))
+        if enhanced.normalize_name(alias) and enhanced.normalize_name(alias) != enhanced.normalize_name(legal):
+            expected.add(("returns_dba_name", legal, alias))
+        stored = set()
+        if has_identities:
+            stored = {tuple(r) for r in conn.execute("""
+                SELECT source,legal_name,coalesce(alias_name,'') FROM work.org_identity
+                WHERE ein=? AND filing_id=? AND source IN ('returns_org_name','returns_dba_name')
+                """, (enhanced.digits9(row["ein"]), row["filing_id"]))}
+        if stored != expected:
+            counts["candidate_identity_filings"] += 1
+            names = [name for _, base, dba in stored | expected for name in (base, dba)]
+            add_identity(second, enhanced, row["ein"], names, *location)
+    return counts
+
+
 def plan(conn, xml_dirs=(), bmf_before=None, bmf_after=None, *, staged_filings_db=None):
     if bool(bmf_before) != bool(bmf_after):
         raise ValueError("Supply both the installed and proposed BMF directories.")
     if xml_dirs and staged_filings_db is not None:
         raise ValueError("Choose one filing input for the preview.")
     first, second = LookupChanges(), LookupChanges()
+    filed_names = historical_filed_name_changes(conn, first, second)
     canonical_filings = set()
     new_grants = 0
     xml = {}
@@ -166,7 +208,7 @@ def plan(conn, xml_dirs=(), bmf_before=None, bmf_after=None, *, staged_filings_d
                                         (row["signature_hash"],)).fetchone()
                 if decision is not None:
                     counts["rule_decisions" if (decision[0] or "").startswith("rule:") else "nonrule_decisions"] += 1
-    return {"xml": xml, "new_grant_rows": new_grants, "bmf_regions": bmf,
+    return {"xml": xml, "new_grant_rows": new_grants, "bmf_regions": bmf, "historical_filed_name_changes": filed_names,
             "historical_first_pass_grants_to_check": old_grants,
             "existing_signatures_with_changed_identity_keys": counts["signatures"],
             "previously_empty_among_these": counts["previously_empty"],

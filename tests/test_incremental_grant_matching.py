@@ -906,6 +906,36 @@ def test_impact_preview_xml_bmf_and_no_change(tmp_path):
         assert combined["existing_signatures_with_changed_identity_keys"] > bmf["existing_signatures_with_changed_identity_keys"]
 
 
+def test_preview_includes_historical_filed_names_until_each_pass_has_migrated():
+    with closing(sqlite3.connect(":memory:")) as conn:
+        conn.row_factory = sqlite3.Row
+        loader.build_schema(conn)
+        grant_filer_names.create_schema(conn)
+        conn.execute("ATTACH DATABASE ':memory:' AS work")
+        conn.execute("CREATE TABLE work.org_identity(ein,filing_id,source,legal_name,alias_name)")
+        conn.execute("""INSERT INTO returns(filing_id,ein,org_name,dba_name,city,state,zip)
+            VALUES ('filing','555555555','North Bridge','Learning Center','Salem','OR','97301')""")
+        conn.execute(f"INSERT INTO {grant_filer_names.TABLE} VALUES ('filing','555555555','North Bridge Learning Center','')")
+        conn.executemany("INSERT INTO work.org_identity VALUES ('555555555','filing',?,?,?)", [
+            ("returns_org_name", "North Bridge", ""), ("returns_dba_name", "North Bridge", "Learning Center")])
+        opts = resolver.parse_args([])
+        grant_resolver_updates.ensure_checkpoint_schema(conn)
+        conn.execute(f"INSERT INTO {grant_resolver_updates.TABLE} VALUES (1,?,'','','','')",
+                     (grant_resolver_updates.policy(opts, legacy_names=True),))
+        first, candidates = reuse.LookupChanges(), reuse.LookupChanges()
+        assert planner.historical_filed_name_changes(conn, first, candidates) == {
+            "first_pass_filings": 1, "candidate_identity_filings": 1}
+        assert first.names == {resolver.normalize_name(n) for n in ("North Bridge", "Learning Center", "North Bridge Learning Center")}
+        assert candidates.names == {ai.normalize_name(n) for n in ("North Bridge", "Learning Center", "North Bridge Learning Center")}
+        conn.execute(f"UPDATE {grant_resolver_updates.TABLE} SET policy=?", (grant_resolver_updates.policy(opts),))
+        assert planner.historical_filed_name_changes(conn, reuse.LookupChanges(), reuse.LookupChanges()) == {
+            "first_pass_filings": 0, "candidate_identity_filings": 1}
+        conn.execute("DELETE FROM work.org_identity")
+        conn.execute("INSERT INTO work.org_identity VALUES ('555555555','filing','returns_org_name','North Bridge Learning Center','')")
+        assert planner.historical_filed_name_changes(conn, reuse.LookupChanges(), reuse.LookupChanges()) == {
+            "first_pass_filings": 0, "candidate_identity_filings": 0}
+
+
 def test_staged_filing_preview_reproduces_xml_impact(tmp_path):
     main, work = workspace(tmp_path / "installed")
     delta = tmp_path / "extracted.db"
