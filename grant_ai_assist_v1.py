@@ -2374,6 +2374,8 @@ def cmd_generate_candidates(args: argparse.Namespace) -> None:
             if prior_path:
                 previous = reuse.open_baseline(prior_path, (main, work))
         conn = connect(args.db, readonly=False, exclusive=True, require_existing_db=stable, require_existing_work_db=stable)
+        if stable:
+            conn.execute("PRAGMA temp_store=FILE")
         if not table_exists(conn, ORG_IDENTITY_TABLE):
             raise RuntimeError(f"Missing {ORG_IDENTITY_TABLE}. Run build-identity first.")
         if not table_exists(conn, SIG_TABLE):

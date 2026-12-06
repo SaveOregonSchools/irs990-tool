@@ -136,6 +136,34 @@ def test_candidate_reuse_rejects_stale_evidence_before_touching_target(tmp_path)
         assert not conn.execute("SELECT 1 FROM sqlite_schema WHERE name='grant_recipient_ai_candidate'").fetchone()
 
 
+def test_file_sorted_identity_profiles_preserve_the_original_certificate(tmp_path):
+    main, work = workspace(tmp_path / "unicode")
+    with closing(ai.connect(str(main))) as conn:
+        conn.execute("DELETE FROM grant_work.org_identity_token")
+        ids = [row[0] for row in conn.execute("SELECT identity_id FROM grant_work.org_identity ORDER BY identity_id")]
+        conn.executemany("INSERT INTO grant_work.org_identity_token(identity_id,token,state,zip5) VALUES(?,?,?,?)", [
+            (ids[-1], 'École\n"Est"', None, "00008"), (ids[-1], "A\\B", "OR", None),
+            (ids[0], "Ä", "", "00000"), (ids[0], "a", "NJ", ""),
+        ])
+        conn.commit()
+        def scan(storage):
+            conn.execute("PRAGMA temp_store=" + storage)
+            digest = hashlib.sha256()
+            rows = list(reuse.identity_profiles(conn, digest))
+            return rows, digest.hexdigest()
+        reference = scan("MEMORY")
+        assert any(not tokens for _, _, tokens in reference[0])
+        assert scan("FILE") == reference
+        class WithoutJson:
+            def execute(self, sql):
+                if "json_group_array" in sql:
+                    raise sqlite3.OperationalError("no such function: json_group_array")
+                return conn.execute(sql)
+
+        digest = hashlib.sha256()
+        assert (list(reuse.identity_profiles(WithoutJson(), digest)), digest.hexdigest()) == reference
+
+
 def test_balanced_refuses_identity_change_after_fast(tmp_path):
     target = workspace(tmp_path / "stage")
     generate(target, "fast", "--stable-order")

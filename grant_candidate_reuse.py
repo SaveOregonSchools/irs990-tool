@@ -89,6 +89,35 @@ def add_to_digest(digest, values):
 
 def identity_profiles(conn, digest):
     """Stream actual identity and token inputs in a stable logical order."""
+    # The matching runner permits SQLite to spill this sort to disk. Read in
+    # physical ID order so millions of random identity and token lookups become
+    # adjacent reads, then emit one record per identity in logical key order.
+    file_sort = (conn.execute("PRAGMA temp_store").fetchone()[0] == 1
+                 and all(row[0] != "TEMP_STORE=3" for row in conn.execute("PRAGMA compile_options")))
+    if file_sort:
+        sql = f"""
+            SELECT {', '.join('i.' + col for col in IDENTITY_COLUMNS)}, i.identity_id,
+                   (SELECT json_group_array(json_array(token,state,zip5)) FROM (
+                        SELECT t.token,t.state,t.zip5 FROM grant_work.org_identity_token t
+                        WHERE t.identity_id=i.identity_id AND t.token IS NOT NULL ORDER BY t.token
+                   ))
+            FROM grant_work.org_identity i NOT INDEXED ORDER BY i.identity_key
+        """
+        try:
+            rows = conn.execute(sql)
+        except sqlite3.OperationalError as exc:
+            if "no such function: json_" not in str(exc).lower():
+                raise
+        else:
+            for row in rows:
+                identity = tuple(row[:-2])
+                tokens = tuple(tuple(item) for item in json.loads(row[-1]))
+                add_to_digest(digest, (row[-2], identity, tokens))
+                yield identity[0], identity, tokens
+            return
+
+    # Preserve bounded streaming for memory-only connections and SQLite builds
+    # without JSON functions. Both paths produce the original certificate bytes.
     sql = f"""
         SELECT {', '.join('i.' + col for col in IDENTITY_COLUMNS)}, i.identity_id,
                t.token, t.state, t.zip5
@@ -173,6 +202,7 @@ def open_baseline(path, target_paths):
     conn = sqlite3.connect(":memory:", uri=True)
     try:
         conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA temp_store=FILE")
         conn.execute("ATTACH DATABASE ? AS grant_work", (path.as_uri() + "?mode=ro",))
         conn.execute("PRAGMA query_only=ON")
         conn.execute("BEGIN")
