@@ -73,6 +73,16 @@ For newly imported XML, both grant matchers read the two lines of the filer's le
 
 When a newly imported paid-grant group supplies a person-name field, the raw grant retains the filed label, its XML tag, the group type and its ordinal within the filing. A paid group with neither a reported EIN nor a business name receives a grant-specific organization-matching hold. This includes unnamed paid groups. Its amount and purpose stay available, and the person label stays separate from the business name. A shared address cannot assign an organization EIN to that grant. The enhanced matcher also leaves it out of the AI queue. A different grant at the same address can still qualify. Older records acquire this protection when their filed payee evidence is populated. The incremental checkpoint detects additions, changes and removal of that evidence.
 
+### Review recipient EIN changes before publication
+
+After matching finishes, compare the completed stage to the prior published grant database. This read-only audit lists grants in groups with an archived review where the grantor's reported EIN still agrees with the formerly applied non-rule decision and staging assigns a different EIN. The CSV includes both organizations, the grant amount, filing ID and matching method. The command also reports the grant count, distinct recipient groups and total dollars.
+
+~~~text
+python audit_grant_recipient_conflicts.py --db STAGED_MAIN.db --prior-db PRIOR_MAIN.db --csv recipient-ein-conflicts.csv
+~~~
+
+Review the largest amounts against the grant XML and each candidate’s full legal name or explicit DBA. Use a new output filename for each release or pass `--replace-report` to replace a previous CSV after the audit succeeds. Blank recipients and newly filed grants fall outside this comparison.
+
 ### Backfill older grant records
 
 Historical grants can acquire the same payee protection from retained XML before matching. Supply `--payee-evidence` and `--payee-xml-root` to the staging runner. It verifies the reviewed source rows and fills the missing raw fields in one transaction before the first-pass resolver runs. The file remains local. The evidence database hash is part of the resumable run's input record.
