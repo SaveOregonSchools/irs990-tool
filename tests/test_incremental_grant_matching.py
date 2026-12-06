@@ -278,6 +278,14 @@ def test_incremental_ai_export_uses_changed_evidence_and_grant_membership(tmp_pa
     with pytest.raises((FileNotFoundError, RuntimeError)):
         export("changed", ["--changed-since", str(prior), str(missing), "--overwrite"])
     assert not missing.exists() and any((tmp_path / "changed").glob("*.jsonl"))
+    incomplete = tmp_path / "incomplete-work.db"
+    clone_fixture(prior_work, incomplete)
+    with closing(sqlite3.connect(incomplete)) as conn:
+        conn.execute(f"ALTER TABLE {ai.CAND_BASE} RENAME COLUMN candidate_reason TO legacy_reason")
+    existing_packets = {p: p.read_bytes() for p in (tmp_path / "changed").iterdir()}
+    with pytest.raises(sqlite3.OperationalError, match="candidate_reason"):
+        export("changed", ["--changed-since", str(prior), str(incomplete), "--overwrite"])
+    assert {p: p.read_bytes() for p in (tmp_path / "changed").iterdir()} == existing_packets
 
 
 def test_balanced_refuses_identity_change_after_fast(tmp_path):

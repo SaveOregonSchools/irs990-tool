@@ -2649,10 +2649,9 @@ def attach_adjudication_parent(conn, paths):
     for schema, path in zip(("review_parent_main", "review_parent_work"), paths):
         source = _require_existing_database_file(path, "Prior adjudication")
         conn.execute(f"ATTACH DATABASE ? AS {schema}", (source.as_uri() + "?mode=ro",))
-    # Fail before the exporter can replace any old packet files.
-    for schema, table in (("review_parent_main", DECISION_TABLE), ("review_parent_work", SIG_BASE),
-                          ("review_parent_work", SIG_GRANT_BASE), ("review_parent_work", CAND_BASE)):
-        conn.execute(f"SELECT signature_hash FROM {schema}.{table} LIMIT 0")
+    # Compile the complete comparison before replacing packet files. LIMIT 0
+    # validates both schemas without scanning any grants or candidates.
+    conn.execute(f"SELECT 1 FROM {SIG_TABLE} s WHERE {changed_adjudication_evidence_sql()} LIMIT 0")
 
 
 def changed_adjudication_evidence_sql():
