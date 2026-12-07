@@ -6,6 +6,7 @@ import re
 from pathlib import Path
 
 import grant_review_evidence as evidence
+import grant_review_reconfirmation as reconfirmation
 from scan_xml_sources import resolve_relative_path, sha256_file
 
 
@@ -131,6 +132,7 @@ def validate_record(record):
 def verify_materialized(conn):
     if not exists(conn):
         return
+    reconfirmation.verify_receipts(conn)
     keys = ("grant_id", "filing_id", "signature_hash", "reported_ein", "disposition", "selected_ein", "selected_name")
     for row in conn.execute(f"SELECT * FROM {TABLE}"):
         record = json.loads(row["record_json"])
@@ -177,6 +179,9 @@ def verify_grant_examples(records, xml_root):
                 raw = loader.extract_paid_grants([grants[ordinal - 1]], header) if 0 < ordinal <= len(grants) else []
                 if not raw or evidence.raw_digest(raw[0]) != witness["raw"]:
                     raise ValueError(f"Corroborating paid-grant ordinal or digest differs in {relative}.")
+                if kind in ("other_grant", "independent_grant_to_legal_name_at_filed_address") and (
+                        raw[0].get("recipient_ein") != witness["ein"] or header["ein"] != witness.get("donor", header["ein"])):
+                    raise ValueError(f"Independent donor or recipient EIN differs in {relative}.")
             elif witness.get("raw"):
                 tag = witness["tag"]
                 if tag not in elements:
@@ -195,6 +200,7 @@ class ReviewContext:
         self.conn = conn
         self.xml_root = Path(xml_root).resolve() if xml_root else None
         self.files = {}
+        self.own_filings = {}
         self.filings = {}
         self.organizations = {}
         self.rankings = {}
@@ -212,13 +218,19 @@ class ReviewContext:
                 self.files[relative] = sha256_file(path) if path.is_file() else None
         return self.files[relative]
 
-    def organization(self, ein):
-        if ein not in self.organizations:
+    def organization(self, ein, *, through_year=None):
+        key = ein, through_year
+        if key not in self.organizations:
+            where = "ein=?"
+            params = [ein]
+            if through_year is not None:
+                where += " AND (tax_year IS NULL OR tax_year<=? OR source IN ('bmf_name','bmf_sort_name','bmf_ico'))"
+                params.append(through_year)
             values = [tuple(row) for row in self.conn.execute(
-                f"SELECT {','.join(IDENTITY_FIELDS)} FROM grant_work.org_identity WHERE ein=?", (ein,))]
+                f"SELECT {','.join(IDENTITY_FIELDS)} FROM grant_work.org_identity WHERE {where}", params)]
             # Canonical serialization sorts records without relying on volatile SQLite row IDs.
-            self.organizations[ein] = evidence.digest(sorted(json.dumps(row, ensure_ascii=False) for row in values))
-        return self.organizations[ein]
+            self.organizations[key] = evidence.digest(sorted(json.dumps(row, ensure_ascii=False) for row in values))
+        return self.organizations[key]
 
     def ranking(self, signature):
         if signature not in self.rankings:
@@ -337,7 +349,7 @@ def install(conn, records, xml_root):
     return changed
 
 
-def can_rebind(record, saved, current, context, prior_context):
+def can_rebind(record, saved, current, context, prior_context, fresh_proofs=None):
     """A resolver transition can change its method without changing any documentary input."""
     if current is None or prior_context is None:
         return False
@@ -353,16 +365,26 @@ def can_rebind(record, saved, current, context, prior_context):
         return False
     before = prior_context.measure(record, documentary_only=True)
     after = context.measure(record, documentary_only=True)
-    return before is not None and after is not None and before[0] == after[0]
+    if before is None or after is None:
+        return False
+    if before[0] == after[0]:
+        return True
+    if fresh_proofs is not None:
+        proof = reconfirmation.current_proof(record, context, prior_context)
+        if proof is not None:
+            fresh_proofs.append((record, saved["context_sha256"], current[0], proof))
+            return True
+    return False
 
 
-def carry_and_refresh(conn, xml_root, prior_context=None):
+def carry_and_refresh(conn, xml_root, prior_context=None, *, activity=None):
     """Bring forward missing source reviews, then withdraw bindings affected by new release evidence."""
     if not exists(conn, "prior") and not exists(conn):
         return False, 0
     create_schema(conn)
     before = conn.total_changes
     if exists(conn, "prior"):
+        reconfirmation.carry_receipts(conn)
         columns = ",".join(FIELDS)
         conn.execute(f"INSERT OR IGNORE INTO main.{TABLE} ({columns}) SELECT {columns} FROM prior.{TABLE}")
         conn.execute(f"INSERT OR IGNORE INTO main.{HISTORY} SELECT * FROM prior.{HISTORY}")
@@ -377,6 +399,8 @@ def carry_and_refresh(conn, xml_root, prior_context=None):
     verify_materialized(conn)
     context = ReviewContext(conn, xml_root)
     pending = 0
+    rebound = 0
+    fresh_proofs = []
     for row in conn.execute(f"SELECT grant_id,record_json,review_sha256,context_sha256,state FROM {TABLE} ORDER BY grant_id"):
         record = json.loads(row["record_json"])
         if evidence.digest(record) != row["review_sha256"] or record["grant_id"] != row["grant_id"]:
@@ -395,9 +419,10 @@ def carry_and_refresh(conn, xml_root, prior_context=None):
             if observed != baseline:
                 current = None
         if current is None or current[0] != row["context_sha256"]:
-            if can_rebind(record, row, current, context, prior_context):
+            if can_rebind(record, row, current, context, prior_context, fresh_proofs):
                 conn.execute(f"""UPDATE {TABLE} SET base_ein=?,base_status=?,applied_ein=?,applied_model=?,
                     context_sha256=?,state='current' WHERE grant_id=?""", (*current[1], current[0], row["grant_id"]))
+                rebound += 1
                 continue
             if row["state"] == "current":
                 conn.execute(f"UPDATE {TABLE} SET state='needs_review' WHERE grant_id=?", (row["grant_id"],))
@@ -405,4 +430,10 @@ def carry_and_refresh(conn, xml_root, prior_context=None):
         elif row["state"] != "current":
             # Exact restoration of all documentary and resolver inputs supports the original binding again.
             conn.execute(f"UPDATE {TABLE} SET state='current' WHERE grant_id=?", (row["grant_id"],))
+            rebound += 1
+    if fresh_proofs:
+        verify_grant_examples([item[0] for item in fresh_proofs], xml_root)
+        reconfirmation.record_proofs(conn, fresh_proofs)
+    if activity is not None:
+        activity.update(rebound=rebound, reconfirmed=len(fresh_proofs))
     return conn.total_changes != before, pending
