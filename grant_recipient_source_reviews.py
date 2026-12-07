@@ -7,6 +7,7 @@ from pathlib import Path
 
 import grant_review_evidence as evidence
 import grant_review_reconfirmation as reconfirmation
+import grant_campus_recipients as campus
 import grant_nonspecific_recipients as nonspecific
 from scan_xml_sources import resolve_relative_path, sha256_file
 
@@ -98,6 +99,9 @@ def _valid_sha(value):
 
 
 def validate_record(record):
+    if campus.is_record(record):
+        campus.validate(record)
+        return
     if not isinstance(record["grant_id"], int) or record["grant_id"] < 1 or not record["filing_id"]:
         raise ValueError("Invalid grant reference.")
     eins = record["compared_eins"]
@@ -321,6 +325,8 @@ class ReviewContext:
 def install(conn, records, xml_root):
     """Validate the supplied records inside the caller's transaction before publishing any results."""
     records = list(records)
+    if any(campus.is_record(record) for record in records):
+        raise ValueError("Generate campus comparisons from the staged original filings and BMF.")
     verify_grant_examples(records, xml_root)
     create_schema(conn)
     context = ReviewContext(conn, xml_root)
@@ -408,6 +414,9 @@ def carry_and_refresh(conn, xml_root, prior_context=None, *, activity=None):
         record = json.loads(row["record_json"])
         if evidence.digest(record) != row["review_sha256"] or record["grant_id"] != row["grant_id"]:
             raise ValueError(f"Source review history differs for grant {row['grant_id']}.")
+        if campus.is_record(record):
+            # The caller rechecks these against the current BMF and all competing donor-reported EINs.
+            continue
         current = context.measure(record)
         if current is not None:
             observed = context.other_claimants(record)
