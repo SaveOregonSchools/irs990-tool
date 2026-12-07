@@ -324,6 +324,12 @@ def reconcile_applied(a):
     return total, changed, removed
 
 
+def lock_staging_pair(stack, a):
+    for target in sorted((a.db, a.work_db)):
+        lock = stack.enter_context(closing(sqlite3.connect(str(target) + ".grant-update-lock", timeout=0)))
+        lock.execute("BEGIN EXCLUSIVE")
+
+
 def refresh_recipient_references(a):
     """Recheck attachment and group labels on a completed staging pair without rebuilding either matcher."""
     validate_pair(a)
@@ -430,7 +436,9 @@ def main(argv=None):
         a = p.parse_args(argv[1:])
         validate_pair(a)
         if a.execute:
-            refresh_recipient_references(a)
+            with ExitStack() as stack:
+                lock_staging_pair(stack, a)
+                refresh_recipient_references(a)
         else:
             print(f"Would recheck nonspecific recipient labels in {a.db}.")
         return 0
@@ -526,9 +534,7 @@ def main(argv=None):
                     raise
                 time.sleep(0.05 * 2 ** attempt)
     with ExitStack() as stack:
-        for db in sorted((a.db, a.work_db)):
-            lock = stack.enter_context(closing(sqlite3.connect(str(db) + ".grant-update-lock", timeout=0)))
-            lock.execute("BEGIN EXCLUSIVE")
+        lock_staging_pair(stack, a)
         sources = [sqlite_stamp(a.prior_db), sqlite_stamp(a.prior_work_db)]
         inputs = input_hashes(a)
         if a.resume:
