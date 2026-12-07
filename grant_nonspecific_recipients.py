@@ -1,0 +1,131 @@
+"""Recognize filed attachment references and unnamed recipient groups without treating them as organizations."""
+
+from functools import lru_cache
+import re
+
+
+TABLE = "grant_recipient_nonspecific_label"
+ATTACHMENT = "filed_attachment_reference"
+GROUP = "filed_recipient_group"
+FIRST_PASS_STATUS = "nonspecific_recipient"
+
+# Entire labels must describe a document, a list, or an unnamed group. Additional
+# organization names and specific beneficiary descriptions remain available for matching.
+DOCUMENT_WORDS = set("""
+A AN AND AS ATTACH ATTACHED ATTACHMENT ATTACHMENTS AVAILABLE BREAKDOWN BY CHARITABLE CHARITIES
+CHARITY CONTRIBUTION CONTRIBUTIONS DESCRIPTION DETAIL DETAILED DETAILS DISTRIBUTION DISTRIBUTIONS
+DONATION DONATIONS DONEE DONEES EIN ENCLOSED ENTITIES EXHIBIT FILING FOLLOWING FOR FORM FOUNDATIONS
+GIFT GIFTS GRANT GRANTEES GRANTS HEREIN IN INDIVIDUAL INDIVIDUALS INFORMATION ITEM ITEMS LIST LISTED
+LISTING LISTINGS MADE MATCHING NAME NAMES NO NONPROFIT NONPROFITS NUMBER NUMBERS OF ON ORGANIZATION
+ORGANIZATIONS OTHER PAGE PAGES PAID PART PDF PER PLEASE RECIPIENT RECIPIENTS REFER REPORT REQUEST
+SCHED SCHEDULE SCHEDULES SCH SEE SEPARATE SHOWN STATEMENT STATEMENTS STATISTICAL SUPPORTING THE
+THIS TO TOTAL TOTALS UPON VARIOUS WITH YEAR
+""".split())
+GROUP_NOUNS = set("AGENCIES BENEFICIARIES CHARITIES CHURCHES DONEES ENTITIES FAMILIES FOUNDATIONS GRANTEES GRANTS INDIVIDUALS NONPROFITS ORGANIZATIONS ORGS PATIENTS PERSONS RECIPIENTS SCHOOLS STUDENTS".split())
+GROUP_WORDS = GROUP_NOUNS | set("""
+A AND AMOUNT AMOUNTS AVAILABLE CAMPAIGN CHARITABLE CHARITY CONTRIBUTIONS DETAILS DIFFERENT DISABLED
+DISTRIBUTIONS DONATIONS ELIGIBLE EXEMPT FOOD BANKS FOR INCOME LOW MEDICAL MISC NEEDY NON PROFIT
+NOT OF ORGANIZED OTHER PER QUALIFIED RELIGIOUS REQUEST SCHOLARSHIP TAX THAN THE TO TOTAL UNDER
+UPON VARIOUS MULTIPLE NUMEROUS SEVERAL LESS
+""".split())
+DOC_START = re.compile(r"^(?:(?:PLEASE )?(?:SEE|REFER TO|AS PER|PER) (?:THE )?(?:ATTACH(?:ED|MENTS?)?|ENCLOSED|SCHED(?:ULE)?S?|SCH|STATEMENTS?|LIST|DETAILS?)|(?:ATTACHED|ENCLOSED|DETAILED) (?:SCHEDULE|STATEMENT|LIST|DETAIL)|(?:SCHEDULE|STATEMENT|LIST) (?:ATTACHED|ENCLOSED|OF)|ATTACHMENTS?$)\b")
+GROUP_START = {"VARIOUS", "MULTIPLE", "NUMEROUS", "SEVERAL"}
+SIMPLE_GROUPS = {"PATIENTS", "INDIVIDUALS", "STUDENTS", "NEEDY PATIENTS", "ELIGIBLE PATIENTS", "SCHOLARSHIP RECIPIENTS"}
+DONOR_REFERENCE = re.compile(r"^(?:PLEASE )?SEE ATTACHED INFORMATION FOR (.+)$")
+CATEGORY_REFERENCE = re.compile(r"^SEE STATEMENT (?:[A-Z]|[0-9]+)\s*[-:]\s*ARTS (?:&|AND) CULTURE$")
+STARTS = ("SEE", "REFER", "PLEASE", "AS ", "PER", "ATTACH", "ENCLOS", "DETAIL", "SCHED", "SCH ", "STATEMENT", "LIST ",
+          "VARIOUS", "MULTIPLE", "NUMEROUS", "SEVERAL", "INDIVIDUAL", "PATIENT", "STUDENT", "NEEDY", "ELIGIBLE", "SCHOLARSHIP")
+
+
+@lru_cache(maxsize=32768)
+def reason(label, donor_name=""):
+    raw = (label or "").strip().upper()
+    if not raw.startswith(STARTS):
+        return ""
+    if CATEGORY_REFERENCE.fullmatch(raw):
+        return ATTACHMENT
+    if donor_name and (owner := DONOR_REFERENCE.fullmatch(raw)):
+        from resolve_grant_recipients import normalize_name
+
+        if normalize_name(owner[1]) and normalize_name(owner[1]) == normalize_name(donor_name):
+            return ATTACHMENT
+    words = re.findall(r"[A-Z0-9]+", raw)
+    cleaned = " ".join(words)
+    if not words:
+        return ""
+    if DOC_START.match(cleaned) and all(w in DOCUMENT_WORDS or len(w) == 1 or w.isdecimal() for w in words):
+        return ATTACHMENT
+    if cleaned in SIMPLE_GROUPS:
+        return GROUP
+    if (words[0] in GROUP_START and (len(words) == 1 or GROUP_NOUNS.intersection(words))
+            and all(w in GROUP_WORDS or w in {"501C3", "501", "C", "3"} or w.isdecimal() for w in words)):
+        return GROUP
+    return ""
+
+
+def supplied_ein(reported, donor):
+    from grant_ai_assist_v1 import digits9, usable_reported_ein
+
+    ein = usable_reported_ein(reported)
+    return ein if ein != digits9(donor) else ""
+
+
+def exists(conn):
+    return conn.execute("SELECT 1 FROM main.sqlite_schema WHERE type='table' AND name=?", (TABLE,)).fetchone() is not None
+
+
+def labels(conn):
+    for label, in conn.execute("SELECT DISTINCT recipient_reported_name FROM main.grant_recipient_resolved ORDER BY recipient_reported_name"):
+        finding = reason(label)
+        if finding:
+            yield label, "", finding
+        elif label and DONOR_REFERENCE.fullmatch(label.strip().upper()):
+            for donor, in conn.execute("SELECT DISTINCT grantor_name FROM main.grant_recipient_resolved WHERE recipient_reported_name=?", (label,)):
+                if reason(label, donor):
+                    yield label, donor, ATTACHMENT
+
+
+def reviewed_ids(conn):
+    """Use the recipient-name index to revisit older outputs when upgrading the resolver policy."""
+    for label, donor, _ in labels(conn):
+        yield from (r[0] for r in conn.execute("SELECT grant_id FROM main.grant_recipient_resolved WHERE recipient_reported_name=? AND (?='' OR grantor_name=?)", (label, donor, donor)))
+
+
+def refresh_catalog(conn):
+    columns = {r[1] for r in conn.execute("PRAGMA main.table_info(grant_recipient_resolved)")}
+    if not {"recipient_reported_name", "recipient_reported_ein", "grantor_ein", "grantor_name"}.issubset(columns):
+        return False
+    current = {(label,donor):finding for label,donor,finding in labels(conn)}
+    if not exists(conn):
+        if not current:
+            return False
+        conn.execute(f"CREATE TABLE {TABLE}(label TEXT, donor_name TEXT, reason TEXT NOT NULL, PRIMARY KEY(label,donor_name)) WITHOUT ROWID")
+    previous = {(label,donor):finding for label,donor,finding in conn.execute(f"SELECT label,donor_name,reason FROM {TABLE}")}
+    conn.executemany(f"DELETE FROM {TABLE} WHERE label=? AND donor_name=?", previous.keys() - current.keys())
+    conn.executemany(f"INSERT OR REPLACE INTO {TABLE} VALUES (?,?,?)", ((*key,finding) for key,finding in current.items() if previous.get(key) != finding))
+    return True
+
+
+def join(base):
+    return (f" LEFT JOIN {TABLE} AS recipient_label ON recipient_label.label={base}.recipient_reported_name"
+            f" AND (recipient_label.donor_name='' OR recipient_label.donor_name={base}.grantor_name) ")
+
+
+def verify_catalog(conn):
+    if exists(conn) and set(map(tuple,conn.execute(f"SELECT label,donor_name,reason FROM {TABLE}"))) != set(labels(conn)):
+        raise ValueError("The recipient-label catalog differs from the filed descriptions in this release.")
+
+
+def guard_sql(base, normal):
+    from grant_ai_assist_v1 import PLACEHOLDER_EINS
+
+    reported = f"coalesce({base}.recipient_reported_ein,'')"
+    # The resolver stores the nine digits already normalized. Keep an independently
+    # reported EIN only when the selected EIN agrees and it is neither the donor nor a placeholder.
+    rejected = ",".join("'" + v + "'" for v in sorted(PLACEHOLDER_EINS))
+    permitted = (f"length({reported})=9 AND {reported} NOT GLOB '*[^0-9]*' AND substr({reported},1,2)<>'00' "
+                 f"AND {reported} NOT IN ({rejected}) AND {reported}<>coalesce({base}.grantor_ein,'') "
+                 f"AND {reported}=coalesce(({normal['ein']}),'')")
+    holds = f"recipient_label.label IS NOT NULL AND NOT ({permitted})"
+    empty = {"source":"recipient_label.reason","ein":"''","name":"''","confidence":"0.0"}
+    return {k:f"CASE WHEN {holds} THEN {empty[k]} ELSE ({expression}) END" for k,expression in normal.items()}

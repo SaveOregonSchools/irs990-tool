@@ -19,6 +19,7 @@ from audit_grant_review_archive import archives
 from data_import import GUIDED_CANDIDATE_RULES
 import grant_ai_assist_v1 as ai
 import grant_recipient_source_reviews as filed_reviews
+import grant_nonspecific_recipients as nonspecific
 from plan_grant_update import file_digest
 
 
@@ -323,12 +324,54 @@ def reconcile_applied(a):
     return total, changed, removed
 
 
+def lock_staging_pair(stack, a):
+    for target in sorted((a.db, a.work_db)):
+        lock = stack.enter_context(closing(sqlite3.connect(str(target) + ".grant-update-lock", timeout=0)))
+        lock.execute("BEGIN EXCLUSIVE")
+
+
+def refresh_recipient_references(a):
+    """Recheck attachment and group labels on a completed staging pair without rebuilding either matcher."""
+    validate_pair(a)
+    if not math.isfinite(a.min_free_gib) or a.min_free_gib < 0:
+        raise ValueError("Invalid free-space reserve.")
+    check_space([a.db.parent, a.work_db.parent], a.min_free_gib)
+    with closing(sqlite3.connect(a.db.resolve().as_uri() + "?mode=rw", uri=True)) as conn:
+        conn.row_factory = sqlite3.Row
+        conn.execute("ATTACH DATABASE ? AS grant_work", (a.work_db.resolve(strict=True).as_uri() + "?mode=ro",))
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            def view():
+                row = conn.execute("SELECT sql FROM main.sqlite_schema WHERE type='view' AND name=?", (ai.FINAL_VIEW,)).fetchone()
+                if row is None:
+                    raise ValueError("A completed staged grant view is required.")
+                return row[0]
+            before = view()
+            original_changes = conn.total_changes
+            conn.execute(f"DROP VIEW {ai.FINAL_VIEW}")
+            ai._create_final_view(conn)
+            changed = before != view() or conn.total_changes != original_changes
+            ai._check_filed_grant_exclusions(conn)
+            check_space([a.db.parent, a.work_db.parent], a.min_free_gib)
+            if changed:
+                ai.rotate_risk_source_revision(conn)
+                conn.commit()
+            else:
+                conn.rollback()
+            count = conn.execute(f"SELECT count(*) FROM {nonspecific.TABLE}").fetchone()[0] if nonspecific.exists(conn) else 0
+            print(f"Verified {count:,} distinct nonspecific recipient labels. Staging changed: {changed}.", flush=True)
+            return changed
+        except BaseException:
+            conn.rollback()
+            raise
+
+
 def contains_filed_reviews(path):
     path = Path(path)
     if not path.is_file():
         return False
     with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as conn:
-        return filed_reviews.exists(conn)
+        return filed_reviews.exists(conn) and conn.execute(f"SELECT 1 FROM {filed_reviews.TABLE} LIMIT 1").fetchone() is not None
 
 
 def reconcile_filed_reviews(a):
@@ -384,6 +427,21 @@ def reconcile_filed_reviews(a):
 
 def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
+    if argv[:1] == ["refresh-recipient-references"]:
+        p = argparse.ArgumentParser(description=refresh_recipient_references.__doc__)
+        for flag in ("--db", "--work-db", "--prior-db", "--prior-work-db"):
+            p.add_argument(flag, type=lambda path: Path(path).resolve(strict=True), required=True)
+        p.add_argument("--min-free-gib", type=float, default=200)
+        p.add_argument("--execute", action="store_true")
+        a = p.parse_args(argv[1:])
+        validate_pair(a)
+        if a.execute:
+            with ExitStack() as stack:
+                lock_staging_pair(stack, a)
+                refresh_recipient_references(a)
+        else:
+            print(f"Would recheck nonspecific recipient labels in {a.db}.")
+        return 0
     if argv[:1] == ["read-filer-identities"]:
         from backfill_grant_filer_identities import refresh
         p = argparse.ArgumentParser(description=refresh.__doc__)
@@ -476,9 +534,7 @@ def main(argv=None):
                     raise
                 time.sleep(0.05 * 2 ** attempt)
     with ExitStack() as stack:
-        for db in sorted((a.db, a.work_db)):
-            lock = stack.enter_context(closing(sqlite3.connect(str(db) + ".grant-update-lock", timeout=0)))
-            lock.execute("BEGIN EXCLUSIVE")
+        lock_staging_pair(stack, a)
         sources = [sqlite_stamp(a.prior_db), sqlite_stamp(a.prior_work_db)]
         inputs = input_hashes(a)
         if a.resume:

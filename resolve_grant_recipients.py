@@ -51,6 +51,7 @@ from __future__ import annotations
 
 import argparse
 import grant_filed_payees
+import grant_nonspecific_recipients as nonspecific
 import csv
 import os
 import re
@@ -363,7 +364,7 @@ def iter_org_candidates(conn: sqlite3.Connection) -> Iterator[OrgCandidate]:
         )
         # Also index DBA as an alias if present.
         dba = clean_text(r["dba_name"])
-        if dba:
+        if dba and not nonspecific.reason(dba, name):
             yield OrgCandidate(
                 ein=ein,
                 org_name=name,
@@ -458,11 +459,13 @@ def resolve_one(row: sqlite3.Row, idx: OrgIndex, enable_fuzzy: bool, fuzzy_thres
     recipient_name = join_name(row["business_name_line1_txt"], row["business_name_line2_txt"])
     if filed_reason and (recipient_name or clean_text(row["recipient_ein"])):
         raise ValueError(f"Filed payee hold contradicts the recipient fields for grant {grant_id}.")
-    name_norm = normalize_name(recipient_name)
+    source_reason = nonspecific.reason(recipient_name, row["grantor_name"])
+    source_ein = nonspecific.supplied_ein(row["recipient_ein"], row["grantor_ein"]) if source_reason else reported_ein
+    name_norm = "" if source_reason else normalize_name(recipient_name)
     city = clean_text(row["recipient_city"]).upper()
     state = clean_text(row["recipient_state"]).upper()
     z5 = zip5(row["recipient_zip"])
-    addr_norm = normalize_address(row["recipient_address1"])
+    addr_norm = "" if source_reason else normalize_address(row["recipient_address1"])
 
     warnings: List[str] = []
     cand: Optional[OrgCandidate] = None
@@ -474,6 +477,8 @@ def resolve_one(row: sqlite3.Row, idx: OrgIndex, enable_fuzzy: bool, fuzzy_thres
     candidate_count = 0
 
     reported_ein_cand = idx.by_ein.get(reported_ein) if reported_ein else None
+    if source_reason and not source_ein:
+        reported_ein_cand = None
 
     # Step 1: Reported EIN, if known. Validate with name when possible.
     if reported_ein and reported_ein_cand:
@@ -488,7 +493,7 @@ def resolve_one(row: sqlite3.Row, idx: OrgIndex, enable_fuzzy: bool, fuzzy_thres
             warnings.append("reported_ein_name_disagrees")
 
     elif reported_ein and not reported_ein_cand:
-        warnings.append("reported_ein_not_found_in_returns")
+        warnings.append("reported_ein_cannot_identify_payee" if source_reason and not source_ein else "reported_ein_not_found_in_returns")
 
     # Step 2: If no accepted EIN match, try strongest deterministic name+address matches.
     if cand is None and name_norm:
@@ -612,7 +617,7 @@ def resolve_one(row: sqlite3.Row, idx: OrgIndex, enable_fuzzy: bool, fuzzy_thres
                 break
 
     comparison = None
-    if reported_ein and not filed_reason and (reported_ein_cand is not None or idx.comparisons):
+    if reported_ein and not filed_reason and not source_reason and (reported_ein_cand is not None or idx.comparisons):
         comparison = filed_conflicts.choose_competing(idx, reported_ein, cand, row, name_norm, addr_norm, city, state, z5)
     if comparison:
         cand, method, rivals = comparison
@@ -641,10 +646,14 @@ def resolve_one(row: sqlite3.Row, idx: OrgIndex, enable_fuzzy: bool, fuzzy_thres
                 warnings.append(filed_conflicts.CHECK_DONOR)
 
     if cand is None:
-        method = filed_reason or method or "none"
+        method = filed_reason or source_reason or method or "none"
         status = grant_filed_payees.STATUS if filed_reason else ("conflicting_ein_match" if method == filed_conflicts.HOLD else "unresolved")
         if filed_reason:
             warnings.append(filed_reason)
+        elif source_reason:
+            # An independently supplied EIN can still be corroborated in BMF at the next stage.
+            status = "unresolved" if source_ein else nonspecific.FIRST_PASS_STATUS
+            warnings.append(source_reason)
         confidence = 0.0
         nscore = 0.0
         ascore = 0.0

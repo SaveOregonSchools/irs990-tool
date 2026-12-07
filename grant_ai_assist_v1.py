@@ -172,6 +172,7 @@ from grant_ai_batch_worker import packet_input_sha256
 import grant_review_evidence as review_evidence
 import grant_recipient_source_reviews as filed_reviews
 import grant_filed_payees
+import grant_nonspecific_recipients as nonspecific
 from grant_filer_names import org_input_sql
 from risk_source_identity import rotate_risk_source_revision
 
@@ -913,7 +914,7 @@ def make_identity_row(
     city = norm_upper(city)
     state = norm_upper(state)
     z5 = zip5(zip_value)
-    if not ein or not display_name or not name_norm:
+    if not ein or not display_name or not name_norm or (alias_name and nonspecific.reason(alias_name, legal_name)):
         return None
     ikey = identity_key(ein, source, name_norm, street_norm, city, state, z5, filing_id, tax_year)
     return {
@@ -1242,7 +1243,7 @@ def signature_from_parts(reported_ein: str, name_norm: str, street_norm: str, ci
 
 
 def target_where_for_signatures(args: argparse.Namespace) -> Tuple[str, List[Any]]:
-    clauses: List[str] = [f"rr.match_status IS NOT '{grant_filed_payees.STATUS}'"]
+    clauses: List[str] = [f"rr.match_status IS NOT '{grant_filed_payees.STATUS}' AND rr.match_status IS NOT '{nonspecific.FIRST_PASS_STATUS}'"]
     params: List[Any] = []
     low = args.low_confidence_threshold
     statuses = [s.strip() for s in (args.statuses or "unresolved,conflicting_ein_match,reported_ein_not_found_name_matched,address_unique,address_narrowed_name_match,fuzzy_probable").split(",") if s.strip()]
@@ -7952,9 +7953,14 @@ def _create_final_view(conn: sqlite3.Connection) -> None:
     hold_condition = ""
     if "match_status" in _table_columns(conn, RESOLVED_TABLE):
         hold_condition = f" AND rr.match_status IS NOT '{grant_filed_payees.STATUS}'"
+    references = nonspecific.refresh_catalog(conn)
+    if references and not filed_reviews.exists(conn):
+        filed_reviews.create_schema(conn)
     reviewed = filed_reviews.exists(conn)
-    final = filed_reviews.final_values_sql("rr", "aa", reviewed)
+    final = filed_reviews.final_values_sql("rr", "aa", reviewed, references=references)
     review_join = filed_reviews.review_join("rr") if reviewed else ""
+    if references:
+        review_join += nonspecific.join("rr")
     conn.execute(f"""
     CREATE VIEW {FINAL_VIEW} AS
     SELECT
@@ -8419,6 +8425,7 @@ def reported_grant_signature(example):
 
 
 def _check_filed_grant_exclusions(conn):
+    nonspecific.verify_catalog(conn)
     grant_filed_payees.verify_clear(conn, RESOLVED_TABLE, applied=APPLIED_TABLE)
     review_evidence.check_visible_exclusions(conn, FINAL_VIEW, reported_grant_signature)
 

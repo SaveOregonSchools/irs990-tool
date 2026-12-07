@@ -10,6 +10,7 @@ from grant_candidate_reuse import LookupChanges, add_identity, add_to_digest
 import grant_ai_assist_v1 as enhanced
 import grant_review_evidence as evidence
 import grant_filed_payees
+import grant_nonspecific_recipients as nonspecific
 import grant_identity_conflicts as conflicts
 import grant_filing_disclosures as disclosures
 from grant_evidence_rechecks import DiscoveredGrantChecks, apply_evidence
@@ -25,7 +26,7 @@ def policy(args, legacy_names=False, *, version=None):
     # Bump when changing first-pass normalization, ranking, or source semantics.
     fields = ("bad_ein_name_threshold", "accepted_ein_name_threshold", "address_unique_min_name_score",
               "address_name_threshold", "address_name_margin")
-    version = version or ("nonfuzzy_v1" if legacy_names else "nonfuzzy_v3_filed_conflicts")
+    version = version or ("nonfuzzy_v1" if legacy_names else "nonfuzzy_v4_source_references")
     return json.dumps([version, [getattr(args, field) for field in fields]])
 
 
@@ -181,10 +182,11 @@ def _update_locked(conn, prior, args, discoveries=None):
     if not prior.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?", (TABLE,)).fetchone():
         raise ValueError("Prior release needs a completed --full-refresh --track-updates baseline.")
     checkpoint = prior.execute(f"SELECT * FROM {TABLE} WHERE id=1").fetchone()
-    if checkpoint is None or checkpoint["policy"] not in (policy(args), policy(args, legacy_names=True),
-                                                           policy(args, version="nonfuzzy_v2_filed_names")):
+    old_policies = (policy(args, legacy_names=True), policy(args, version="nonfuzzy_v2_filed_names"))
+    if checkpoint is None or checkpoint["policy"] not in (*old_policies, policy(args, version="nonfuzzy_v3_filed_conflicts"), policy(args)):
         raise ValueError("Prior resolution policy or checkpoint differs from this run.")
-    transition = checkpoint["policy"] != policy(args)
+    transition = checkpoint["policy"] in old_policies
+    upgrade_names = checkpoint["policy"] != policy(args)
     if certified_exclusions(checkpoint) != exclusion_fingerprint(prior, include_comparisons=not transition):
         raise ValueError("Prior recipient EIN exclusions or competing identities have changed since certification.")
     old_sql = identities_sql(prior, legacy_names=checkpoint["policy"] == policy(args, legacy_names=True), with_facts=not transition)
@@ -211,10 +213,11 @@ def _update_locked(conn, prior, args, discoveries=None):
         new_values = tuple(new) if new is not None else None
         if transition and old_values is not None:
             old_values += (None, None)
-        if old_values == new_values:
+        lost_alias = upgrade_names and old is not None and nonspecific.reason(old["dba_name"], old["org_name"])
+        if old_values == new_values and not lost_alias:
             continue
         # A tax-class or source-certification change is consulted only by the two-EIN conflict rule.
-        affected = fact_changes if old and new and old_values[:-2] == new_values[:-2] else changes
+        affected = fact_changes if old and new and old_values[:-2] == new_values[:-2] and not lost_alias else changes
         for row in (old, new):
             if row is not None:
                 add_identity(affected, resolver, row["ein"], (row["org_name"], row["dba_name"]),
@@ -266,6 +269,8 @@ def _update_locked(conn, prior, args, discoveries=None):
                         for street, city, state, zipcode in places for lookup in (changes, fact_changes))
                 if address_changes[reported]:
                     reopened.add(gid)
+    if upgrade_names:
+        reopened.update(nonspecific.reviewed_ids(prior))
     if transition:
         conn.execute(resolver.FILED_CONFLICT_INDEX)
         reopened.update(r[0] for r in prior.execute(f"SELECT grant_id FROM {resolver.RESOLVED_TABLE} WHERE match_status IN (?,?)",

@@ -16,6 +16,7 @@ from grant_filer_names import TABLE as FILER_NAMES, matching_names
 from grant_candidate_reuse import LookupChanges, add_identity
 import grant_ai_assist_v1 as enhanced
 import grant_review_evidence as evidence
+import grant_nonspecific_recipients as nonspecific
 import rebuild_irs990_slim_clean as loader
 import resolve_grant_recipients as resolver
 from grant_resolver_updates import TABLE as RESOLVER_CHECKPOINT, grant_hits
@@ -147,7 +148,7 @@ def historical_filed_name_changes(conn, first, second):
         expected = set()
         if enhanced.normalize_name(legal):
             expected.add(("returns_org_name", legal, ""))
-        if enhanced.normalize_name(alias) and enhanced.normalize_name(alias) != enhanced.normalize_name(legal):
+        if enhanced.normalize_name(alias) and not nonspecific.reason(alias) and enhanced.normalize_name(alias) != enhanced.normalize_name(legal):
             expected.add(("returns_dba_name", legal, alias))
         stored = set()
         if has_identities:
@@ -191,6 +192,16 @@ def plan(conn, xml_dirs=(), bmf_before=None, bmf_after=None, *, staged_filings_d
     policy_grants = set()
     if RESOLVER_CHECKPOINT in tables and resolver.RESOLVED_TABLE in tables:
         checkpoint = conn.execute(f"SELECT policy FROM main.{RESOLVER_CHECKPOINT} WHERE id=1").fetchone()
+        if checkpoint and json.loads(checkpoint[0])[0] != "nonfuzzy_v4_source_references":
+            policy_grants.update(nonspecific.reviewed_ids(conn))
+            # Removing a documentary pointer from a filer's aliases can affect older grants at its address.
+            lookup_sql = resolver.org_input_sql(conn)
+            for row in conn.execute(f"SELECT * FROM ({lookup_sql}) q WHERE q.dba_name IS NOT NULL AND q.dba_name<>''"):
+                if nonspecific.reason(row["dba_name"]):
+                    names = (row["org_name"], row["dba_name"])
+                    location = row["us_address_line1"], row["city"], row["state"], row["zip"]
+                    add_identity(first, resolver, row["ein"], names, *location)
+                    add_identity(second, enhanced, row["ein"], names, *location)
         if checkpoint and json.loads(checkpoint[0])[0] in ("nonfuzzy_v1", "nonfuzzy_v2_filed_names"):
             policy_grants.update(r[0] for r in conn.execute(f"""SELECT grant_id FROM main.{resolver.RESOLVED_TABLE}
                 WHERE match_status IN ('conflicting_ein_match','possible_bad_ein_corrected')"""))
