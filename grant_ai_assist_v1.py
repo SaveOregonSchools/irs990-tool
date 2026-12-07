@@ -8663,6 +8663,35 @@ def _top_group_rows(conn: sqlite3.Connection, sql: str, params: Sequence[Any] = 
     return list(conn.execute(sql, params))
 
 
+def _final_match_statistics(conn: sqlite3.Connection):
+    # Evaluate the final-view joins once. Apply the confidence thresholds to the
+    # grouped scores so a joined payment does not recalculate its final confidence at each threshold.
+    rows = conn.execute(f"""
+        WITH cells AS (
+            SELECT COALESCE(final_match_source,'(missing)') AS source, final_confidence AS score,
+                   COUNT(*) AS n, COUNT(*) FILTER (
+                       WHERE final_resolved_ein IS NOT NULL AND TRIM(CAST(final_resolved_ein AS TEXT))<>''
+                   ) AS resolved_rows
+            FROM {FINAL_VIEW}
+            GROUP BY 1,2
+        ), by_source AS (
+            SELECT source AS bucket, SUM(n) AS n, SUM(resolved_rows) AS resolved_rows
+            FROM cells GROUP BY source ORDER BY n DESC, bucket DESC
+        ), by_confidence AS (
+            SELECT {_confidence_bucket_expr("score")} AS bucket, SUM(n) AS n
+            FROM cells GROUP BY bucket
+            ORDER BY CASE bucket
+                WHEN 'missing' THEN 0 WHEN '0' THEN 1 WHEN '0.01-0.49' THEN 2 WHEN '0.50-0.69' THEN 3
+                WHEN '0.70-0.84' THEN 4 WHEN '0.85-0.89' THEN 5 WHEN '0.90-0.919' THEN 6
+                WHEN '0.92-0.949' THEN 7 ELSE 8 END
+        )
+        SELECT 'source' AS dimension, bucket, n, resolved_rows FROM by_source
+        UNION ALL SELECT 'confidence', bucket, n, NULL FROM by_confidence
+    """).fetchall()
+    return ([row for row in rows if row["dimension"] == "source"],
+            [row for row in rows if row["dimension"] == "confidence"])
+
+
 def collect_stats(conn: sqlite3.Connection, top_n: int = 50, include_final_view: bool = True) -> List[Dict[str, Any]]:
     """Collect grant matching pipeline statistics.
 
@@ -9009,13 +9038,7 @@ def collect_stats(conn: sqlite3.Connection, top_n: int = 50, include_final_view:
 
     if include_final_view:
         if table_exists(conn, FINAL_VIEW):
-            final_resolved_cond = "final_resolved_ein IS NOT NULL AND TRIM(CAST(final_resolved_ein AS TEXT))<>''"
-            source_counts = _top_group_rows(conn, f"""
-                SELECT COALESCE(final_match_source,'(missing)') AS bucket, COUNT(*) AS n,
-                       COUNT(*) FILTER (WHERE {final_resolved_cond}) AS resolved_rows
-                FROM {FINAL_VIEW}
-                GROUP BY bucket
-                ORDER BY n DESC""")
+            source_counts, confidence_counts = _final_match_statistics(conn)
             final_total = sum(r["n"] for r in source_counts)
             final_resolved = sum(r["resolved_rows"] for r in source_counts)
             _add_stat(stats, "final_view", "total_rows", count=final_total, pct_of_grants=_pct(final_total, total_grants))
@@ -9023,16 +9046,7 @@ def collect_stats(conn: sqlite3.Connection, top_n: int = 50, include_final_view:
             _add_stat(stats, "final_view", "final_resolved_ein", "blank_unresolved", count=final_total - final_resolved, pct_of_grants=_pct(final_total - final_resolved, total_grants), pct_of_section=_pct(final_total - final_resolved, final_total))
             for r in source_counts:
                 _add_stat(stats, "final_view", "final_match_source", r["bucket"], count=r["n"], pct_of_grants=_pct(r["n"], total_grants), pct_of_section=_pct(r["n"], final_total))
-            bucket = _confidence_bucket_expr("final_confidence")
-            for r in _top_group_rows(conn, f"""
-                SELECT {bucket} AS bucket, COUNT(*) AS n
-                FROM {FINAL_VIEW}
-                GROUP BY bucket
-                ORDER BY CASE bucket
-                  WHEN 'missing' THEN 0 WHEN '0' THEN 1 WHEN '0.01-0.49' THEN 2 WHEN '0.50-0.69' THEN 3
-                  WHEN '0.70-0.84' THEN 4 WHEN '0.85-0.89' THEN 5 WHEN '0.90-0.919' THEN 6
-                  WHEN '0.92-0.949' THEN 7 ELSE 8 END
-            """):
+            for r in confidence_counts:
                 _add_stat(stats, "final_view", "final_confidence_bucket", r["bucket"], count=r["n"], pct_of_grants=_pct(r["n"], total_grants), pct_of_section=_pct(r["n"], final_total))
         else:
             _add_stat(stats, "final_view", "view_missing", FINAL_VIEW, notes="Run apply-decisions")

@@ -474,5 +474,41 @@ class AppPagesAndStatsTests(unittest.TestCase):
         self.assertEqual(got["final_match_source","(missing)"], (2,None))
 
 
+    def test_final_statistics_scan_the_join_once_and_preserve_confidence_boundaries(self):
+        stats = refresh_data_stats.grant_stats
+        with sqlite3.connect(":memory:") as conn:
+            conn.row_factory = sqlite3.Row
+            conn.executescript(f"""
+                CREATE TABLE payments(id INTEGER PRIMARY KEY, source TEXT, recipient TEXT, score REAL);
+                CREATE TABLE overrides(id INTEGER PRIMARY KEY, recipient TEXT, score REAL);
+                CREATE VIEW {stats.FINAL_VIEW} AS
+                    SELECT p.source AS final_match_source, COALESCE(o.recipient,p.recipient) AS final_resolved_ein,
+                           COALESCE(o.score,p.score) AS final_confidence
+                    FROM payments p LEFT JOIN overrides o ON o.id=p.id;
+            """)
+            self.assertEqual(stats._final_match_statistics(conn), ([],[]))
+            scores = [None,0,-0.01,0.49,0.50,0.69,0.70,0.84,0.85,0.89,0.90,0.919,0.92,0.949,0.95,1]
+            for index, score in enumerate(scores):
+                conn.execute("INSERT INTO payments VALUES (?,?,?,?)", (index,[None,"a","b"][index%3],
+                             ["","  ",None,"123456789"][index%4],score))
+            conn.execute("INSERT INTO overrides VALUES (16, '987654321', 0.92)")
+            conn.execute("INSERT INTO payments VALUES (16,'a','',0.1)")
+            captured = []
+            conn.set_trace_callback(captured.append)
+            sources, confidence = stats._final_match_statistics(conn)
+            conn.set_trace_callback(None)
+            self.assertEqual(len(captured),1)
+            plan = [row[3] for row in conn.execute("EXPLAIN QUERY PLAN "+captured[0])]
+            self.assertEqual(sum(step == "SCAN p" for step in plan), 1, plan)
+            expected_sources = list(conn.execute(f"""
+                SELECT COALESCE(final_match_source,'(missing)') AS bucket, count(*) AS n,
+                       count(*) FILTER (WHERE TRIM(CAST(final_resolved_ein AS TEXT))<>'') AS resolved_rows
+                FROM {stats.FINAL_VIEW} GROUP BY bucket ORDER BY n DESC,bucket DESC"""))
+            self.assertEqual([(r["bucket"],r["n"],r["resolved_rows"]) for r in sources],list(map(tuple,expected_sources)))
+            self.assertEqual([(r["bucket"],r["n"]) for r in confidence],[
+                ("missing",1),("0",1),("0.01-0.49",2),("0.50-0.69",2),("0.70-0.84",2),
+                ("0.85-0.89",2),("0.90-0.919",2),("0.92-0.949",3),("0.95-1.00",2)])
+
+
 if __name__ == "__main__":
     unittest.main()
