@@ -139,7 +139,7 @@ def commands(a):
                "--min-total-amount", str(a.ai_min_total_amount), "--replace-report"]
     yield "archive", archive + (["--prior-review-audit", str(a.prior_review_audit)] if a.prior_review_audit else [])
     review_command = None
-    if getattr(a, "filed_recipient_reviews", None) or contains_filed_reviews(a.prior_db) or contains_filed_reviews(a.db):
+    if (root and Path(root).is_dir()) or getattr(a, "filed_recipient_reviews", None) or contains_filed_reviews(a.prior_db) or contains_filed_reviews(a.db):
         review_command = [sys.executable, str(ROOT / "stage_grant_update.py"), "review-filed-recipients", *db_args,
                           "--prior-db", str(a.prior_db), "--prior-work-db", str(a.prior_work_db),
                           "--min-free-gib", str(a.min_free_gib), "--execute"]
@@ -406,7 +406,8 @@ def reconcile_filed_reviews(a):
                 activity = {}
                 carried, pending = filed_reviews.carry_and_refresh(conn, xml_root, prior_context, activity=activity)
             installed = filed_reviews.install(conn, records, xml_root) if records else 0
-            if carried or installed:
+            campus_changes = filed_reviews.campus.refresh(conn, lambda: check_space(paths, a.min_free_gib), xml_root=xml_root)
+            if carried or installed or campus_changes:
                 conn.execute(f"DROP VIEW IF EXISTS {ai.FINAL_VIEW}")
                 ai._create_final_view(conn)
                 filed_reviews.verify_materialized(conn)
@@ -421,6 +422,7 @@ def reconcile_filed_reviews(a):
             raise
     print(f"Installed {installed:,} documentary decisions and rebound {activity.get('rebound', 0):,}. "
           f"Reopened original filings to reconfirm {activity.get('reconfirmed', 0):,}. "
+          f"Updated {campus_changes:,} campus grant comparisons. "
           f"{pending:,} require fresh evidence.", flush=True)
     return installed, pending
 
