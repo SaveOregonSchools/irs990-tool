@@ -235,6 +235,45 @@ def test_staged_reconciliation_matches_full_rebuild_and_preserves_unchanged_time
     assert _visible_layer(prior_main)[0][0][1] == "SIG_OLD"
 
 
+@pytest.mark.parametrize("model", [
+    "rule:reported_ein_identity_lookup", "rule:reported_ein_address_location",
+    "rule:reported_ein_from_filing_unverified",
+])
+def test_filed_correction_takes_precedence_per_payment(tmp_path, monkeypatch, model):
+    path = tmp_path / "stage.db"
+    _build_main(path)
+    monkeypatch.setattr(grant_ai, "SIG_GRANT_TABLE", "main.placements")
+    with sqlite3.connect(path) as conn:
+        conn.executescript("""
+            DELETE FROM grant_recipient_resolved;
+            DELETE FROM grant_recipient_ai_applied;
+            ALTER TABLE grant_recipient_resolved ADD COLUMN match_method TEXT;
+            ALTER TABLE grant_recipient_resolved ADD COLUMN match_status TEXT;
+            ALTER TABLE grant_recipient_resolved ADD COLUMN recipient_reported_ein TEXT;
+            CREATE TABLE placements(grant_id INTEGER PRIMARY KEY,signature_hash TEXT);
+        """)
+        conn.execute("UPDATE grant_recipient_ai_decision SET model=?", (model,))
+        methods = ("filed_identity_corrected", "filed_schedule_corrected", "filed_counterparty_identified",
+                   "name_address_match", "filed_identity_reported", "filed_identity_corrected")
+        for gid, method in enumerate(methods, 1):
+            resolved = "111111111" if gid == 6 else "222222222"
+            conn.execute("INSERT INTO grant_recipient_resolved VALUES (?,?,?,?,?,?,?)",
+                         (gid, resolved, "Named recipient", .99, method, "name_address_high_confidence", "111111111"))
+            conn.execute("INSERT INTO placements VALUES (?, 'SIG_CURRENT')", (gid,))
+            conn.execute("INSERT INTO grant_recipient_ai_applied VALUES (?, 'SIG_CURRENT','111111111','Reported',"
+                         ".97,'KEEP_REPORTED_EIN',?,'prior time')", (gid, model))
+        source, params = grant_ai._applied_source_sql(None, conn=conn)
+        assert {row[0] for row in conn.execute(source, params)} == {4, 5, 6}
+        assert grant_ai.remove_superseded_reported_shortcuts(conn) == 3
+        assert grant_ai.remove_superseded_reported_shortcuts(conn) == 0
+        assert list(conn.execute("SELECT grant_id,applied_at FROM grant_recipient_ai_applied ORDER BY grant_id")) == [
+            (4, "prior time"), (5, "prior time"), (6, "prior time")]
+        assert conn.execute("SELECT model FROM grant_recipient_ai_decision").fetchone() == (model,)
+        for reviewed_model in ("archived-review-model", "rule:candidate_evidence"):
+            conn.execute("UPDATE grant_recipient_ai_decision SET model=?", (reviewed_model,))
+            assert {row[0] for row in conn.execute(source, params)} == set(range(1, 7))
+
+
 def test_apply_full_refresh_refuses_typo_without_creating_work_db(tmp_path):
     main = tmp_path / "main.db"
     missing_work = tmp_path / "grant-work-typo.db"
