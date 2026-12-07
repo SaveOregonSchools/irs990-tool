@@ -4,6 +4,7 @@ from contextlib import closing
 import hashlib
 import json
 import re
+import time
 
 from grant_candidate_reuse import LookupChanges, add_identity, add_to_digest
 import grant_ai_assist_v1 as enhanced
@@ -11,6 +12,7 @@ import grant_review_evidence as evidence
 import grant_filed_payees
 import grant_identity_conflicts as conflicts
 import grant_filing_disclosures as disclosures
+from grant_evidence_rechecks import DiscoveredGrantChecks, apply_evidence
 import resolve_grant_recipients as resolver
 
 
@@ -31,8 +33,12 @@ def identities_sql(conn, legacy_names=False, *, with_facts=True):
     return resolver.org_input_sql(conn, legacy=legacy_names, include_facts=with_facts and not legacy_names) + " ORDER BY r.filing_id"
 
 
+def has_grant_facts(conn):
+    return any(r[1] == "ircsection_desc" for r in conn.execute("PRAGMA table_info(grants)"))
+
+
 def grant_inputs(conn, *, with_facts=True):
-    present = with_facts and any(r[1]=="ircsection_desc" for r in conn.execute("PRAGMA table_info(grants)"))
+    present = with_facts and has_grant_facts(conn)
     return resolver.grant_sql(False,None,None,filed_context=present)[0]
 
 
@@ -165,16 +171,7 @@ def update_from(conn, args, discoveries=None):
             if discoveries is not None and discoveries.root is None:
                 from backfill_grant_filer_identities import capture_comparisons
                 capture_comparisons(conn, source=prior)
-            while True:
-                if discoveries is not None:
-                    conn.execute("SAVEPOINT tentative_matches")
-                if not _update_locked(conn, prior, args, discoveries):
-                    break
-                # Keep the original staged outputs certified while expanding the evidence.
-                # The next pass compares every newly affected input to the same prior release.
-                conn.execute("ROLLBACK TO tentative_matches")
-                conn.execute("RELEASE tentative_matches")
-                discoveries.apply()
+            _update_locked(conn, prior, args, discoveries)
         except BaseException:
             conn.rollback()
             raise
@@ -281,6 +278,28 @@ def _update_locked(conn, prior, args, discoveries=None):
                                                        "WHERE signature_hash=? AND ein=?", pair))
     index = None
     empty_index = resolver.OrgIndex(enable_fuzzy=False)
+    # These sparse bitsets count each grant once across evidence rounds,
+    # including older payments first affected by a newly verified alias.
+    scored_blocks = {}
+    def mark_scored(gid):
+        block, offset = divmod(gid, 1024)
+        mask = 1 << offset
+        previous = scored_blocks.get(block, 0)
+        scored_blocks[block] = previous | mask
+        return not (previous & mask)
+
+    def match(row):
+        nonlocal index
+        reason = current_payees.get(row["grant_id"])
+        if reason:
+            return resolver.resolve_with_options(row, empty_index, args, filed_reason=reason)
+        if index is None:
+            index = resolver.build_org_index(conn, enable_fuzzy=False)
+        result = resolver.resolve_with_options(row, index, args)
+        if discoveries is not None:
+            discoveries.observe(row, result, index)
+        return result
+
     batch = []
     kept = rescored = removed = 0
     for old, new in paired_rows(prior, conn, previous_grants, "grant_id", old_grants, new_grants, new_sql=current_grants):
@@ -292,16 +311,9 @@ def _update_locked(conn, prior, args, discoveries=None):
               or (comparison_eins and resolver.digits9(new["recipient_ein"]) in comparison_eins
                   and resolver.comparison_key(new) in altered_comparisons)
               or (new["grant_id"] in fact_sensitive and grant_hits(fact_changes, new))):
-            filed_reason = current_payees.get(new["grant_id"])
-            if filed_reason:
-                result = resolver.resolve_with_options(new, empty_index, args, filed_reason=filed_reason)
-            else:
-                if index is None:
-                    index = resolver.build_org_index(conn, enable_fuzzy=False)
-                result = resolver.resolve_with_options(new, index, args)
-                if discoveries is not None:
-                    discoveries.observe(new, result, index)
-            batch.append(result)
+            batch.append(match(new))
+            if discoveries is not None:
+                mark_scored(new["grant_id"])
             rescored += 1
             if len(batch) >= args.batch_size:
                 resolver.insert_batch(conn, batch, upsert=True, commit=False)
@@ -310,12 +322,50 @@ def _update_locked(conn, prior, args, discoveries=None):
             kept += 1
     if old_grants.hexdigest() != checkpoint["grants"]:
         raise ValueError("Prior grants have changed since certification.")
-    if discoveries is not None and (discoveries.leads or discoveries.donors):
-        return True
     if batch:
         resolver.insert_batch(conn, batch, upsert=True, commit=False)
+        batch.clear()
+    # The writer lock holds every raw grant and the prior release fixed. Only
+    # the original-return evidence below can change between discovery rounds.
+    checks = DiscoveredGrantChecks(discoveries.check_space) if discoveries is not None else None
+    changed_profiles = False
+    additional_writes = 0
+    while discoveries is not None and (discoveries.leads or discoveries.donors):
+        started = time.monotonic()
+        delta = apply_evidence(conn, discoveries)
+        if delta.changed_profiles:
+            changed_profiles = True
+            index = None  # Release the old population before allocating its replacement.
+            index = resolver.build_org_index(conn, enable_fuzzy=False)
+        else:
+            if not delta.comparisons and not delta.donors:
+                continue
+            if delta.comparisons:
+                index.comparisons = conflicts.read_comparisons(conn)
+            if delta.donors:
+                index.disclosure_names = disclosures.reader(conn, resolver.normalize_name)
+        count = 0
+        before = conn.total_changes
+        for row in checks.rows(conn, index, delta, filed_context=has_grant_facts(conn)):
+            batch.append(match(row))
+            if mark_scored(row["grant_id"]):
+                kept -= 1
+                rescored += 1
+            count += 1
+            if len(batch) >= args.batch_size:
+                discoveries.check_space()
+                resolver.insert_batch(conn, batch, upsert=True, commit=False, only_changed=True)
+                batch.clear()
+        if batch:
+            resolver.insert_batch(conn, batch, upsert=True, commit=False, only_changed=True)
+            batch.clear()
+        written = conn.total_changes - before
+        additional_writes += written
+        print(f"Filed-evidence recheck: examined={count:,}, changed={written:,}, "
+              f"seconds={time.monotonic()-started:.2f}", flush=True)
     held = enforce_first_pass_exclusions(conn)
-    if removed or rescored or held:
+    if removed or rescored or held or additional_writes:
         resolver.rotate_risk_source_revision(conn)
-    save_checkpoint(conn, args, new_identity.hexdigest(), new_grants.hexdigest())
+    identity_hash = fingerprint(conn, identities_sql(conn)) if changed_profiles else new_identity.hexdigest()
+    save_checkpoint(conn, args, identity_hash, new_grants.hexdigest())
     print(f"First-pass grants: retained={kept:,}, resolved={rescored:,}, removed={removed:,}", flush=True)

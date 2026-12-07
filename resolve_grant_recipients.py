@@ -61,6 +61,7 @@ from collections import defaultdict, Counter
 from dataclasses import dataclass
 from difflib import SequenceMatcher
 from pathlib import Path
+from functools import lru_cache
 from typing import Dict, Iterable, Iterator, List, Optional, Sequence, Tuple
 
 from risk_source_identity import rotate_risk_source_revision
@@ -182,6 +183,7 @@ def join_name(line1: Optional[str], line2: Optional[str] = None) -> str:
     return clean_text(f"{a} {b}" if b else a)
 
 
+@lru_cache(maxsize=32768)
 def normalize_name(value: Optional[str]) -> str:
     s = (value or "").upper()
     s = s.replace("&", " AND ")
@@ -194,6 +196,7 @@ def normalize_name(value: Optional[str]) -> str:
     return " ".join(tokens)
 
 
+@lru_cache(maxsize=32768)
 def normalize_address(value: Optional[str]) -> str:
     s = (value or "").upper()
     s = re.sub(r"[^A-Z0-9]+", " ", s)
@@ -201,6 +204,7 @@ def normalize_address(value: Optional[str]) -> str:
     return " ".join(tokens)
 
 
+@lru_cache(maxsize=65536)
 def ratio(a: str, b: str) -> float:
     if not a or not b:
         return 0.0
@@ -783,7 +787,8 @@ def full_refresh_table(conn: sqlite3.Connection, defer_indexes: bool = True) -> 
     create_resolved_table(conn, create_indexes=not defer_indexes)
 
 
-def insert_batch(conn: sqlite3.Connection, batch: Sequence[MatchResult], *, upsert: bool, commit: bool = True) -> None:
+def insert_batch(conn: sqlite3.Connection, batch: Sequence[MatchResult], *, upsert: bool, commit: bool = True,
+                 only_changed: bool = False) -> None:
     placeholders = ",".join("?" for _ in FIELDNAMES)
     cols = ",".join(FIELDNAMES)
     if upsert:
@@ -792,6 +797,13 @@ def insert_batch(conn: sqlite3.Connection, batch: Sequence[MatchResult], *, upse
         INSERT INTO {RESOLVED_TABLE} ({cols}) VALUES ({placeholders})
         ON CONFLICT(grant_id) DO UPDATE SET {updates}
         """
+        if only_changed:
+            # NULL-safe comparison keeps timestamps and indexes intact for
+            # payees rechecked conservatively against a newly documented party.
+            fields = [name for name in FIELDNAMES if name not in ("grant_id", "processed_at")]
+            current = ",".join(fields)
+            incoming = ",".join("excluded." + name for name in fields)
+            sql += f" WHERE ({current}) IS NOT ({incoming})"
     else:
         # Full-refresh loads an empty table, so plain INSERT is faster than UPSERT.
         sql = f"INSERT INTO {RESOLVED_TABLE} ({cols}) VALUES ({placeholders})"
