@@ -136,6 +136,8 @@ For an offline check, omit `--check-remote`. The provider check requests metadat
 
 The ledger records check attempts and failures, the full index SHA-256, its first verified time, provider validators, object IDs, batch membership and corrections between successive observations. Coverage distinguishes loaded filings, loaded metadata conflicts, files found on disk, historical inventory records, unlocated objects and forms outside the loader's scope. The initial observation establishes a comparison point. Previously loaded object IDs still count when a ZIP was discarded or an index batch label differs from the extraction directory. Investigate a changed or removed member before altering an existing filing. The report's `archive_downloads` and `index_transfer_bytes` show what the check transferred.
 
+When a grant's filed tax class, donor schedule or independently identified counterparty corrects the donor-supplied EIN, a generic reported-EIN lookup cannot override that correction. This applies to each payment separately even when several payments share a signature. Full and incremental decision application enforce the same precedence. On a completed staging pair, `refresh-recipient-references` removes superseded derived links while retaining the original decision packets.
+
 ## Stage new IRS monthly batches
 
 The monthly batch checker compares the actual ZIP directory with the annual index and rechecks the published returns, XML inventory and local filenames. Supply roots covering the existing extracted XML and archive collections. A fully covered batch requires zero archive requests. For a new batch the checker can inspect the ZIP central directory using bounded HTTP range requests. An unexpected member or unmapped batch label goes to review.

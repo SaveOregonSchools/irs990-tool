@@ -172,6 +172,7 @@ from grant_ai_batch_worker import packet_input_sha256
 import grant_review_evidence as review_evidence
 import grant_recipient_source_reviews as filed_reviews
 import grant_filed_payees
+import grant_identity_conflicts as filed_identity
 import grant_nonspecific_recipients as nonspecific
 from grant_filer_names import org_input_sql
 from risk_source_identity import rotate_risk_source_revision
@@ -8321,12 +8322,44 @@ def _drop_stale_applied_staging(conn: sqlite3.Connection) -> None:
     conn.commit()
 
 
+def _filed_correction_conflict(grant: str, shortcut: str) -> str:
+    """A generic keep-reported-EIN shortcut cannot reverse this payment's filed correction."""
+    return f"""({shortcut}.model IN ('rule:reported_ein_identity_lookup',
+            'rule:reported_ein_address_location','rule:reported_ein_from_filing_unverified')
+        AND {grant}.match_method IN ('{filed_identity.CORRECTED}','{filed_identity.SCHEDULE_CORRECTED}',
+                                    '{filed_identity.OTHER_NAMED}')
+        AND {grant}.match_status='name_address_high_confidence'
+        AND {grant}.resolved_ein<>'' AND {grant}.recipient_reported_ein<>''
+        AND {grant}.resolved_ein<>{grant}.recipient_reported_ein
+        AND {shortcut}.selected_ein={grant}.recipient_reported_ein)"""
+
+
+_FILED_CORRECTION_COLUMNS = {'match_method', 'match_status', 'recipient_reported_ein', 'resolved_ein'}
+
+
+def remove_superseded_reported_shortcuts(conn: sqlite3.Connection) -> int:
+    """Repair derived per-grant applications while preserving the source decision packet."""
+    if not _FILED_CORRECTION_COLUMNS.issubset(_table_columns(conn, RESOLVED_TABLE)):
+        return 0
+    if not {'grant_id', 'selected_ein', 'model'}.issubset(_table_columns(conn, APPLIED_TABLE)):
+        return 0
+    # The full positive-method predicate also selects the existing partial index on the resolver.
+    rows = conn.execute(f"""DELETE FROM main.{APPLIED_TABLE} WHERE grant_id IN (
+        SELECT r.grant_id FROM main.{RESOLVED_TABLE} r CROSS JOIN main.{APPLIED_TABLE} a
+          ON a.grant_id=r.grant_id WHERE r.match_method IN {filed_identity.FILED_METHODS_SQL}
+          AND {_filed_correction_conflict('r','a')})""")
+    return rows.rowcount
+
+
 def _applied_source_sql(min_confidence: Optional[float], *, conn=None) -> Tuple[str, List[Any]]:
     where = "WHERE d.auto_accept=1 AND d.validation_status='ok' AND d.selected_ein IS NOT NULL AND d.selected_ein <> ''"
-    if conn is not None and any(r[1] == "match_method" for r in conn.execute("PRAGMA main.table_info(grant_recipient_resolved)")):
-        where += """ AND (d.model NOT LIKE 'rule:%' OR NOT EXISTS (
-            SELECT 1 FROM main.grant_recipient_resolved r WHERE r.grant_id=sg.grant_id
-            AND r.match_method='filed_identity_conflict'))"""
+    columns = _table_columns(conn, RESOLVED_TABLE) if conn is not None else set()
+    if "match_method" in columns:
+        blocked = "r.match_method='filed_identity_conflict'"
+        if _FILED_CORRECTION_COLUMNS.issubset(columns):
+            blocked += f" OR {_filed_correction_conflict('r', 'd')}"
+        where += f""" AND (d.model NOT LIKE 'rule:%' OR NOT EXISTS (
+            SELECT 1 FROM main.{RESOLVED_TABLE} r WHERE r.grant_id=sg.grant_id AND ({blocked})))"""
     params: List[Any] = []
     if min_confidence is not None:
         where += " AND d.confidence >= ?"

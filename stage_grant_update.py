@@ -331,7 +331,7 @@ def lock_staging_pair(stack, a):
 
 
 def refresh_recipient_references(a):
-    """Recheck attachment and group labels on a completed staging pair without rebuilding either matcher."""
+    """Recheck recipient references and filed corrections on a completed staging pair."""
     validate_pair(a)
     if not math.isfinite(a.min_free_gib) or a.min_free_gib < 0:
         raise ValueError("Invalid free-space reserve.")
@@ -348,6 +348,7 @@ def refresh_recipient_references(a):
                 return row[0]
             before = view()
             original_changes = conn.total_changes
+            removed = ai.remove_superseded_reported_shortcuts(conn)
             conn.execute(f"DROP VIEW {ai.FINAL_VIEW}")
             ai._create_final_view(conn)
             changed = before != view() or conn.total_changes != original_changes
@@ -359,7 +360,8 @@ def refresh_recipient_references(a):
             else:
                 conn.rollback()
             count = conn.execute(f"SELECT count(*) FROM {nonspecific.TABLE}").fetchone()[0] if nonspecific.exists(conn) else 0
-            print(f"Verified {count:,} distinct nonspecific recipient labels. Staging changed: {changed}.", flush=True)
+            print(f"Verified {count:,} distinct nonspecific recipient labels. Removed {removed:,} superseded "
+                  f"per-grant shortcuts. Staging changed: {changed}.", flush=True)
             return changed
         except BaseException:
             conn.rollback()
