@@ -136,6 +136,29 @@ def test_candidate_reuse_rejects_stale_evidence_before_touching_target(tmp_path)
         assert not conn.execute("SELECT 1 FROM sqlite_schema WHERE name='grant_recipient_ai_candidate'").fetchone()
 
 
+def test_candidate_text_keeps_unicode_whitespace_and_non_whitespace_distinct():
+    assert ai.clean_text("\t Fonds\u00a0 \u2003de\r\nMontréal \u2029") == "Fonds de Montréal"
+    assert ai.clean_text("A\u200bB") == "A\u200bB"
+    assert ai.clean_text(None) == ai.clean_text(0) == ""
+    assert ai.clean_text(42) == "42"
+
+
+def test_candidate_receipt_bytes_match_existing_releases():
+    rows = [
+        ("SIG_é", "balanced", 2),
+        (None, "St. Mary's\n基金", 0.0, -0.0, ("OR", "97\t301")),
+    ]
+    original = hashlib.sha256()
+    optimized = hashlib.sha256()
+    for row in rows:
+        serialized = json.dumps(row, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+        original.update(serialized.encode("utf-8") + b"\n")
+        reuse.add_to_digest(optimized, row)
+    assert optimized.digest() == original.digest()
+    with pytest.raises(ValueError):
+        reuse.add_to_digest(optimized, [float("nan")])
+
+
 def test_file_sorted_identity_profiles_preserve_the_original_certificate(tmp_path):
     main, work = workspace(tmp_path / "unicode")
     with closing(ai.connect(str(main))) as conn:
@@ -1025,3 +1048,38 @@ def test_low_disk_refuses_before_staging(tmp_path, monkeypatch):
     monkeypatch.setattr(stage.shutil, "disk_usage", lambda path: SimpleNamespace(free=202*stage.GIB))
     with pytest.raises(RuntimeError, match="200 GiB"):
         stage.check_space([tmp_path], 200)
+
+
+def test_disk_reserve_stops_nested_staging_worker(tmp_path, monkeypatch):
+    import sys
+    import time
+
+    helper = tmp_path / "worker.py"
+    helper.write_text("""from pathlib import Path
+import subprocess,sys,time
+root = Path(__file__).parent
+if 'nested' in sys.argv:
+    subprocess.run([sys.executable, __file__], check=True)
+else:
+    for i in range(100):
+        if (root/'stop').exists():
+            break
+        with (root/'heartbeat').open('ab') as data:
+            data.write(b'x')
+        time.sleep(.1)
+""", encoding="utf-8")
+    heartbeat = tmp_path / "heartbeat"
+
+    def reached_reserve(paths, reserve):
+        if heartbeat.is_file():
+            raise RuntimeError("fixture reached its disk reserve")
+
+    monkeypatch.setattr(stage, "check_space", reached_reserve)
+    try:
+        with (tmp_path / "stage.log").open("w") as log, pytest.raises(RuntimeError, match="fixture reached"):
+            stage.run_step([sys.executable, str(helper), "nested"], log, [tmp_path], 200)
+        size = heartbeat.stat().st_size
+        time.sleep(.45)
+        assert size and heartbeat.stat().st_size == size
+    finally:
+        (tmp_path / "stop").touch()

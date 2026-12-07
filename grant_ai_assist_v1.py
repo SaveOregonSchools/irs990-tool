@@ -490,7 +490,7 @@ def zip5(value: Optional[str]) -> str:
 
 
 def clean_text(value: Optional[Any]) -> str:
-    return re.sub(r"\s+", " ", str(value or "").strip())
+    return " ".join(str(value or "").split())
 
 
 # Recipient labels that usually do not identify one organization.  These rows
@@ -2137,21 +2137,22 @@ def score_identity(sig: sqlite3.Row, row: sqlite3.Row) -> CandidateChoice:
         reasons.append("state_match")
     # Prefer returns slightly over BMF, but not enough to swamp evidence.
     source_rank = int(row["source_rank"] or 99)
+    source = clean_text(row["source"])
     score += max(0, 12 - source_rank / 4)
-    if clean_text(row["source"]).startswith("returns"):
+    if source.startswith("returns"):
         reasons.append("seen_in_990_returns")
-    elif clean_text(row["source"]).startswith("bmf"):
+    elif source.startswith("bmf"):
         reasons.append("seen_in_irs_eo_bmf")
     return CandidateChoice(
         identity_id=int(row["identity_id"]),
         ein=ein,
         candidate_name=clean_text(row["display_name"] or row["legal_name"]),
-        source=clean_text(row["source"]),
+        source=source,
         source_rank=source_rank,
         street=clean_text(row["street"]),
-        city=clean_text(row["city"]),
-        state=clean_text(row["state"]),
-        zip5=clean_text(row["zip5"]),
+        city=cand_city,
+        state=cand_state,
+        zip5=cand_zip,
         name_score=round(nscore, 4),
         address_score=round(ascore, 4),
         zip_match=zip_match,

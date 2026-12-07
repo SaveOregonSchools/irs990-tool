@@ -80,10 +80,11 @@ CANDIDATE_COLUMNS = ("signature_hash", "candidate_id", "candidate_rank", "identi
                      "name_score", "address_score", "zip_match", "city_state_match", "state_match",
                      "exact_name", "exact_address", "reported_ein_match", "candidate_score", "candidate_reason")
 RECEIPTS = "grant_work.grant_candidate_reuse_receipt"
+_RECEIPT_ENCODER = json.JSONEncoder(ensure_ascii=False, separators=(",", ":"), allow_nan=False)
 
 
 def add_to_digest(digest, values):
-    digest.update(json.dumps(values, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8"))
+    digest.update(_RECEIPT_ENCODER.encode(values).encode("utf-8"))
     digest.update(b"\n")
 
 
@@ -175,16 +176,17 @@ def candidate_digest(conn):
     digest = hashlib.sha256()
     # A balanced positive result also certifies that fast found nothing.
     # Bind that fact per signature; totals alone cannot prove which rows had it.
-    for row in conn.execute("""
-        SELECT signature_hash, candidate_generation_phase, candidate_count
-        FROM grant_work.grant_recipient_signature ORDER BY signature_hash
-    """):
-        add_to_digest(digest, tuple(row))
-    for row in conn.execute(f"""
-        SELECT {', '.join(CANDIDATE_COLUMNS)} FROM grant_work.grant_recipient_ai_candidate
-        ORDER BY signature_hash, candidate_rank, candidate_id
-    """):
-        add_to_digest(digest, tuple(row))
+    queries = (
+        "SELECT signature_hash, candidate_generation_phase, candidate_count "
+        "FROM grant_work.grant_recipient_signature ORDER BY signature_hash",
+        f"SELECT {', '.join(CANDIDATE_COLUMNS)} FROM grant_work.grant_recipient_ai_candidate "
+        "ORDER BY signature_hash, candidate_rank, candidate_id",
+    )
+    for sql in queries:
+        cursor = conn.execute(sql)
+        cursor.row_factory = None
+        for row in cursor:
+            add_to_digest(digest, row)
     return digest.hexdigest()
 
 
