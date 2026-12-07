@@ -25,6 +25,7 @@ from typing import Any, Dict, Iterable, Iterator, List, Mapping, Optional, Seque
 from urllib.parse import quote
 
 import grant_recipient_source_reviews as filed_reviews
+import grant_nonspecific_recipients as nonspecific
 
 from risk_source_identity import (
     PortableSourceStamp,
@@ -621,6 +622,13 @@ def _enhanced_row_artifact_problem(row: sqlite3.Row) -> str:
         expected_confidence = row["__applied_confidence"]
         expected_source = _model_derived_enhanced_source(model)
 
+    if "__label_reason" in row.keys() and row["__label_reason"] is not None:
+        reason = nonspecific.reason(row["__base_recipient_reported_name"], row["__base_grantor_name"])
+        if reason != row["__label_reason"]:
+            return "invalid_filed_recipient_label"
+        reported = nonspecific.supplied_ein(row["__base_recipient_reported_ein"], row["__base_grantor_ein"])
+        if not reported or reported != expected_ein:
+            expected_ein, expected_name, expected_confidence, expected_source = "", "", 0.0, reason
     if "__filed_grant_id" in row.keys() and row["__filed_grant_id"] is not None:
         current = (
             row["__filed_state"] == "current"
@@ -648,7 +656,7 @@ def _enhanced_row_artifact_problem(row: sqlite3.Row) -> str:
     return ""
 
 
-def _enhanced_artifact_projection(enhanced_alias: str = "enhanced", *, reviewed: bool = False) -> str:
+def _enhanced_artifact_projection(enhanced_alias: str = "enhanced", *, reviewed: bool = False, references: bool = False) -> str:
     base_columns = (
         "grant_id", "filing_id", "recipient_reported_ein", "recipient_reported_name",
         "cash_amount", "noncash_amount", "total_amount", "purpose", "match_status",
@@ -681,6 +689,8 @@ def _enhanced_artifact_projection(enhanced_alias: str = "enhanced", *, reviewed:
         pieces.extend(f"filed.{column} AS __filed_{column}" for column in (
             "grant_id", "state", "disposition", "selected_ein", "selected_name", "reported_ein",
             "base_ein", "base_status", "applied_ein", "applied_model"))
+    if references:
+        pieces.extend(("recipient_label.reason AS __label_reason", "base.grantor_ein AS __base_grantor_ein", "base.grantor_name AS __base_grantor_name"))
     pieces.append(f"{enhanced_alias}.*")
     return ", ".join(pieces)
 
@@ -952,8 +962,13 @@ def validate_full_source(
     reviewed = filed_reviews.exists(conn)
     if reviewed:
         filed_reviews.verify_materialized(conn)
-    final = filed_reviews.final_values_sql("base", "applied", reviewed)
+    references = nonspecific.exists(conn)
+    if references:
+        nonspecific.verify_catalog(conn)
+    final = filed_reviews.final_values_sql("base", "applied", reviewed, references=references)
     review_join = filed_reviews.review_join("base") if reviewed else ""
+    if references:
+        review_join += nonspecific.join("base")
     enhanced_artifact_problem = conn.execute(
         f"""SELECT enhanced.grant_id
             FROM {ENHANCED_GRANT_VIEW} AS enhanced
@@ -1377,7 +1392,10 @@ class NetworkBuilder:
     def grant_edges(self) -> Iterator[Tuple[Any, ...]]:
         enhanced = _object_exists(self.source, ENHANCED_GRANT_VIEW)
         reviewed = enhanced and filed_reviews.exists(self.source)
+        references = enhanced and nonspecific.exists(self.source)
         review_join = filed_reviews.review_join("base") if reviewed else ""
+        if references:
+            review_join += nonspecific.join("base")
         table = ENHANCED_GRANT_VIEW if enhanced else DETERMINISTIC_GRANT_TABLE
         if not _object_exists(self.source, table):
             self._record_status("grants", table, False, "Run resolve_grant_recipients.py first")
@@ -1442,7 +1460,7 @@ class NetworkBuilder:
                 # production. Drive through the indexed raw-grant table, then use
                 # its row ID to reach the resolver row; this keeps one-EIN and
                 # incremental builds from scanning ~24 million resolution rows.
-                projection = _enhanced_artifact_projection("rr", reviewed=reviewed) if enhanced else "rr.*"
+                projection = _enhanced_artifact_projection("rr", reviewed=reviewed, references=references) if enhanced else "rr.*"
                 artifact_joins = (
                     f"LEFT JOIN {DETERMINISTIC_GRANT_TABLE} AS base ON base.grant_id=rr.grant_id "
                     f"LEFT JOIN {APPLIED_GRANT_TABLE} AS applied ON applied.grant_id=base.grant_id"
@@ -1461,7 +1479,7 @@ class NetworkBuilder:
                 placeholders = ",".join("?" for _ in ids)
                 if enhanced:
                     sql = f"""
-                      SELECT {_enhanced_artifact_projection('rr', reviewed=reviewed)}
+                      SELECT {_enhanced_artifact_projection('rr', reviewed=reviewed, references=references)}
                       FROM {table} AS rr
                       LEFT JOIN {DETERMINISTIC_GRANT_TABLE} AS base
                         ON base.grant_id=rr.grant_id
