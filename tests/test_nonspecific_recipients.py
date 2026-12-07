@@ -144,3 +144,10 @@ def test_repair_of_existing_staged_view_is_idempotent_and_protects_prior(tmp_pat
         assert read_risk_source_identity(db,required=True).revision_id == revision
     with pytest.raises((ValueError,RuntimeError)):
         stage.refresh_recipient_references(SimpleNamespace(**dict(vars(settings),db=prior)))
+    command = ["refresh-recipient-references", "--db",str(target),"--work-db",str(work),"--prior-db",str(prior),
+               "--prior-work-db",str(prior_work),"--min-free-gib","0","--execute"]
+    with closing(sqlite3.connect(str(work)+".grant-update-lock")) as busy:
+        busy.execute("BEGIN EXCLUSIVE")
+        with pytest.raises(sqlite3.OperationalError, match="locked"):
+            stage.main(command)
+    assert stage.main(command) == 0
