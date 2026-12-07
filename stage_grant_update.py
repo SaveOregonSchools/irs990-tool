@@ -7,6 +7,7 @@ import math
 import os
 from pathlib import Path
 import shutil
+import signal
 import sqlite3
 import subprocess
 import sys
@@ -198,8 +199,37 @@ def input_hashes(a):
     return {str(path): file_digest(path) for path in files}
 
 
+def stop_worker_tree(child):
+    """Stop this staging step and its descendants when the reserve or operator interrupts it."""
+    if child.poll() is not None:
+        return
+    if os.name == "nt":
+        # A virtualenv launcher can exit while a nested Python worker keeps writing.
+        taskkill = Path(os.environ["SystemRoot"]) / "System32" / "taskkill.exe"
+        try:
+            stopped = subprocess.run([str(taskkill), "/PID", str(child.pid), "/T", "/F"],
+                                     capture_output=True, text=True, errors="replace")
+            if stopped.returncode and child.poll() is None:
+                raise OSError((stopped.stderr or stopped.stdout).strip())
+        except OSError as exc:
+            if child.poll() is None:
+                child.terminate()
+                child.wait()
+            raise RuntimeError(f"Windows could not verify that all workers for staging PID {child.pid} stopped.") from exc
+    else:
+        # Keep the group leader unreaped until the final signal to its private group.
+        try:
+            os.killpg(child.pid, signal.SIGTERM)
+            time.sleep(0.25)
+            os.killpg(child.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+    child.wait()
+
+
 def run_step(command, log, paths, reserve):
-    with subprocess.Popen(command, stdout=log, stderr=subprocess.STDOUT, cwd=ROOT) as child:
+    with subprocess.Popen(command, stdout=log, stderr=subprocess.STDOUT, cwd=ROOT,
+                          start_new_session=os.name == "posix") as child:
         try:
             while True:
                 try:
@@ -208,8 +238,7 @@ def run_step(command, log, paths, reserve):
                 except subprocess.TimeoutExpired:
                     check_space(paths, reserve)
         except BaseException:
-            child.terminate()
-            child.wait()
+            stop_worker_tree(child)
             raise
         if status:
             raise RuntimeError(f"{Path(command[1]).name} exited with status {status}. See {log.name}.")

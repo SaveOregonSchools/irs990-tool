@@ -1025,3 +1025,38 @@ def test_low_disk_refuses_before_staging(tmp_path, monkeypatch):
     monkeypatch.setattr(stage.shutil, "disk_usage", lambda path: SimpleNamespace(free=202*stage.GIB))
     with pytest.raises(RuntimeError, match="200 GiB"):
         stage.check_space([tmp_path], 200)
+
+
+def test_disk_reserve_stops_nested_staging_worker(tmp_path, monkeypatch):
+    import sys
+    import time
+
+    helper = tmp_path / "worker.py"
+    helper.write_text("""from pathlib import Path
+import subprocess,sys,time
+root = Path(__file__).parent
+if 'nested' in sys.argv:
+    subprocess.run([sys.executable, __file__], check=True)
+else:
+    for i in range(100):
+        if (root/'stop').exists():
+            break
+        with (root/'heartbeat').open('ab') as data:
+            data.write(b'x')
+        time.sleep(.1)
+""", encoding="utf-8")
+    heartbeat = tmp_path / "heartbeat"
+
+    def reached_reserve(paths, reserve):
+        if heartbeat.is_file():
+            raise RuntimeError("fixture reached its disk reserve")
+
+    monkeypatch.setattr(stage, "check_space", reached_reserve)
+    try:
+        with (tmp_path / "stage.log").open("w") as log, pytest.raises(RuntimeError, match="fixture reached"):
+            stage.run_step([sys.executable, str(helper), "nested"], log, [tmp_path], 200)
+        size = heartbeat.stat().st_size
+        time.sleep(.45)
+        assert size and heartbeat.stat().st_size == size
+    finally:
+        (tmp_path / "stop").touch()
