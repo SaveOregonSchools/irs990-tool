@@ -360,7 +360,8 @@ def reconcile_filed_reviews(a):
                         str(a.prior_db), str(a.prior_work_db), readonly=True)))
                     original.execute("BEGIN")
                     prior_context = filed_reviews.ReviewContext(original, xml_root)
-                carried, pending = filed_reviews.carry_and_refresh(conn, xml_root, prior_context)
+                activity = {}
+                carried, pending = filed_reviews.carry_and_refresh(conn, xml_root, prior_context, activity=activity)
             installed = filed_reviews.install(conn, records, xml_root) if records else 0
             if carried or installed:
                 conn.execute(f"DROP VIEW IF EXISTS {ai.FINAL_VIEW}")
@@ -375,7 +376,9 @@ def reconcile_filed_reviews(a):
         except BaseException:
             conn.rollback()
             raise
-    print(f"Installed or rebound {installed:,} documentary decisions. {pending:,} require fresh evidence.", flush=True)
+    print(f"Installed {installed:,} documentary decisions and rebound {activity.get('rebound', 0):,}. "
+          f"Reopened original filings to reconfirm {activity.get('reconfirmed', 0):,}. "
+          f"{pending:,} require fresh evidence.", flush=True)
     return installed, pending
 
 
