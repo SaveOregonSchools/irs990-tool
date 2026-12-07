@@ -51,8 +51,45 @@ IDs in the sidecar and recomputes hub metadata for affected nodes. It requires
 the sidecar's complete portable source stamp to equal the current main database
 stamp. A new revision, header digest, or file size is not accepted: without a
 durable changed-filing ledger, a bounded update cannot prove that it covered
-every source change. After an append, resolver refresh, applied-layer publish,
-manual source change, or other revision advance, run a full rebuild.
+every source change. Use the cross-release updater below when the source advances.
+
+## Incremental update between releases
+
+The `update-release` command takes the last verified canonical graph, its checkpointed
+main database and the new checkpointed main database. All three inputs stay
+read-only. The new graph inherits the parent's confidence and hub thresholds.
+The updater consumes the grant decisions already present in the new release
+and makes zero model requests.
+
+```powershell
+python build_risk_network.py update-release --prior-db C:\data\prior\irs990.db `
+  --prior-sidecar C:\data\prior\risk_network.db --db C:\data\staging\irs990.db `
+  --sidecar C:\data\staging\risk_network.db --min-free-gib 100
+```
+
+The output must be a new filename. Budget for one indexed graph, its growth,
+the sparse change ledger and SQLite temporary space. The updater checks the
+output and temporary volumes and stops above the specified floor. Place
+`TMP`, `TEMP` and `SQLITE_TMPDIR` on the intended staging volume. Use
+`--prepare-only` to compare releases first. Repeating the same command resumes
+committed pages or returns the verified receipt. Keep the adjacent change
+ledger, private build and receipt together until the release is accepted.
+
+The comparison covers both directions of canonical replacements, raw filing
+and child records, and the enhanced grant fields consumed by the graph.
+Changed filings are projected through the ordinary edge builder. A change
+confined to grants projects only the grant edges for that filing. The updater
+writes the actual differences, refreshes affected target statistics across all
+filings, and retains the other edges. A complete version-1 graph can be adopted
+with its verified source snapshot. Adoption rechecks documentary confirmations
+that older builders could have left unscored. Changes to edge semantics require
+a new edge policy version and a compatible migration or full rebuild.
+
+Publication checks the national filing membership, grant provenance, every
+inserted and withdrawn edge, affected node aggregates, source counts, scoring
+and hub flags, SQLite integrity and application availability. The receipt
+records both snapshots, timings, free space and the numbers of changed rows.
+Replacing the graph used by the hosted app is a separate release operation.
 
 Selectors are fail-closed. EINs must be exactly nine digits (plain or
 `NN-NNNNNNN`), filing IDs must be nonblank canonical values with no whitespace
@@ -261,7 +298,8 @@ Supported main-database builders and grant-layer publishers rotate the
 risk-source revision when they change network inputs. Direct SQL and external
 tools cannot do this automatically. Use the migration utility's explicit
 `mark-risk-source-changed` command before such a write when possible, or
-immediately afterward while the application remains stopped, and then run a
+immediately afterward while the application remains stopped. With the prior
+checkpointed pair available, run the cross-release updater. Otherwise run a
 full rebuild. Never edit the UUID, revision, header digest, size, or snapshot
 hash in either database to rebind mismatched files.
 

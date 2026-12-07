@@ -4,6 +4,12 @@ The grant stage can update a versioned staging pair using the prior release as a
 
 ## Source inventory and update boundaries
 
+After the staged main database is sealed, `build_risk_network.py update-release`
+can prepare its matching risk graph from the prior main and sidecar. It covers
+changed grant evidence, amended filings, people, contractors, addresses and
+Schedule R relationships. The graph has its own resumable change ledger and
+verification receipt. [Incremental graph update](risk-network.md#incremental-update-between-releases)
+
 The filing review checks a campus-specific BMF ambiguity. A fraternity, sorority or honor society can have the college name and street address as a chapter alias. For a grant naming the college without a reported EIN, the updater checks the BMF legal owner and the actual paid entry. It links the college when multiple independent canonical donors name its EIN at the same campus address and the institution evidence distinguishes it from every other claimant. A government institution can be established by the donor's explicit public status and independent government-classified payments. Open comparisons retain the rejected EIN and source evidence. Each run rechecks the relevant originals and reuses parsed entries only when the file and paid-row hashes still agree.
 
 | Data used by the app | Existing record of what we have | Proposed check and work triggered by a change |

@@ -21,7 +21,7 @@ from contextlib import closing
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, Iterable, Iterator, List, Mapping, Optional, Sequence, Set, Tuple
+from typing import Any, Callable, Dict, Iterable, Iterator, List, Mapping, Optional, Sequence, Set, Tuple
 from urllib.parse import quote
 
 import grant_recipient_source_reviews as filed_reviews
@@ -38,6 +38,7 @@ from risk_source_identity import (
 
 
 SCHEMA_VERSION = "1"
+EDGE_POLICY_VERSION = "1"
 DEFAULT_SIDECAR_NAME = "risk_network.db"
 DEFAULT_MAIN_DB_PATH = Path(__file__).resolve().parent / "db" / "irs990.db"
 MAX_INCREMENTAL_FILINGS = 100_000
@@ -1770,17 +1771,24 @@ def refresh_hub_metadata(conn: sqlite3.Connection, config: BuildConfig,
       FROM risk_network_edge{where}
       GROUP BY target_key,target_type
     """, [now] + params)
-    if target_keys is None:
-        edge_where = ""
-    else:
-        edge_where = " WHERE target_key IN (SELECT target_key FROM tmp_risk_affected_key)"
-    conn.execute(f"""
+    if target_keys is not None:
+        # A shared target may have thousands of existing edges at the correct
+        # degree. Avoid journaling those rows and rewriting their scoring index.
+        conn.execute("""
+            UPDATE risk_network_edge AS e
+            SET hub_degree=n.distinct_org_count, hub_suppressed=n.is_hub
+            FROM tmp_risk_affected_key AS t
+            CROSS JOIN risk_network_node_stats AS n ON n.target_key=t.target_key
+            WHERE e.target_key=t.target_key
+              AND (e.hub_degree<>n.distinct_org_count OR e.hub_suppressed<>n.is_hub)
+        """)
+        return
+    conn.execute("""
       UPDATE risk_network_edge
       SET hub_degree=COALESCE((SELECT distinct_org_count FROM risk_network_node_stats n
                                WHERE n.target_key=risk_network_edge.target_key),0),
           hub_suppressed=COALESCE((SELECT is_hub FROM risk_network_node_stats n
                                    WHERE n.target_key=risk_network_edge.target_key),0)
-      {edge_where}
     """)
 
 
@@ -1794,6 +1802,7 @@ def write_meta(conn: sqlite3.Connection, source_path: Path, mode: str,
     ).fetchone()
     values = {
         "schema_version": SCHEMA_VERSION,
+        "edge_policy_version": EDGE_POLICY_VERSION,
         "build_status": "complete",
         "build_mode": mode,
         "build_scope": build_scope,
@@ -1851,6 +1860,7 @@ def validate_completed_sidecar(
     source_snapshot: SourceSnapshot,
     full_preflight: Optional[FullSourcePreflight] = None,
     sort_hubs: bool = False,
+    progress: Optional[Callable[[], int]] = None,
 ) -> None:
     """Reopen and validate the completed temporary database before publication."""
 
@@ -1865,6 +1875,8 @@ def validate_completed_sidecar(
         "idx_risk_filing_source_year",
     }
     with closing(connect_source_readonly(sidecar_path)) as conn:
+        if progress is not None:
+            conn.set_progress_handler(progress, 100000)
         print("Validating temporary sidecar with PRAGMA quick_check...", flush=True)
         quick_check = [str(row[0]) for row in conn.execute("PRAGMA quick_check")]
         if quick_check != ["ok"]:
@@ -2620,8 +2632,11 @@ def default_sidecar_path(source_path: Path) -> Path:
 
 
 def build_parser() -> argparse.ArgumentParser:
+    from update_risk_network import add_arguments
+
     parser = argparse.ArgumentParser(description="Build the fraud/risk relationship-network SQLite sidecar")
     sub = parser.add_subparsers(dest="command", required=True)
+    add_arguments(sub.add_parser("update-release", help="Stage a verified graph from the prior and current main releases"))
     for command in ("plan", "rebuild", "incremental"):
         p = sub.add_parser(command)
         p.add_argument(
@@ -2657,6 +2672,9 @@ def _has_selector(args: argparse.Namespace) -> bool:
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     args = build_parser().parse_args(argv)
+    if args.command == "update-release":
+        from update_risk_network import run_args
+        return run_args(args)
     source_path = Path(args.db).resolve()
     if not source_path.is_file():
         raise RuntimeError(f"Source database not found: {source_path}")
