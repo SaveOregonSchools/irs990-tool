@@ -1547,6 +1547,31 @@ def header_extract(root: ET.Element, p: Path) -> Optional[Dict[str, Any]]:
     }
 
 
+_PAID_GRANT_TAGS = {
+    'recipient_ein': col_candidates('recipient_ein'),
+    'business_name_line1_txt': col_candidates('business_name_line1_txt'),
+    'business_name_line2_txt': col_candidates('business_name_line2_txt'),
+    'us_address_line1_txt': ('AddressLine1Txt',),
+    'us_address_line2_txt': ('AddressLine2Txt',),
+    'us_city_nm': ('CityNm',),
+    'us_state_abbreviation_cd': ('StateAbbreviationCd',),
+    'us_zip_cd': ('ZIPCd',),
+    'foreign_address_line1_txt': ('ForeignAddressLine1Txt',),
+    'foreign_city_nm': ('ForeignCityNm',),
+    'foreign_province_or_state_nm': ('ProvinceOrStateNm',),
+    'foreign_postal_cd': ('ForeignPostalCd',),
+    'foreign_country_cd': ('CountryCd',),
+    'ircsection_desc': ('IRCSectionDesc',),
+    'cash_grant_amt': col_candidates('cash_grant_amt'),
+    'non_cash_assistance_amt': col_candidates('non_cash_assistance_amt'),
+    'non_cash_assistance_desc': ('NonCashAssistanceDesc',),
+    'valuation_method_used_desc': ('ValuationMethodUsedDesc',),
+    'purpose_of_grant_txt': ('PurposeOfGrantTxt', 'GrantOrContributionPurposeTxt'),
+    'amount_fallback': ('Amt',),
+}
+_PAID_GRANT_FIELD = {tag.lower(): field for field, tags in _PAID_GRANT_TAGS.items() for tag in tags}
+
+
 def extract_paid_grants(groups: Sequence[ET.Element], hdr: Mapping[str, Any]) -> List[Dict[str, Any]]:
     grants = []
     for ordinal, g in enumerate(groups, 1):
@@ -1554,35 +1579,16 @@ def extract_paid_grants(groups: Sequence[ET.Element], hdr: Mapping[str, Any]) ->
             'filing_id': hdr['filing_id'],
             'filer_ein': hdr['ein'],
             'filer_name': hdr['org_name'],
-            'recipient_ein': descendants_first_by_col(g, 'recipient_ein'),
-            'business_name_line1_txt': (
-                descendants_first_by_col(g, 'business_name_line1_txt')
-                or rel_first_text(g, ['RecipientBusinessName/BusinessNameLine1Txt'])
-            ),
-            'business_name_line2_txt': (
-                descendants_first_by_col(g, 'business_name_line2_txt')
-                or rel_first_text(g, ['RecipientBusinessName/BusinessNameLine2Txt'])
-            ),
-            'us_address_line1_txt': descendants_text_first(g, ['AddressLine1Txt']),
-            'us_address_line2_txt': descendants_text_first(g, ['AddressLine2Txt']),
-            'us_city_nm': descendants_text_first(g, ['CityNm']),
-            'us_state_abbreviation_cd': descendants_text_first(g, ['StateAbbreviationCd']),
-            'us_zip_cd': descendants_text_first(g, ['ZIPCd', 'ZipCd']),
-            'foreign_address_line1_txt': descendants_text_first(g, ['ForeignAddressLine1Txt']),
-            'foreign_city_nm': descendants_text_first(g, ['ForeignCityNm']),
-            'foreign_province_or_state_nm': descendants_text_first(g, ['ProvinceOrStateNm']),
-            'foreign_postal_cd': descendants_text_first(g, ['ForeignPostalCd']),
-            'foreign_country_cd': descendants_text_first(g, ['CountryCd']),
-            'ircsection_desc': descendants_text_first(g, ['IRCSectionDesc']),
-            'cash_grant_amt': first_present(
-                descendants_num_by_col(g, 'cash_grant_amt'),
-                norm_num(descendants_text_first(g, ['Amt']))
-            ),
-            'non_cash_assistance_amt': descendants_num_by_col(g, 'non_cash_assistance_amt'),
-            'non_cash_assistance_desc': descendants_text_first(g, ['NonCashAssistanceDesc']),
-            'valuation_method_used_desc': descendants_text_first(g, ['ValuationMethodUsedDesc']),
-            'purpose_of_grant_txt': descendants_text_first(g, ['PurposeOfGrantTxt', 'GrantOrContributionPurposeTxt']),
+            **dict.fromkeys(_PAID_GRANT_TAGS),
         }
+        # Aliases share a field. As in the original filings, the first nonblank
+        # occurrence in document order wins, including names nested in BusinessName.
+        for node in g.iter():
+            field = _PAID_GRANT_FIELD.get(local(node.tag).lower())
+            if field is not None and row[field] is None:
+                row[field] = norm_text(node.text)
+        row['cash_grant_amt'] = first_present(norm_num(row['cash_grant_amt']), norm_num(row.pop('amount_fallback')))
+        row['non_cash_assistance_amt'] = norm_num(row['non_cash_assistance_amt'])
         evidence = grant_filed_payees.group_evidence(g, row, ordinal)
         if should_keep_grant_row(g, row) or evidence.get('recipient_person_nm'):
             row.update(evidence)
