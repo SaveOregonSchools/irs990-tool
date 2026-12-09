@@ -135,6 +135,18 @@ def test_only_changed_signatures_are_sent_when_ai_is_selected(tmp_path):
     )
 
 
+def test_cached_dashboard_totals_must_agree_with_the_release():
+    with closing(sqlite3.connect(":memory:")) as c:
+        c.executescript("""CREATE TABLE returns(filing_id); CREATE TABLE grants(grant_id);
+            CREATE TABLE app_data_stats(section,metric,count);
+            INSERT INTO returns VALUES ('a'); INSERT INTO grants VALUES (1);
+            INSERT INTO app_data_stats VALUES ('filings','total_filings',1),('final_view','total_rows',1);""")
+        assert bundle.verify_dashboard_counts(c) == {"filings": 1, "grants": 1}
+        c.execute("INSERT INTO grants VALUES (2)")
+        with pytest.raises(ValueError, match="counts differ"):
+            bundle.verify_dashboard_counts(c)
+
+
 def test_release_rejects_mixed_files_and_amended_receipts(tmp_path, monkeypatch):
     path, manifest = sealed(tmp_path, monkeypatch)
     verified = bundle.verify(manifest, full=True)

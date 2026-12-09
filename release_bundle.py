@@ -160,6 +160,19 @@ def verify(manifest, *, mapping=None, full=False, receipt_mapping=None):
     return results
 
 
+def verify_dashboard_counts(conn):
+    raw = dict(
+        filings=conn.execute("SELECT count(*) FROM returns").fetchone()[0],
+        grants=conn.execute("SELECT count(*) FROM grants").fetchone()[0],
+    )
+    cached = dict(
+        conn.execute("""SELECT 'filings',count FROM app_data_stats WHERE section='filings' AND metric='total_filings'
+                     UNION ALL SELECT 'grants',count FROM app_data_stats WHERE section='final_view' AND metric='total_rows'""")
+    )
+    require(raw == cached, "Dashboard filing or grant counts differ from the selected release")
+    return raw
+
+
 def probe(grant_ids):
     import app
     import common
@@ -193,6 +206,7 @@ def probe(grant_ids):
         )
         _, stats, _, stats_error = app._read_stats_cache()
         require(stats and not stats_error, "Dashboard statistics unavailable")
+        dashboard_counts = verify_dashboard_counts(c)
         facts = []
         for gid in grant_ids:
             fact = c.execute(
@@ -280,6 +294,7 @@ def probe(grant_ids):
     return dict(
         grants=facts,
         stats_rows=len(stats),
+        dashboard_counts=dashboard_counts,
         fac_coverage=fac_counts,
         screening=sources,
         accepted_unions=unions,

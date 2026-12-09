@@ -46,7 +46,7 @@ $xml = @"
   <Actions Context="Updater"><Exec><Command>$exeXml</Command><Arguments>$argsXml</Arguments><WorkingDirectory>$folder</WorkingDirectory></Exec></Actions>
 </Task>
 "@
-Register-ScheduledTask -TaskName $taskName -Xml $xml -Force | Out-Null
+Register-ScheduledTask -TaskName $taskName -Xml $xml -Force -ErrorAction Stop | Out-Null
 $task = Get-ScheduledTask -TaskName $taskName
 [xml]$registered = Export-ScheduledTask -TaskName $taskName
 $calendar = $registered.Task.Triggers.CalendarTrigger
