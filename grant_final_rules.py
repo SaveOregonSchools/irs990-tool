@@ -10,7 +10,7 @@ from grant_review_stage import check_choice
 from grant_source_screen import screen
 from release_bundle import require
 
-VERSION = "grant-supervised-1.0"
+VERSION = "grant-supervised-1.1"
 EXACT = {"exact", "spacing"}
 
 
@@ -63,6 +63,24 @@ def filing_conflict(main, original, ein):
         if (public and "990PF" in forms) or (private and forms & {"990", "990EZ"}):
             return "foundation_status_conflict"
     return ""
+
+
+def shared_site_start(main, record, owner):
+    """A new filer and an established payee can share a site during a transition."""
+    item = record["input"]
+    if not item["place"]:
+        return False
+    years = set(item["years"])
+    for eid, candidate in record["facts"]["candidates"].items():
+        if eid == owner:
+            continue
+        for row in candidate["returns"]:
+            if (row["kind"] == "returns_org_name" and row["year"] in years
+                    and row["place"] == item["place"] and not main.execute(
+                        "SELECT 1 FROM canonical_by_ein_year WHERE ein=? AND tax_year<? LIMIT 1",
+                        (owner, row["year"])).fetchone()):
+                return True
+    return False
 
 
 def dated_proof(item, owner, candidate, headers, reports):
@@ -158,6 +176,8 @@ def resolve(main, evidence, root, record, original, gate, headers, *, manual_hol
     issue = filing_conflict(main, original, owner)
     if issue:
         return kind, decision("E", issue)
+    if shared_site_start(main, record, owner):
+        return kind, decision("E", "shared_site_first_filing")
     role = verify_role(main, root, record, [owner])
     if any(x["kind"] == "formed_later" for x in role.get(owner, ())):
         return kind, decision("E", "formed_later")

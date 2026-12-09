@@ -34,18 +34,45 @@ def test_optional_threshold_and_evidence():
 
 def test_never_promote_a_vote_or_override_holds():
     initial = decision("D", "pending")
-    assert model_result(initial)["reason"] == "ai_abstained"
+    with pytest.raises(ValueError, match="Unreconciled"):
+        model_result(initial, completed=False)
+    assert model_result(initial, completed=True)["reason"] == "ai_abstained"
     for primary, second, reason in (("A", "B", "challenge_disagreed"), ("A", "", "challenge_abstained"),
                                     ("A", "A", "agreement_needs_source_review")):
-        out = model_result(initial, primary=primary, challenged=True, second=second)
+        out = model_result(initial, completed=True, primary=primary, challenged=True, second=second)
         assert out["reason"] == reason and not out["ein"]
-    held = model_result(initial, primary="A", challenged=True, second="A", holds=["conflict"])
+    held = model_result(initial, completed=True, primary="A", challenged=True, second="A", holds=["conflict"])
     assert held["level"] == "E" and not held["ein"]
     for args in (dict(primary="X", referral="Y"), dict(second="X"), dict(challenged=True)):
         with pytest.raises(ValueError):
-            model_result(initial, **args)
+            model_result(initial, completed=True, **args)
     with pytest.raises(ValueError):
-        model_result(decision("E", "protected"), primary="X")
+        model_result(decision("E", "protected"), completed=True, primary="X")
+
+
+def test_cloud_screen_binds_every_outgoing_field_before_dispatch(tmp_path):
+    from grant_pilot_run import confirm_screen
+    from grant_review_journal import fingerprint
+    from release_bundle import digest, write
+
+    cases = [dict(case_id="G1", candidates=[dict(alias="MAINTAINED BY CENTER")])]
+    manifest = tmp_path / "manifest.json"
+    receipt = tmp_path / "reviewed-packets.json"
+    write(manifest, {"release": 1})
+    with pytest.raises(ValueError, match="Missing publication"):
+        confirm_screen(tmp_path, cases, "terra")
+    review = dict(model="terra", manifest=digest(manifest), reviewed={"G1": fingerprint(cases[0])})
+    write(receipt, review)
+    confirm_screen(tmp_path, cases, "terra")
+    with pytest.raises(ValueError):
+        confirm_screen(tmp_path, cases, "sol")
+    cases[0]["candidates"][0]["alias"] = "A DIFFERENT NAME"
+    with pytest.raises(ValueError):
+        confirm_screen(tmp_path, cases, "terra")
+    cases[0]["extra"] = "555-555-1234"
+    write(receipt, dict(review, reviewed={"G1": fingerprint(cases[0])}))
+    with pytest.raises(ValueError):
+        confirm_screen(tmp_path, cases, "terra")
 
 
 def test_secondary_packet_cannot_add_personal_information():

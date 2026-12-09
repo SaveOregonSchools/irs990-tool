@@ -66,6 +66,20 @@ def requests(cases, model, width=5, num_ctx=16384, *, policy="original"):
         yield req
 
 
+def confirm_screen(folder, cases, model):
+    """Require a separate review of every outgoing name, alias and evidence field."""
+    from grant_dispatch_screen import private_text
+    from grant_review_journal import fingerprint
+
+    path = folder / "reviewed-packets.json"
+    require(path.is_file() and not path.is_symlink(), "Missing publication review")
+    approved = load(path)
+    expected = {case["case_id"]: fingerprint(case) for case in cases}
+    require(cases and len(expected) == len(cases) and not private_text(cases)
+            and approved == dict(model=model, manifest=digest(folder / "manifest.json"),
+                                 reviewed=expected), "Changed or incomplete publication review")
+
+
 def trial(
     folder,
     dest,
@@ -95,6 +109,8 @@ def trial(
     require(shutil.disk_usage(dest).free > (reserve_gib + 1) * 2**30, "Disk reserve")
     cases = checked_cases(folder)
     policy = load(folder / "manifest.json").get("policy", "original")
+    if not local and policy in {"review-v3", "challenge-v1"}:
+        confirm_screen(folder, cases, model)
     jobs = list(requests(cases, model, width, num_ctx, policy=policy))
     require(jobs, "No candidates for any case")
     plan = dict(

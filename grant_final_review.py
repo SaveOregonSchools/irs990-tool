@@ -3,7 +3,7 @@ from math import isfinite
 
 from grant_dispatch_screen import private_text, review_hold
 from grant_evidence_keys import name_key, relationship
-from grant_final_rules import decision, filing_conflict, resolve
+from grant_final_rules import decision, filing_conflict, resolve, shared_site_start
 from grant_pilot_packets import present
 from grant_review_stage import check_choice
 from grant_supervised_checks import examine
@@ -86,8 +86,9 @@ def verify_outgoing(cases, records, originals, decisions):
     return seen
 
 
-def model_result(initial, *, primary="", referral="", challenged=False, second="", holds=()):
+def model_result(initial, *, completed, primary="", referral="", challenged=False, second="", holds=()):
     """A provisional proposal never becomes a deterministic approval."""
+    require(completed is True, "Unreconciled review")
     require(initial["level"] == "D" and not initial["ein"] and not (primary and referral)
             and (not challenged or primary) and (not second or challenged), "Invalid vote sequence")
     suggestion = primary or referral
@@ -104,7 +105,7 @@ def model_result(initial, *, primary="", referral="", challenged=False, second="
     else:
         reason = "proposal_needs_source_review"
     return dict(initial, level="D" if reason.endswith("needs_source_review") else "E",
-                reason=reason, proposal=suggestion, secondary=second, holds=sorted(set(holds)))
+                reason=reason, proposal=suggestion, secondary=second, holds=sorted(set(holds)), completed=True)
 
 
 def check_proposal(main, work, evidence, root, record, original, case, selected, gate):
@@ -116,4 +117,6 @@ def check_proposal(main, work, evidence, root, record, original, case, selected,
     extra = filing_conflict(main, original, selected)
     if extra:
         result["holds"] = sorted(set(result["holds"]) | {extra})
+    if shared_site_start(main, record, selected):
+        result["holds"] = sorted(set(result["holds"]) | {"shared_site_first_filing"})
     return result

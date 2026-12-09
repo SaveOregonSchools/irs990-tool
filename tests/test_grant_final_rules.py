@@ -3,7 +3,7 @@ import sqlite3
 
 import pytest
 
-from grant_final_rules import dated_proof, decision, filing_conflict, intake
+from grant_final_rules import dated_proof, decision, filing_conflict, intake, shared_site_start
 
 OWNER = "548941231"
 PLACE = "OR97201|PORTLAND|1 MAIN ST"
@@ -59,6 +59,22 @@ def test_independent_sources_and_year_coverage():
     assert not proof([2022, 2023], issue="wrong filing")
     assert not proof([2022, 2023], place=PLACE + " STE 4")
     assert not proof([], [witness(), witness(gid=2)], active=True)
+
+
+def test_hold_at_shared_site_in_first_known_filing_year():
+    with closing(sqlite3.connect(":memory:")) as db:
+        db.executescript("""CREATE TABLE canonical_by_ein_year(ein, tax_year);
+                            INSERT INTO canonical_by_ein_year VALUES('548941231', 2022);""")
+        rival = dict(kind="returns_org_name", year=2022, place=PLACE)
+        candidates = {OWNER: {"returns": [dict(rival)]}, "123456789": {"returns": [rival]}}
+        row = dict(input=dict(years=[2022, 2023], place=PLACE), facts=dict(candidates=candidates))
+        assert shared_site_start(db, row, OWNER)
+        for change in (dict(year=2021), dict(year=2023), dict(place=PLACE+" B"), dict(kind="alias")):
+            candidates["123456789"]["returns"] = [dict(rival, **change)]
+            assert not shared_site_start(db, row, OWNER)
+        candidates["123456789"]["returns"] = [rival]
+        db.execute("INSERT INTO canonical_by_ein_year VALUES(?, 2020)", (OWNER,))
+        assert not shared_site_start(db, row, OWNER)
 
 
 def test_public_versus_private_filing():
