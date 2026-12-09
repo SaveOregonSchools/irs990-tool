@@ -221,7 +221,7 @@ def _receipts(main, root, data, item, year, record, base, relation):
                 record["receipts"].append(dict(**base, kind="schedule_b", ordinal=hits[0], **refs,
                     donor_name_exact=True, amount_exact=True, payee_match=relation, site_match=True))
 
-def _inspect(main, root, doc, item, record, filing, year):
+def _inspect(main, root, doc, item, record, filing, year, *, include_receipts=True):
     data = doc.find("ReturnData")
     filer = doc.find("ReturnHeader/Filer")
     if data is None:
@@ -249,7 +249,7 @@ def _inspect(main, root, doc, item, record, filing, year):
     if exact_site and relation:
         record["historical_sites"].append(dict(**base, kind="return_header", ordinal=1,
                                                 payee_match=relation, site_match=True))
-    if exact_site:
+    if exact_site and include_receipts:
         _receipts(main, root, data, item, year, record, base, relation or _match(target, legal, near=True))
     for n, facility in enumerate(data.findall("IRS990ScheduleH/HospitalFacilitiesGrp"), 1):
         match = _match(target, name_key(_name(facility.find("BusinessName"))))
@@ -290,7 +290,7 @@ def _choose(rows, years):
     return list(selected.values())[:MAX_YEARS], len(by_year) > MAX_YEARS
 
 
-def build_documents(main, xml_root, audit):
+def build_documents(main, xml_root, audit, *, include_receipts=True):
     """Only indexed SELECTs; one parse per unique selected recipient filing.
 
     A bounded sample is intentionally incomplete. An absent proof is never
@@ -324,7 +324,7 @@ def build_documents(main, xml_root, audit):
             continue
         for record, item in tasks:
             try:
-                _inspect(main, root, doc, item, record, filing, year)
+                _inspect(main, root, doc, item, record, filing, year, include_receipts=include_receipts)
             except (OSError, ValueError, ET.ParseError):
                 record["limited"] = True
     return result
