@@ -81,7 +81,7 @@ def _records(evidence, ids, main):
     return rows
 
 
-def collect(evidence, work, ids, *, signature=None, withhold=(), main=None):
+def collect(evidence, work, ids, *, signature=None, withhold=(), main=None, quarantine_invalid=False):
     """Build a review set using actual payments. A withheld reference donor never gets a vote."""
     ids = sorted(set(ids))
     require(ids and not set(ids).intersection(withhold), "Invalid or overlapping blind inputs")
@@ -159,7 +159,9 @@ def collect(evidence, work, ids, *, signature=None, withhold=(), main=None):
                 leads.add(r["ein"])
     expanded = extend(work, sig, original, sorted(leads))
     eids = list(dict.fromkeys([*expanded["original"], *expanded["added"]]))
-    require(all(valid_ein(e) == e for e in eids), "Invalid candidate EIN")
+    invalid = [e for e in eids if not e or valid_ein(e) != e]
+    require(not invalid or quarantine_invalid, "Invalid candidate EIN")
+    eids = [e for e in eids if e not in invalid]
     aliases = {
         z["ein"]: z["candidate_name"]
         for z in original
@@ -179,6 +181,7 @@ def collect(evidence, work, ids, *, signature=None, withhold=(), main=None):
         excluded_ids=excluded_ids,
         target_donors=sorted({r["donor"] for r in targets}),
         eids=eids,
+        quarantined_count=len(invalid),
         aliases=aliases,
         rebuilt=rebuilt,
         original=expanded["original"],
@@ -275,6 +278,10 @@ def present(case_id, item, facts):
             warnings.append(f"Also nearby, outside list {r['name']} ({r['ein']})")
     for i, z in enumerate(candidates, 1):
         z["id"] = f"C{i}"
+    if facts.get("review"):
+        from grant_review_stage import public_notes
+
+        warnings.extend(public_notes(facts["review"], candidates, item["target_donors"]))
     return dict(
         case_id=case_id,
         payee=item["name"],

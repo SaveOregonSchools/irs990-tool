@@ -182,16 +182,39 @@ def support(evidence, main, record, headers):
         ).fetchone():
             return hold("uncertain_witness")
         witnesses.append((gid, donor, filing, yr, valid_ein(reported), label))
+    return _across_years(evidence, item, profiles, witnesses)
+
+
+def _across_years(evidence, item, profiles, witnesses):
+    """Only a group with no exact legal site in *every* year may use that route."""
     findings = []
     for year in item["years"]:
         current = _one_year(item, year, profiles, witnesses)
         if current.category == "hold":
+            # This is the only missing-evidence result eligible for model
+            # triage. Never let it hide a veto in a different filing year.
+            if current.reason == "no_exact_legal_site":
+                continue
             return current
         if rival(evidence, item["place"], item["label"], year, current.ein):
             return hold("nearby_rival")
         findings.append(current)
-    if len({f.ein for f in findings}) != 1:
+    if len({f.ein for f in findings}) > 1:
         return hold("owner_changed")
+    if not findings:
+        # Distant years can have incompatible donor reports even when
+        # neither year's local window contains both of the reported EINs.
+        claims = {
+            ein for gid, donor, filing, yr, ein, label in witnesses
+            if yr and any(abs(year - yr) <= 3 for year in item["years"])
+            and gid not in item["excluded_ids"] and donor not in item["donors"]
+            and filing not in item["filings"] and donor != ein
+            and valid_ein(donor) and valid_ein(ein)
+            and relationship(item["label"], label) in POSSIBLE
+        }
+        return hold("competing_eins" if len(claims) > 1 else "no_exact_legal_site")
+    if len(findings) != len(item["years"]):
+        return hold("partial_year_support")
     weakest = max(findings, key=lambda f: {"direct": 0, "corroborated": 1, "review": 2}[f.category])
     return Finding(
         weakest.category,

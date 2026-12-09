@@ -78,6 +78,7 @@ def trial(
     stop_after=None,
     timeout=190,
     reserve_gib=200,
+    stop_on_unknown=False,
 ):
     local = model == transport.NEMOTRON
     require(model in {transport.TERRA, transport.SOL, transport.NEMOTRON}, "Unknown trial model")
@@ -153,6 +154,7 @@ def trial(
             )
 
         prior = summary()
+        require(not stop_on_unknown or not prior["unknown"], "Missing prior usage receipt")
         done = {r[0] for r in db.execute("SELECT prompt FROM attempts WHERE state='saved'")}
         require(done <= set(plan["prompts"]), "Foreign results")
         queue = [q for q in jobs if q.prompt_sha256 not in done]
@@ -230,6 +232,8 @@ def trial(
                         ),
                     )
                     db.commit()
+                    if stop_on_unknown and charged is None:
+                        problem = "Missing usage receipt"
                     if charged is not None and charged > transport.estimate_credits(job):
                         problem = "Usage exceeded conservative reservation"
                     if len(done) % 20 == 0:

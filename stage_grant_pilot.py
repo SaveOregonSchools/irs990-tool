@@ -13,7 +13,7 @@ from grant_pilot_transport import NEMOTRON, SOL, TERRA
 from release_bundle import digest, load, require, write
 
 
-def build(evidence, main, work, specs):
+def build(evidence, main, work, specs, *, quarantine_invalid=False):
     """Each spec has target grant IDs and optional signature or excluded example IDs."""
     cases = {}
     used = set()
@@ -21,7 +21,7 @@ def build(evidence, main, work, specs):
         require(set(spec) <= {"ids", "signature", "withhold"}, "Unexpected case inputs")
         require(not used.intersection(spec["ids"]), "Repeated target payment")
         used.update(spec["ids"])
-        item = collect(evidence, work, main=main, **spec)
+        item = collect(evidence, work, main=main, quarantine_invalid=quarantine_invalid, **spec)
         cases[f"G{n}"] = {"input": item}
     reader = PilotEvidence(evidence, work)
     enriched = reader.enrich_many(request_for(row["input"]) for row in cases.values())

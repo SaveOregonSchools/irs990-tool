@@ -64,3 +64,39 @@ def test_cost_retry_resume_and_case_separation(tmp_path,monkeypatch):
     assert len(calls)==3
     with pytest.raises(ValueError,match="mix runs"):
         run.trial(*args,workers=1,budget=20)
+    with pytest.raises(ValueError, match="Missing prior usage"):
+        run.trial(*args,workers=1,budget=10,stop_on_unknown=True)
+    calls.clear()
+    with pytest.raises(ValueError, match="Missing usage receipt"):
+        run.trial(tmp_path,tmp_path/"strict",transport.TERRA,workers=1,budget=10,stop_on_unknown=True)
+    assert len(calls) == 1
+
+
+def test_supervised_referrals_require_abstention_and_evidence():
+    from grant_review_trial import referrals
+
+    cases = [dict(case_id=k, candidates=[dict(donors=n) for n in donors])
+             for k, donors in [("G1", [1]), ("G2", [0]), ("G3", [0, 1]), ("G4", [0, 0])]]
+    votes = {r["case_id"]: dict(choice="") for r in cases}
+    votes["G1"]["choice"] = "C1"
+    assert referrals(cases, votes) == ["G2", "G3"]
+    del votes["G2"]
+    with pytest.raises(ValueError, match="Incomplete Terra"):
+        referrals(cases, votes)
+
+
+def test_supervised_queue_uses_all_three_seals(tmp_path):
+    from grant_review_trial import plan
+    from stage_grant_pilot import checked_findings
+
+    records = {"G1": data()}
+    checks = {"G1": dict(route="terra", protection="", finding={"proof": (1, 2)})}
+    args = (tmp_path, "terra", records, checks, {}, {"a": "private"})
+    stage, _ = plan(*args, ceiling=25)
+    assert checked_findings(stage)["G1"]["finding"]["proof"] == [1, 2]
+    assert plan(*args, ceiling=25) == (stage, 25)
+    with pytest.raises(ValueError, match="terms"):
+        plan(*args, ceiling=30)
+    (stage / "headers.json").write_text("{}")
+    with pytest.raises(ValueError, match="Changed source checks"):
+        plan(*args, ceiling=25)
