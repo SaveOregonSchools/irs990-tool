@@ -7,7 +7,7 @@ import re
 from collections import Counter
 
 from grant_evidence_keys import name_key, valid_ein
-from grant_nonspecific_recipients import reason
+from grant_nonspecific_recipients import ATTACHMENT, reason
 from release_bundle import require
 
 # Conservative: quarantine nine-digit sequences in names even when unusable.
@@ -16,11 +16,6 @@ from release_bundle import require
 _NUMBER = re.compile(r"(?<![A-Z0-9])\d{2,3}[- .]?\d{6,7}(?![A-Z0-9])", re.I | re.ASCII)
 _SENSITIVE = re.compile(r"(?<!\d)(?:\d{3}[- ]\d{2}[- ]\d{4}|\d{3}[- .]\d{3}[- .]\d{4})(?!\d)")
 _MARK = re.compile(r"(?:#|(?:F?EIN|TAX (?:ID|IDENTIFICATION)(?: NO| NUMBER)?)\s*[:#-]?)\s*$", re.I)
-_ATTACHMENT = re.compile(
-    r"^(?:NAME ?(?:SCHEDULE|LIST) ATTACHED|(?:ATTACHMENT|STATEMENT|EXHIBIT|SCHEDULE)"
-    r"(?: NO)? [A-Z]?\d+[A-Z]?|SEE (?:\d+ [A-Z] )?(?:ELECTION |SUPPLEMENTAL )?STATEMENT"
-    r"(?: \d+[A-Z]?)?|SEE ATTACHED(?: LIST| SCHEDULE| STATEMENT)?)$"
-)
 _POOL = re.compile(
     r"^(?:\d+ (?:FOOD |GRANT |COMMUNITY )?(?:DISTRIBUTION )?(?:AGENCIES|ORGANIZATIONS|RECIPIENTS|PROVIDERS)"
     r"|(?:VARIOUS|MULTIPLE|NUMEROUS) .+ (?:ON FILE|ON FILE WITH ORGANIZATION|LIST ATTACHED)"
@@ -45,11 +40,12 @@ def identifier(text):
 
 def group_label(text):
     label = " ".join(re.findall(r"[A-Z0-9]+", (text or "").upper()))
-    if _ATTACHMENT.fullmatch(label):
+    finding = reason(text or "")
+    if finding == ATTACHMENT:
         return "attachment"
     if _POOL.fullmatch(label):
         return "aggregate_or_unnamed"
-    return reason(text or "") or ""
+    return finding
 
 
 def inspect_payments(item, original):

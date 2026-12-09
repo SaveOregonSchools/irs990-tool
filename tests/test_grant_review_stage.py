@@ -53,6 +53,15 @@ def record():
     return item, orig, data, ein
 
 
+def test_attachment_in_purpose_does_not_suppress_named_recipient():
+    item, orig, _, _ = record()
+    for payment in orig["grants"]:
+        payment.update(name1="Exhibit 3000", name2=None, purpose="See E-File Attachment")
+    assert not inspect_payments(item, orig)["holds"]
+    orig["grants"][0].update(name1="Statement", name2="30A")
+    assert inspect_payments(item, orig)["holds"] == ["attachment"]
+
+
 def test_agreeing_embedded_identifiers_only_produce_a_document_review():
     item, orig, data, ein = record()
     finding = hold("no_exact_legal_site")

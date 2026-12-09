@@ -71,7 +71,8 @@ def test_only_the_verified_donor_heading_hides_prior_decisions(heading):
         assert conn.execute(f"SELECT final_resolved_ein FROM {ai.FINAL_VIEW} WHERE grant_id=1").fetchone()[0] == TARGET_EIN
 
 
-def test_v4_upgrade_revisits_only_new_disclosures_and_preserves_filed_eins(tmp_path, monkeypatch):
+@pytest.mark.parametrize("version", [labels.SOURCE_POLICY, labels.PREVIOUS_POLICY])
+def test_upgrade_revisits_only_new_disclosures_and_preserves_filed_eins(tmp_path, monkeypatch, version):
     prior, stage, full = (tmp_path / n for n in ("prior.db", "stage.db", "full.db"))
     raw_main(prior)
     with closing(sqlite3.connect(prior)) as c:
@@ -84,19 +85,25 @@ def test_v4_upgrade_revisits_only_new_disclosures_and_preserves_filed_eins(tmp_p
                           VALUES (?,'grantor',?,?,'800 Main St','Salem','OR','97301',5000)""",
                       [(10, "See Attached", None), (11, "34 Individuals", None),
                        (12, "Award Maker 2024 Grants", None), (13, "34 Individuals", "362167757"),
-                       (14, "12 Organizations", "222338033")])
+                       (14, "12 Organizations", "222338033"), (15, "Statement 30A", None),
+                       (16, "SEE EFILE ATTACHMENT", "362167757"), (17, "Exhibit 3000", None)])
         c.commit()
     policy = updates.policy
     with monkeypatch.context() as old:
-        old.setattr(disclosures, "decisive_category", lambda raw, donor: "")
-        old.setattr(updates, "policy", lambda args, **kw: policy(args, version=labels.PREVIOUS_POLICY))
+        if version == labels.SOURCE_POLICY:
+            old.setattr(disclosures, "decisive_category", lambda raw, donor: "")
+        old.setattr(labels, "_attachment_reference", lambda raw: False)
+        old.setattr(updates, "policy", lambda args, **kw: policy(args, version=version))
         old.setattr(resolver, "now_stamp", lambda: "previous")
         labels.reason.cache_clear()
         resolver.main(["--db", str(prior), "--full-refresh", "--track-updates"])
     labels.reason.cache_clear()
     with closing(sqlite3.connect(prior)) as c:
-        assert c.execute(f"SELECT resolved_ein FROM {resolver.RESOLVED_TABLE} WHERE grant_id=12").fetchone()[0] == "222338033"
-        assert set(labels.reviewed_ids(c, new_only=True)) == {11, 12, 13, 14}
+        if version == labels.SOURCE_POLICY:
+            assert c.execute(f"SELECT resolved_ein FROM {resolver.RESOLVED_TABLE} WHERE grant_id=12").fetchone()[0] == "222338033"
+        assert c.execute(f"SELECT match_status FROM {resolver.RESOLVED_TABLE} WHERE grant_id=15").fetchone()[0] != labels.FIRST_PASS_STATUS
+        expected = {11, 12, 13, 14, 15, 16} if version == labels.SOURCE_POLICY else {15, 16}
+        assert set(labels.reviewed_ids(c, since=version)) == expected
     for db in (stage, full):
         clone_fixture(prior, db)
     monkeypatch.setattr(resolver, "now_stamp", lambda: "updated")
@@ -108,6 +115,10 @@ def test_v4_upgrade_revisits_only_new_disclosures_and_preserves_filed_eins(tmp_p
         assert list(c.execute(sql)) == list(reference.execute(sql))
         rows = {i: (status, ein, stamp) for i, status, ein, stamp in c.execute(
             f"SELECT grant_id,match_status,resolved_ein,processed_at FROM {resolver.RESOLVED_TABLE}")}
-        assert rows[11] == rows[12] == rows[14] == (labels.FIRST_PASS_STATUS, "", "updated")
+        stamp = "updated" if version == labels.SOURCE_POLICY else "previous"
+        assert rows[11] == rows[12] == rows[14] == (labels.FIRST_PASS_STATUS, "", stamp)
+        assert rows[15] == (labels.FIRST_PASS_STATUS, "", "updated")
+        assert rows[16][1:] == ("362167757", "updated")
+        assert rows[17][-1] == "previous"
         assert rows[13][1] == "362167757"
         assert rows[10][-1] == rows[1][-1] == "previous"

@@ -183,12 +183,12 @@ def _update_locked(conn, prior, args, discoveries=None):
         raise ValueError("Prior release needs a completed --full-refresh --track-updates baseline.")
     checkpoint = prior.execute(f"SELECT * FROM {TABLE} WHERE id=1").fetchone()
     old_policies = (policy(args, legacy_names=True), policy(args, version="nonfuzzy_v2_filed_names"))
-    prior_labels = policy(args, version=nonspecific.PREVIOUS_POLICY)
-    if checkpoint is None or checkpoint["policy"] not in (*old_policies, policy(args, version="nonfuzzy_v3_filed_conflicts"), prior_labels, policy(args)):
+    prior_labels = tuple(policy(args, version=v) for v in nonspecific.LABEL_POLICIES)
+    if checkpoint is None or checkpoint["policy"] not in (*old_policies, policy(args, version="nonfuzzy_v3_filed_conflicts"), *prior_labels, policy(args)):
         raise ValueError("Prior resolution policy or checkpoint differs from this run.")
     transition = checkpoint["policy"] in old_policies
     upgrade_names = checkpoint["policy"] != policy(args)
-    new_only = checkpoint["policy"] == prior_labels
+    prior_version = json.loads(checkpoint["policy"])[0]
     if certified_exclusions(checkpoint) != exclusion_fingerprint(prior, include_comparisons=not transition):
         raise ValueError("Prior recipient EIN exclusions or competing identities have changed since certification.")
     old_sql = identities_sql(prior, legacy_names=checkpoint["policy"] == policy(args, legacy_names=True), with_facts=not transition)
@@ -215,7 +215,7 @@ def _update_locked(conn, prior, args, discoveries=None):
         new_values = tuple(new) if new is not None else None
         if transition and old_values is not None:
             old_values += (None, None)
-        lost_alias = upgrade_names and old is not None and nonspecific.reason(old["dba_name"], old["org_name"], new_only=new_only)
+        lost_alias = upgrade_names and old is not None and nonspecific.reason(old["dba_name"], old["org_name"], since=prior_version)
         if old_values == new_values and not lost_alias:
             continue
         # A tax-class or source-certification change is consulted only by the two-EIN conflict rule.
@@ -272,7 +272,7 @@ def _update_locked(conn, prior, args, discoveries=None):
                 if address_changes[reported]:
                     reopened.add(gid)
     if upgrade_names:
-        reopened.update(nonspecific.reviewed_ids(prior, new_only=new_only))
+        reopened.update(nonspecific.reviewed_ids(prior, since=prior_version))
     if transition:
         conn.execute(resolver.FILED_CONFLICT_INDEX)
         reopened.update(r[0] for r in prior.execute(f"SELECT grant_id FROM {resolver.RESOLVED_TABLE} WHERE match_status IN (?,?)",
