@@ -5,7 +5,7 @@ from pathlib import Path
 from grant_evidence_keys import name_key, relationship, valid_ein
 from grant_pilot_checks import protected, support
 from grant_pilot_evidence import PilotEvidence
-from grant_pilot_headers import confirm_headers
+from grant_pilot_headers import confirm_year_headers as confirm_headers
 from grant_pilot_packets import freeze, present, request_for
 from grant_pilot_run import requests
 from grant_pilot_transport import TERRA, SOL

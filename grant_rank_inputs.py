@@ -1,6 +1,6 @@
 """Prepare answer-blind, source-checked ranker inputs from selected grant IDs."""
 from grant_history_candidates import refresh
-from grant_pilot_headers import confirm_headers
+from grant_pilot_headers import confirm_year_headers as confirm_headers
 from release_bundle import require
 from stage_grant_pilot import build
 

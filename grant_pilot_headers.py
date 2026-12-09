@@ -175,3 +175,11 @@ def confirm_headers(main, xml_root, audit):
     for case in audit.values():
         _refresh(case, verified)
     return verified
+
+
+def confirm_year_headers(main, xml_root, audit):
+    """Verify each candidate's dated evidence before any review or ranking."""
+    from grant_year_evidence import expand_years
+
+    expand_years(main, audit)
+    return confirm_headers(main, xml_root, audit)

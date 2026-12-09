@@ -5,14 +5,14 @@ from grant_evidence_verify import related_label
 from grant_pilot_evidence import MAX_SITE, _shared_institution
 from grant_pilot_packets import present
 from grant_recipient_class import classify, status_values
-from grant_review_corroboration import collect as verify_donors
+from grant_review_corroboration import collect_dated
 from grant_review_footprint import collect as verify_role
 from grant_review_intake import inspect_payments
 from grant_review_stage import check_choice
 from grant_source_screen import screen
 from release_bundle import require
 
-VERSION = "grant-supervised-1.2"
+VERSION = "grant-supervised-1.3"
 EXACT = {"exact", "spacing"}
 
 
@@ -216,9 +216,9 @@ def resolve(main, evidence, root, record, original, gate, headers, *, manual_hol
     role = verify_role(main, root, record, [owner])
     if any(x["kind"] == "formed_later" for x in role.get(owner, ())):
         return kind, decision("E", "formed_later")
-    reports = verify_donors(evidence, main, root, record, {})
-    if (reports["competing"] or reports["crowded"]
-            or (set(reports["verified"]) | set(reports["unverified"])) - {owner}):
+    reports = collect_dated(evidence, main, root, record, owner)
+    if (reports["competing"] or reports["crowded"] or reports["unverified"]
+            or set(reports["verified"]) - {owner}):
         return kind, decision("E", "conflicting_or_incomplete_reports")
     result = dated_proof(main, item, owner, record["facts"]["candidates"][owner], headers,
                          reports["verified"].get(owner, []))

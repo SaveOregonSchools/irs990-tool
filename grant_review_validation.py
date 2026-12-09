@@ -2,7 +2,7 @@
 from copy import deepcopy
 
 from grant_history_candidates import refresh
-from grant_pilot_headers import confirm_headers
+from grant_pilot_headers import confirm_year_headers as confirm_headers
 from grant_rank_training import assess_ranks
 from grant_review_intake import group_label, identifier
 from grant_review_research import sweep

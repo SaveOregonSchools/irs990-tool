@@ -59,9 +59,17 @@ Use `grant_final_stage` for new cohorts. The older trial functions below it are 
 
 The frozen baseline was tested on two disjoint samples before the first-filing hold was introduced. Score the original blind result, including discrepancies. Keep later source review and offline replays separate. Report abstentions and unsupported proposals alongside agreement, and never treat a suggested EIN, a model vote or a reference label as permission to replace an existing decision.
 
+## Year-by-year evidence for staging
+
+Version `grant-supervised-1.3` checks nearby recipient filings for each distinct payment year, including sparse groups and new candidates introduced during search. Call `confirm_year_headers` after each candidate refresh and before ranking or assessing the group. Keep every target and withheld filing excluded. Every case must contain its own legal return references. Canonical lookup fills missing years without hiding the original sample or superseded claims.
+
+For deterministic proof, `collect_dated` verifies the underlying Schedule I payment in the selected filing and retains one payment per independent donor per reporting year. Each donor can count only once within any grant year's proof. A competing identity, crowded site or failed source check holds the group. An amountless description for the same EIN is neutral only when the source database and XML agree on the canonical row and both grant amounts are absent. It supplies no payment proof. Model-facing donor summaries remain bounded and cannot grant deterministic approval.
+
+Rebuild affected evidence and fingerprint the new policy before spending credits. Preserve earlier decisions in their original journals. Regression checks should compare whole groups, report the original payments separately from newly discovered group members, and keep expected results out of evidence discovery.
+
 ## Historical comparison with models disabled
 
-Use version `grant-supervised-1.2` in a fresh staging directory. Preserve the earlier journal and review decisions. A historical replay is a counterfactual comparison. It must never feed a replacement directly to an importer.
+Use a fresh staging directory and preserve the earlier journal and review decisions. A historical replay is a counterfactual comparison. It must never feed a replacement directly to an importer.
 
 1. Bind the source release and registry snapshot before work. Open source databases read-only. Reconcile the original XML payment by canonical filer and year, ordinal, name, address, amounts and file digest. A schedule heading, privacy notice or recipient pool cannot identify one beneficiary. Keep its source row and amount.
 2. Rebuild with prior choices masked. Exclude the payer, target filings and target rows from donor evidence. Use `route_all(..., enabled=False)`. Check every positive filing against the canonical return for its own EIN and year. A batch header cache can only verify a legal return included in that case's evidence.

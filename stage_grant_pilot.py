@@ -3,7 +3,7 @@
 from dataclasses import asdict
 from pathlib import Path
 
-from grant_pilot_headers import confirm_headers
+from grant_pilot_headers import confirm_year_headers
 
 from grant_pilot_checks import protected, support
 from grant_pilot_evidence import PilotEvidence
@@ -39,7 +39,7 @@ def seal(folder, xml_root, evidence, main, work, audit):
     folder = Path(folder)
     require(not folder.exists(), "Use a new directory for each cohort")
     receipt = check_release(evidence, _path(main), _path(work))
-    headers = confirm_headers(main, xml_root, audit)
+    headers = confirm_year_headers(main, xml_root, audit)
     checks = {}
     cases = []
     for tag, record in audit.items():

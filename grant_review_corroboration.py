@@ -10,7 +10,7 @@ from pathlib import Path
 import re
 from xml.etree import ElementTree as ET
 
-from grant_evidence_keys import name_key, valid_ein, site
+from grant_evidence_keys import name_key, relationship, valid_ein, site
 from grant_review_documents import _address, _name
 from grant_review_lookups import _public
 from grant_review_retrieval import _relation
@@ -116,7 +116,16 @@ def _xml(root, filename, row, expected):
                 sha256=sha256(raw).hexdigest())
 
 
+_NO_AMOUNT = object()
+
+
 def verify(main, root, row):
+    """Only verified positive payments can supply corroboration."""
+    result = _verify_claim(main, root, row, check_empty=False)
+    return None if result is _NO_AMOUNT else result
+
+
+def _verify_claim(main, root, row, *, check_empty):
     data = main.execute(_PROOF, (row["id"], row["filing"], row["ein"], row["donor"], row["year"])).fetchall()
     if len(data) != 1:
         return None
@@ -126,6 +135,10 @@ def verify(main, root, row):
         return None
     try:
         amounts = (_amount(cash), _amount(noncash))
+        if check_empty and cash is None and noncash is None:
+            # Some Schedule I entries only describe a supported organization.
+            # Confirm the exact canonical XML row before treating it as neutral.
+            return _NO_AMOUNT if _xml(root, filename, row, amounts) else None
         if not any(v is not None and v > 0 for v in amounts):
             return None
         return _xml(root, filename, row, amounts)
@@ -205,6 +218,46 @@ def collect(evidence, main, root, record, additions):
                 seen.add(row["filing"])
     return dict(verified=answers, crowded=limit, attempts=attempts, competing=len(raw) > 1,
                 unverified=sorted(set(raw) - set(answers)))
+
+
+def collect_dated(evidence, main, root, record, owner):
+    """Check all relevant claims for deterministic proof, independently of model sampling.
+
+    The indexed site limit and three-year rival screen in candidates still apply.
+    Each canonical donor return can support multiple target years. Keep one row
+    per donor and reporting year, then let dated_proof count each donor once in
+    each target year's window. Never substitute a good row for a failed check.
+    """
+    raw, crowded = candidates(evidence, record, {})
+    competing = bool(set(raw) - {owner})
+    if crowded or competing:
+        return dict(verified={}, crowded=crowded, attempts=0, competing=competing,
+                    unverified=sorted(raw))
+
+    item = record["input"]
+    years = {y + offset for y in item["years"] for offset in (-1, 0, 1)}
+    root = Path(root).resolve()
+    checked = {}
+    attempts = 0
+    for row in raw.get(owner, ()):
+        if row["year"] not in years:
+            continue
+        attempts += 1
+        proof = _verify_claim(main, root, row, check_empty=True)
+        if proof is _NO_AMOUNT:
+            continue
+        if not proof:
+            return dict(verified={}, crowded=False, attempts=attempts, competing=False,
+                        unverified=[owner])
+        # A variant from the same return must not displace an exact match.
+        exact = (proof["place"] == item["place"]
+                 and relationship(item["label"], proof["label"]) in {"exact", "spacing"})
+        key = proof["donor"], proof["year"]
+        priority = (not exact, proof["id"])
+        if key not in checked or priority < checked[key][0]:
+            checked[key] = priority, proof
+    answers = {owner: [checked[k][1] for k in sorted(checked)]} if checked else {}
+    return dict(verified=answers, crowded=False, attempts=attempts, competing=False, unverified=[])
 
 
 def messages(proof, candidates):

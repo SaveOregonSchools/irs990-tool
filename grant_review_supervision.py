@@ -3,7 +3,7 @@ from collections import Counter
 from copy import deepcopy
 
 from grant_history_candidates import refresh
-from grant_pilot_headers import confirm_headers
+from grant_pilot_headers import confirm_year_headers as confirm_headers
 from grant_rank_training import assess_ranks
 from grant_review_corroboration import collect as corroborate, messages
 from grant_review_footprint import collect as footprint
