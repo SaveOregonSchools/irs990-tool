@@ -2,6 +2,9 @@
 
 This guide covers the optional enhanced grant-recipient matching workflow.
 
+For a read-only evaluation against original filings and other donors, see
+[Recipient evidence in staging](deterministic-grant-evidence.md).
+
 The goal is to match raw IRS grant rows to recipient EINs as accurately as possible while keeping decisions explainable, reviewable, and reversible.
 
 Back up the database before running real write steps.
