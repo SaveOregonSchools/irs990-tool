@@ -32,6 +32,12 @@ FINISHED = {"verified", "verified_with_holds", "current", "current_with_holds"}
 
 def checked_config(path):
     cfg = load(path)
+    require(cfg.get("ai_provider", "ollama") in ("ollama", "codex"), "Invalid grant AI provider")
+    require(cfg.get("ai_mode", "review") in ("review", "apply"), "Invalid AI decision mode")
+    if cfg.get("ai_enabled") is True and cfg.get("ai_provider") == "codex":
+        import grant_codex
+        grant_codex.options(cfg.get("ai_groups_per_request", 5), cfg.get("ai_workers", 2),
+                            cfg.get("ai_credit_budget"))
     require(
         isinstance(cfg.get("ai_enabled"), bool)
         and isinstance(cfg.get("workers"), int)

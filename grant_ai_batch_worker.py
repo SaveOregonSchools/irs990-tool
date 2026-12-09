@@ -3,12 +3,11 @@
 r"""
 grant_ai_batch_worker.py
 
-Standalone Linux/Ollama worker for grant-recipient adjudication packets exported
-by grant_ai_assist_v1_26_batch_adjudication.py.
+Ollama or opt-in Codex CLI worker for grant-recipient packets exported by grant_ai_assist_v1.py.
 
 This script DOES NOT need the IRS 990 SQLite database. It reads JSONL packet files
-created on the Windows/database machine, sends each packet to a local or remote
-Ollama /api/chat endpoint, and writes importable decision JSONL files that can be
+created on the Windows/database machine, sends the evidence to the selected
+provider, and writes importable decision JSONL files that can be
 copied back to Windows and imported with:
 
     python grant_ai_assist_v1.py import-adjudication-decision-dir --in-dir <decision_dir> --dry-run
@@ -20,7 +19,7 @@ Key features:
       adjudication_packets_000001.jsonl -> decisions_000001.jsonl
 - Writes separate error files so failed model calls can be retried later.
 - Supports client-side parallel requests with --parallel-workers. Actual speedup
-  depends on Ollama server/model support for parallel generation.
+  depends on the local hardware or hosted service limits.
 - Disables thinking by default to avoid models returning only hidden reasoning
   and empty message.content.
 - v1.27 adds --error-retries / --retry-backoff-seconds for transient
@@ -44,13 +43,16 @@ The output files are importable by the Windows-side grant_ai_assist script.
 from __future__ import annotations
 
 import argparse
+from contextlib import closing
 import concurrent.futures as futures
 import hashlib
 import json
 import os
 import re
+import sqlite3
 import sys
 import time
+import uuid
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -180,15 +182,8 @@ def label_for_confidence(conf: float) -> str:
 
 
 def normalize_model_output(output: Dict[str, Any], packet: Dict[str, Any]) -> Dict[str, Any]:
-    """Normalize and lightly repair model output before Windows import.
-
-    Windows-side import remains the source of truth. This just reduces avoidable
-    invalid rows by fixing percent confidence, missing candidate_id when obvious,
-    and invalid decision names.
-    """
+    """Normalize local model formatting. Never infer a selection from prose or rank."""
     out = dict(output or {})
-    if "selected_candidate_id" in out and "candidate_id" not in out:
-        out["candidate_id"] = out.get("selected_candidate_id")
     decision = clean_text(out.get("decision")).upper()
     if decision not in ALLOWED_DECISIONS:
         decision = "HUMAN_REVIEW"
@@ -201,6 +196,9 @@ def normalize_model_output(output: Dict[str, Any], packet: Dict[str, Any]) -> Di
         conf = float(out.get("confidence"))
     except Exception:
         conf = 0.0 if decision in {"NO_MATCH", "HUMAN_REVIEW", "AMBIGUOUS"} else 0.5
+    if isinstance(out.get("confidence"), bool) or not (0 <= conf <= 100):
+        conf = 0.0
+        out["needs_human_review"] = True
     if conf > 1 and conf <= 100:
         conf = conf / 100.0
     if conf < 0 or conf > 1:
@@ -220,14 +218,7 @@ def normalize_model_output(output: Dict[str, Any], packet: Dict[str, Any]) -> Di
         rc = []
     out["reason_codes"] = [clean_text(r) for r in rc if clean_text(r)]
 
-    if "needs_human_review" not in out:
-        out["needs_human_review"] = decision in {"HUMAN_REVIEW", "AMBIGUOUS"} or conf < 0.9
-    else:
-        val = out.get("needs_human_review")
-        if isinstance(val, str):
-            out["needs_human_review"] = val.strip().lower() in {"1", "true", "yes", "y", "on"}
-        else:
-            out["needs_human_review"] = bool(val)
+    out["needs_human_review"] = out.get("needs_human_review") is not False
 
     if "explanation" not in out:
         out["explanation"] = ""
@@ -237,14 +228,6 @@ def normalize_model_output(output: Dict[str, Any], packet: Dict[str, Any]) -> Di
     candidate_ids.discard("")
     cand_id = clean_text(out.get("candidate_id"))
     if decision == "SELECT_CANDIDATE":
-        if not cand_id:
-            # Recover only when unambiguous.
-            text = " ".join([out.get("explanation", ""), " ".join(out.get("reason_codes", []))])
-            found = sorted(set(re.findall(r"\bC\d+\b", text)))
-            if len(found) == 1 and found[0] in candidate_ids:
-                cand_id = found[0]
-            elif len(candidate_ids) == 1:
-                cand_id = next(iter(candidate_ids))
         if cand_id not in candidate_ids:
             out["decision"] = "HUMAN_REVIEW"
             out["candidate_id"] = ""
@@ -383,7 +366,12 @@ def call_ollama(packet: Dict[str, Any], args: argparse.Namespace, extra_user_ins
     output = json.loads(cleaned)
     if not isinstance(output, dict):
         raise RuntimeError("Ollama content parsed but was not a JSON object")
-    return normalize_model_output(output, packet)
+    result = normalize_model_output(output, packet)
+    usage = getattr(args, "record_usage", None)
+    if usage:
+        usage(packet_signature(packet), {key: data.get(key) for key in
+              ("prompt_eval_count", "eval_count", "total_duration", "load_duration", "done_reason")})
+    return result
 
 
 def should_retry_candidate_id(output: Dict[str, Any]) -> bool:
@@ -418,6 +406,15 @@ def run_manifest_path(args: argparse.Namespace) -> Path:
 
 
 def run_settings(args: argparse.Namespace) -> Dict[str, Any]:
+    if getattr(args, "provider", "ollama") == "codex":
+        import grant_codex
+        return {
+            "provider": "codex", "model": grant_codex.MODEL, "format_mode": "schema",
+            "reasoning_effort": "low", "speed": "standard", "groups_per_request": args.groups_per_request,
+            "system_sha256": hashlib.sha256((get_system_prompt(args) + "\n" + grant_codex.INSTRUCTIONS).encode()).hexdigest(),
+            "schema_sha256": packet_input_sha256(grant_codex.schema(AI_DECISION_SCHEMA)),
+            "credit_rates": grant_codex.RATES,
+        }
     return {
         "model": args.model,
         "format_mode": args.format_mode,
@@ -439,6 +436,14 @@ def run_settings(args: argparse.Namespace) -> Dict[str, Any]:
     }
 
 
+def packet_file_sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
 def write_run_manifest(args: argparse.Namespace, files: Sequence[Path]) -> Path:
     output_dir = Path(args.output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -455,17 +460,27 @@ def write_run_manifest(args: argparse.Namespace, files: Sequence[Path]) -> Path:
         "settings": run_settings(args),
         "input_files": [p.name for p in files],
     }
+    if getattr(args, "provider", "ollama") == "codex":
+        manifest["packet_sha256"] = {p.name: packet_file_sha256(p) for p in files}
     if path.exists() and not args.overwrite:
         try:
             existing = json.loads(path.read_text(encoding="utf-8-sig"))
         except Exception as e:
             raise RuntimeError(f"Existing run manifest is not readable JSON: {path}: {e}") from e
-        if isinstance(existing, dict) and existing.get("settings") != manifest["settings"]:
+        if not isinstance(existing, dict) or existing.get("settings") != manifest["settings"]:
             raise RuntimeError(
                 f"Existing run manifest has different settings: {path}. "
                 "Use a fresh output directory or --overwrite to avoid mixed-run provenance."
             )
-    path.write_text(json.dumps(manifest, indent=2, sort_keys=True), encoding="utf-8")
+        if getattr(args, "provider", "ollama") == "codex":
+            if existing.get("input_files") != manifest["input_files"] or existing.get("decision_prefix") != manifest["decision_prefix"]:
+                raise ValueError("Codex packet set changed. Use a fresh output directory.")
+            if existing.get("packet_sha256") != manifest["packet_sha256"]:
+                raise ValueError("Packet changed since this Codex review started. Use a fresh output directory.")
+    tmp = path.with_name(path.name + "." + uuid.uuid4().hex + ".tmp")
+    with tmp.open("x", encoding="utf-8") as f:
+        json.dump(manifest, f, indent=2, sort_keys=True)
+    os.replace(tmp, path)
     return path
 
 
@@ -541,10 +556,18 @@ def process_file(input_path: Path, args: argparse.Namespace) -> Tuple[int, int, 
         out_path.unlink(missing_ok=True)
         err_path.unlink(missing_ok=True)
 
+    codex = getattr(args, "provider", "ollama") == "codex"
     done = existing_decision_inputs(out_path) if args.resume else {}
+    seen = set()
     packets = []
     for packet in read_jsonl(input_path):
         sig = packet_signature(packet)
+        if codex:
+            if not sig or sig in seen or sig != packet["input"]["grant_recipient_signature"]["signature_hash"]:
+                raise ValueError("Invalid, duplicated or mismatched grant signature")
+            seen.add(sig)
+            if sig in done and not done[sig]:
+                raise ValueError("Codex resume requires a complete packet fingerprint")
         if not sig:
             continue
         if sig in done:
@@ -562,6 +585,25 @@ def process_file(input_path: Path, args: argparse.Namespace) -> Tuple[int, int, 
 
     print(f"{input_path.name}: processing {total:,} packets -> {out_path.name} with {args.parallel_workers} worker(s)", flush=True)
     started = time.time()
+    if codex:
+        import grant_codex
+        saved = 0
+        with out_path.open("a", encoding="utf-8") as handle:
+            def save(batch, rows, rid):
+                nonlocal saved
+                for packet, output in zip(batch, rows, strict=True):
+                    rec = {"signature_hash": packet_signature(packet),
+                           "input_sha256": packet_input_sha256(packet["input"]), "output": output,
+                           "worker": {"processed_at": now_stamp(), "provider": "codex", "request_id": rid}}
+                    handle.write(json.dumps(rec, ensure_ascii=False, sort_keys=True) + "\n")
+                handle.flush()
+                saved += len(rows)
+                print(f"{input_path.name}: {saved}/{total} Codex reviews saved", flush=True)
+
+            grant_codex.run(packets, args, get_system_prompt(args), AI_DECISION_SCHEMA, save)
+        if saved != total:
+            raise RuntimeError("Incomplete Codex batch")
+        return saved, saved, 0
     ok_count = err_count = processed = 0
     with out_path.open("a", encoding="utf-8") as out_fh, err_path.open("a", encoding="utf-8") as err_fh:
         if args.parallel_workers <= 1:
@@ -610,14 +652,17 @@ def process_file(input_path: Path, args: argparse.Namespace) -> Tuple[int, int, 
 
 
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(description="Process grant AI adjudication packet JSONL files with Ollama and write importable decisions.")
+    p = argparse.ArgumentParser(description="Adjudicate grant packets with local Ollama or opt-in ChatGPT-signed-in Codex CLI.")
     src = p.add_mutually_exclusive_group(required=True)
     src.add_argument("--input-dir", help="Directory containing packet files")
     src.add_argument("--input-file", help="One packet JSONL file")
     p.add_argument("--pattern", default="adjudication_packets_*.jsonl", help="Glob pattern when using --input-dir")
     p.add_argument("--output-dir", required=True, help="Directory to write decisions_*.jsonl and errors_*.jsonl")
     p.add_argument("--decision-prefix", default="decisions")
-    p.add_argument("--model", default="gemma4:12b")
+    p.add_argument("--provider", choices=("ollama", "codex"), default="ollama")
+    p.add_argument("--groups-per-request", type=int, default=5, help="Codex only. Independent groups per call")
+    p.add_argument("--credit-budget", type=float, help="Estimated Codex credits per output directory")
+    p.add_argument("--model")
     p.add_argument("--ollama-url", default="http://127.0.0.1:11434/api/chat")
     p.add_argument("--format-mode", choices=["schema", "json", "none"], default="schema")
     p.add_argument("--num-ctx", type=int, default=8192)
@@ -649,7 +694,17 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     args = build_parser().parse_args(argv)
-    if args.stop_on_error and (args.parallel_workers != 1 or args.write_failures_as_human_review):
+    if args.provider == "codex":
+        import grant_codex
+        grant_codex.options(args.groups_per_request, args.parallel_workers, args.credit_budget)
+        if (args.model not in (None, grant_codex.MODEL) or args.omit_system_message
+                or args.write_failures_as_human_review or args.format_mode != "schema"
+                or args.overwrite or not args.resume or args.think or args.timeout <= 0):
+            raise ValueError("Codex requires Luna, schema mode, explicit instructions and resumable outputs")
+        args.model = grant_codex.MODEL
+    elif not args.model:
+        args.model = "gemma4:12b"
+    if args.provider == "ollama" and args.stop_on_error and (args.parallel_workers != 1 or args.write_failures_as_human_review):
         raise ValueError("--stop-on-error requires one worker and retryable error records.")
     files = iter_packet_files(args)
     if args.max_files:
@@ -657,6 +712,22 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if not files:
         print("No packet files found.", file=sys.stderr)
         return 2
+    if args.provider == "codex":
+        output = Path(args.output_dir)
+        output.mkdir(exist_ok=True, parents=True)
+        targets = [decision_output_path(p, output, args.decision_prefix) for p in files]
+        if (len(set(targets)) != len(targets) or any(p.parent != output for p in targets)
+                or args.run_manifest != "worker_run_manifest.json" or not args.decision_prefix.isidentifier()
+                or (not run_manifest_path(args).exists() and any(p.exists() for p in targets))):
+            raise ValueError("Codex requires distinct, manifest-bound decision files")
+        with closing(sqlite3.connect(output / "codex-run.lock", timeout=0)) as lock:
+            lock.execute("BEGIN EXCLUSIVE")
+            grant_codex.prepare_ledger(output, run_manifest_path(args).exists())
+            return process_files(args, files)
+    return process_files(args, files)
+
+
+def process_files(args, files):
     manifest_path = write_run_manifest(args, files)
     print(f"Run manifest written to {manifest_path}", flush=True)
     all_processed = all_ok = all_err = 0
@@ -668,6 +739,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         all_err += err
     elapsed = max(1.0, time.time() - started)
     print(f"All files complete: files={len(files):,}; processed={all_processed:,}; decisions={all_ok:,}; errors={all_err:,}; elapsed={elapsed:,.1f}s; overall_rate={all_processed/elapsed:,.2f}/sec", flush=True)
+    if args.provider == "codex":
+        usage = Path(args.output_dir) / "codex-usage.sqlite"
+        if usage.exists():
+            with closing(sqlite3.connect(usage.resolve().as_uri() + "?mode=ro", uri=True)) as db:
+                total, unknown = db.execute("SELECT sum(estimated_credits),sum(usage_json IS NULL) FROM requests").fetchone()
+                print(f"Estimated Codex credits including reservations: {total or 0:.4f}. "
+                      f"Unreported requests: {unknown or 0}.", flush=True)
     return 0
 
 

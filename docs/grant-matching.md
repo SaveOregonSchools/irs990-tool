@@ -12,7 +12,8 @@ Back up the database before running real write steps.
 |---|---|
 | `resolve_grant_recipients.py` | Deterministic first-pass grant-recipient matching. |
 | `grant_ai_assist_v1.py` | Identity building, recipient signatures, candidate generation, rule decisions, optional Ollama adjudication, imports, and applied views. |
-| `grant_ai_batch_worker.py` | Linux/Ollama worker for externally adjudicating exported packet batches. |
+| `grant_ai_batch_worker.py` | Resumable packet worker for local Ollama or opt-in Codex CLI review. |
+| `grant_codex.py` | Restricted GPT-6 Luna requests, case validation and estimated credit accounting. |
 | `refresh_data_stats.py` | Refreshes cached web-app database statistics after grant matching changes. |
 | `batch_enhanced_grant_matches.bat` | Windows launcher for the full enhanced matching rebuild workflow. |
 | `batch_enhanced_grant_matches.ps1` | PowerShell implementation used by the launcher. |
@@ -395,7 +396,16 @@ py grant_ai_assist_v1.py apply-decisions --full-refresh
 
 ## External Batch AI Adjudication
 
-For larger runs, export adjudication packets on Windows, process them with `grant_ai_batch_worker.py` on a Linux/Ollama server, then import the decision files back into the Windows database workflow.
+For larger runs, export adjudication packets and process them with `grant_ai_batch_worker.py`. Ollama remains the default. The examples below use the existing Linux/Ollama workflow. [Optional grant adjudication](automatic-updates.md#optional-grant-adjudication) covers staged Codex review, limits and the monthly switch.
+
+To review an existing packet directory separately with a signed-in native Codex CLI, run the worker from the repository on a trusted machine. Keep the output directory separate from Ollama. This example sends grant evidence to OpenAI and writes local results for review.
+
+```powershell
+py grant_ai_batch_worker.py --provider codex --input-dir exports\ai_packets --output-dir exports\luna_review --groups-per-request 5 --parallel-workers 2 --credit-budget 25
+py grant_ai_assist_v1.py import-adjudication-decision-dir --in-dir exports\luna_review --dry-run --fail-on-invalid --require-input-fingerprint --audit-dir exports\luna_review_audits
+```
+
+For either provider, fresh AI selections now need independent identity evidence, a confidence of at least 0.90 and no review request. Check `review_hold` in the audit's `model_options_json` for any additional restriction on a selected candidate. For Codex, the same field also includes a `request_id` that links to the usage ledger. Preserve the original packets, usage ledger, manifest and decisions together to resume an interrupted run.
 
 ### Export Packets
 

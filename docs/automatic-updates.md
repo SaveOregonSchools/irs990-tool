@@ -32,7 +32,7 @@ The filing review checks a campus-specific BMF ambiguity. A fraternity, sorority
 4. Rebuild enhanced identities and grant-recipient signatures on the stage. Compare actual identity profiles and token geography, including deletions, to the certified prior work database. Reuse unaffected fast positives, balanced positives and proven misses. Re-score new signatures and any signature that could gain or lose a candidate through an exact or geographical token lookup. Map copied candidates to current identity IDs through stable identity keys and preserve rank, scores, reasons and evidence. Changed scoring settings or an incomplete prior run prevent reuse.
 5. Revalidate historical non-rule decisions before running the reported-EIN, unidentifiable-recipient and candidate rules. The staged migration accepts an empty target decision layer or verifies that its rows exactly match the read-only source before replacing the staged copies. A current independent edit stops the migration. Eligible reviews retain their original input/output, model, options, prompt hash, timestamp and acceptance history. The staged policy also compares the evidence presented to the reviewer. Grant count, aggregate dollars and frequencies of otherwise identical first-pass statuses/methods can change. A changed ranked candidate, EIN, identity evidence, warning or missing review context sends the complete former decision to `held-reviews.jsonl`. The CSV accounts for every prior non-rule decision. The source release retains every original decision. Rule decisions are regenerated using current evidence.
 6. Apply the deterministic results and compare locally saved batch outputs against the current queue. `archive-reconciliation.csv` records each archived signature, its current disposition, output variants and original file and line. Set `--archive-root` to the decision directory or its parent containing `ai_decisions_*` folders. The default is `imports`. Supply the prior **applied** migration CSV with `--prior-review-audit`. The migration can restore a preserved adjudication when the original candidates and full review evidence return. An archived batch output by itself requires original-packet reconciliation. A previously quarantined case with materially changed candidates can enter the optional fresh-AI queue.
-7. With `--ai`, export eligible undecided groups, run the batch worker against the configured Ollama endpoint, strictly import its decisions and apply again. On an incremental update, a group enters the queue if it is new, a prior decision has reopened, its member grants have changed, or its packet evidence or ranked candidates have changed. The comparison uses the preceding main and grant-work databases. Regenerated timestamps and identity row numbers do not trigger a review. The first certified build considers the whole eligible queue when AI is enabled.
+7. With `--ai`, export eligible undecided groups, send them to the chosen provider and validate all results. Review mode stops at the audit. Apply mode imports the decisions, reconciles accepted matches and rechecks documentary evidence. On an incremental update, a group enters the queue if it is new, a prior decision has reopened, its member grants have changed, or its packet evidence or ranked candidates have changed. The comparison uses the preceding main and grant-work databases. Regenerated timestamps and identity row numbers do not trigger a review. The first certified build considers the whole eligible queue when AI is enabled.
 
    `--ai-min-total-amount` is inclusive and uses all grants grouped under the recipient signature. For example, two grants of $60,000 and $45,000 cross a $100,000 threshold together. To catch up after leaving AI off or lowering the threshold, use `--ai --ai-include-backlog` with the desired minimum. Archive holds, existing decisions and deterministic shortcuts still apply. An empty queue skips the worker. A model failure leaves the packet open for retry. Late results must match the SHA-256 of the entire current input, including amounts and ranked candidates.
 8. Review the retained/held decisions and grant statistics. The runner checks both SQLite files, the candidate run ledger, exact counts, signature-to-grant coverage, adjudicated decision references and the final query view. `run-state.json` records inputs, settings, timing and completion. `matching.log` reports the counts re-scored and reused. Publication is a separate operation.
@@ -56,6 +56,39 @@ python stage_grant_update.py @grantStage
 ```
 
 The last command prints the plan. Add `--execute --bootstrap` to build the first certified stage, or `--execute` for later staged updates. AI defaults off. Add `--ai --ai-min-total-amount 100000` for the example threshold. Supply `--model` and `--ollama-url` for the grant worker, or use `IRS_GRANT_AI_MODEL` and `IRS_GRANT_AI_OLLAMA_URL`. Use `--omit-system-message` for a grant Modelfile that embeds the system prompt. Keep the same frozen inputs and run directory for `--resume`. If a review migration reports that its database transaction committed before its reports were published, recover the named audit artifacts before resuming. [Decision migration recovery](grant-matching.md)
+
+### Optional grant adjudication
+
+AI remains off unless `--ai` or monthly `ai_enabled: true` is explicit. The local provider is Ollama. Existing Ollama commands, including the custom grant model, remain supported. With AI enabled, Ollama defaults to apply mode and Codex defaults to review mode. Choose the mode explicitly for repeatable deployments. No failure switches providers.
+
+For an isolated Codex review, append these flags to the staging command. The amounts and concurrency are examples.
+
+```text
+--ai --ai-provider codex --ai-mode review --ai-min-total-amount 100000
+--ai-groups-per-request 5 --ai-workers 2 --ai-credit-budget 25
+```
+
+The corresponding monthly configuration fragment keeps AI **disabled**.
+
+```json
+{
+  "ai_enabled": false,
+  "ai_provider": "codex",
+  "ai_mode": "review",
+  "ai_min_total_amount": 100000,
+  "ai_groups_per_request": 5,
+  "ai_workers": 2,
+  "ai_credit_budget": 25
+}
+```
+
+Use the native Codex CLI with a ChatGPT sign-in on a trusted local machine. Only the Codex option sends grant evidence to OpenAI. It requires a positive estimated credit budget. It pins GPT-6 Luna at standard speed with low reasoning, excludes API credentials, disables shell, plugins, apps, web search and memories, and runs ephemeral read-only sessions from temporary folders. The CLI receives recipient evidence and candidate fields. Database paths, answer keys and prior adjudication results stay local. Check the account's data settings before using this provider.
+
+Each export file contains up to 250 packets. Codex sends 1–20 groups per request with 1–8 simultaneous processes. These are local operating limits. Each case has distinct candidate IDs. Reordered, missing, foreign or repeated IDs stop validation. The CLI uses ordinary Codex billing. The OpenAI Batch API discount does not apply.
+
+`decisions/codex-usage.sqlite` records each request's prompt hash, reported tokens, elapsed time, group count and estimated credits. Each dispatch reserves estimated usage, including pending requests. A timeout without usage retains the reservation. A response can exceed its reservation, so this setting cannot guarantee an exact billing cap. Check the [credit rates](https://learn.chatgpt.com/docs/pricing?codex-pricing-plans=individual#token-rates) before a large new run. The worker rejects API-key fallback. A failed batch can be resumed with the same settings. Keep the decisions, usage ledger and manifest together. Resume checks the original file hashes, including groups waiting to be sent. A missing ledger stops the job. A standalone worker can be rerun with an explicitly increased budget. The monthly job checks its saved configuration on resume.
+
+Review mode generates `review-audits` against read-only databases. It never imports or applies model decisions. Application requires `--ai-mode apply` or the monthly equivalent. Before import the staging job checks coverage and input hashes. A new selection must have an explicit candidate ID, or keep a listed, usable reported EIN. Automatic acceptance requires at least 0.90 confidence, no human review flag, strong name and ZIP evidence, and either an exact address or a matching reported EIN. A competing supported EIN, a BMF sort name, a conflicting filing or a documented exclusion holds the selection for review. Existing reviewed decisions retain their previous acceptance state when the historical evidence checks still pass. This does not change deterministic matching rules or the Ask Database provider.
 
 To compare AI workloads before enabling the worker, run the batch exporter in estimate mode against a verified staging pair. It prints the eligible recipient groups, represented grant rows and dollars at each inclusive cutoff. Supply the archive reconciliation from the same run so held historical decisions stay out of the queue.
 

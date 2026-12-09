@@ -46,3 +46,11 @@ eo-bmf/
 
 # Temp adjudication folder
 adj/
+
+# Standalone grant adjudication output outside an import or export directory
+codex-usage.sqlite*
+codex-run.lock*
+adjudication_packets_*.jsonl
+decisions_*.jsonl
+errors_*.jsonl
+worker_run_manifest.json
