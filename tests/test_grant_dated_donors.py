@@ -60,6 +60,19 @@ def fixture(tmp_path):
         yield db, record, add
 
 
+@pytest.mark.parametrize("cash,noncash", [(2, -3), (-1, 2), (3, -1)])
+def test_mixed_sign_adjustment_is_not_a_payment_witness(fixture, tmp_path, cash, noncash):
+    db, record, add = fixture
+    path = add(2)
+    db.execute("UPDATE grants SET cash_grant_amt=?, non_cash_assistance_amt=? WHERE id=2",
+               (cash, noncash))
+    amounts = (f"<CashGrantAmt>{cash}</CashGrantAmt>"
+               f"<NonCashAssistanceAmt>{noncash}</NonCashAssistanceAmt>")
+    path.write_text(path.read_text().replace("<CashGrantAmt>2</CashGrantAmt>", amounts))
+    result = collect_dated(db, db, tmp_path, record, OWNER)
+    assert result["unverified"] == [OWNER] and not result["verified"]
+
+
 def test_repeated_donors_supply_every_year_but_count_once_per_year(fixture, tmp_path):
     db, record, add = fixture
     item = record["input"]

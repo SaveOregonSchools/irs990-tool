@@ -139,7 +139,9 @@ def _verify_claim(main, root, row, *, check_empty):
             # Some Schedule I entries only describe a supported organization.
             # Confirm the exact canonical XML row before treating it as neutral.
             return _NO_AMOUNT if _xml(root, filename, row, amounts) else None
-        if not any(v is not None and v > 0 for v in amounts):
+        # Reversals or mixed-sign adjustments cannot establish a positive payment.
+        if (any(v is not None and v < 0 for v in amounts)
+                or not any(v is not None and v > 0 for v in amounts)):
             return None
         return _xml(root, filename, row, amounts)
     except (ET.ParseError, OSError, ValueError, InvalidOperation, OverflowError):
