@@ -282,6 +282,13 @@ def present(case_id, item, facts):
         from grant_review_stage import public_notes
 
         warnings.extend(public_notes(facts["review"], candidates, item["target_donors"]))
+    if "challenge" in facts:
+        extra = facts["challenge"]
+        require(set(extra) == {"source", "scale"}
+                and set(extra["scale"]) <= set(item["eids"]), "Invalid review evidence")
+        warnings.extend(extra["source"])
+        for z in candidates:
+            warnings.extend(z["id"] + " — " + line for line in extra["scale"].get(z["ein"], []))
     return dict(
         case_id=case_id,
         payee=item["name"],
