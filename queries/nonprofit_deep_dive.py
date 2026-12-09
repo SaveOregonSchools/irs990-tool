@@ -1,7 +1,9 @@
 import html
+import json
 import os
 import sqlite3
 from collections import defaultdict
+from contextlib import closing
 from pathlib import Path, PurePosixPath
 from typing import Dict, Iterable, List, Optional, Tuple
 
@@ -168,7 +170,66 @@ def _resolved_inventory_source(relative_path: object, legacy_source_file: object
     return legacy if legacy.is_file() else None
 
 
+def _acquired_filing_source(filing_id: str) -> Optional[Path]:
+    """Resolve a new filing only through a completed, hash-verified IRS batch."""
+    configured = (os.getenv("IRS_XML_ACQUISITION_ROOT") or "").strip()
+    if not configured or not Path(configured).is_absolute():
+        return None
+
+    from inspect_irs_filing_batches import BATCH_RE, XML_FILENAME_RE
+    from stage_irs_filing_batches import checked_file
+
+    filename = filing_id + ".xml"
+    match = XML_FILENAME_RE.fullmatch(filename)
+    if not match:
+        return None
+    try:
+        with closing(connect_ro()) as main:
+            filing = main.execute(
+                "SELECT source_file, ein, return_type FROM returns WHERE filing_id = ?", (filing_id,)
+            ).fetchone()
+        if not filing or not filing[0]:
+            return None
+        # The stored machine-specific path only identifies a batch. Never open it directly.
+        source = PurePosixPath(filing[0].replace("\\", "/"))
+        batch = source.parent.name
+        if source.name != filename or not BATCH_RE.fullmatch(batch):
+            return None
+        root = Path(configured).resolve(strict=True)
+        xml = root / batch / filename
+        receipt = root / ".acquisition" / batch / "receipt.sqlite"
+        if xml.resolve(strict=True) != xml or receipt.resolve(strict=True) != receipt:
+            return None
+        with closing(sqlite3.connect(receipt.as_uri() + "?mode=ro", uri=True)) as conn:
+            conn.execute("PRAGMA trusted_schema = OFF")
+            meta = dict(conn.execute(
+                "SELECT name, value FROM metadata WHERE name IN ('batch', 'completed_at', 'preflight_verified_at')"
+            ))
+            if (json.loads(meta["batch"]) != batch or not json.loads(meta["completed_at"])
+                    or not json.loads(meta["preflight_verified_at"])):
+                return None
+            row = conn.execute(
+                """SELECT archive_member, xml_bytes, xml_sha256, preflight_json FROM files
+                   WHERE object_id = ? AND disposition IN ('preflight_ok', 'preflight_with_caveats')""",
+                (match["object_id"],),
+            ).fetchone()
+        if not row or PurePosixPath(row[0]).name != filename:
+            return None
+        audit = json.loads(row[3])
+        if (audit["status"], audit["filing_id"], audit["ein"], audit["return_type"]) != (
+            "ok", filing_id, filing[1], filing[2]
+        ):
+            return None
+        checked_file(xml, row[1], row[2])
+        return xml
+    except (KeyError, OSError, TypeError, ValueError, sqlite3.Error):
+        return None
+
+
 def _preferred_inventory_source(rows, filing_id: str) -> Optional[Path]:
+    # Existing quarantine and duplicate decisions take precedence over later acquisitions.
+    if not rows:
+        return _acquired_filing_source(filing_id)
     candidates = []
     for row in rows:
         relative_path = row[2]
