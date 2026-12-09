@@ -2337,16 +2337,38 @@ def build_views_indexes(conn: sqlite3.Connection) -> None:
     conn.commit()
 
 
+# Keep the ordering identical for complete rebuilds and incremental appends.
+CANONICAL_ORDER = "(r.return_ts IS NOT NULL) DESC, r.return_ts DESC, IFNULL(r.amended_return_ind, '0') DESC, r.filing_id DESC"
+
+
+def refresh_appended_canonical(conn: sqlite3.Connection, filing_ids) -> int:
+    """Re-rank just the organization/year pairs affected by verified, append-only filings."""
+    conn.execute("CREATE TEMP TABLE IF NOT EXISTS appended_canonical_keys (ein TEXT, tax_year INTEGER, PRIMARY KEY(ein,tax_year)) WITHOUT ROWID")
+    conn.execute("DELETE FROM temp.appended_canonical_keys")
+    conn.executemany("""INSERT OR IGNORE INTO temp.appended_canonical_keys
+        SELECT ein,tax_year FROM returns WHERE filing_id=? AND tax_year IS NOT NULL AND return_type IN ('990','990EZ','990PF')""",
+        ((filing_id,) for filing_id in filing_ids))
+    keys = conn.execute("SELECT ein,tax_year FROM temp.appended_canonical_keys ORDER BY ein,tax_year")
+    columns = "ein,tax_year,filing_id,return_type,return_ts,amended_return_ind,period_end"
+    conn.executemany(f"""INSERT OR REPLACE INTO canonical_by_ein_year ({columns})
+        SELECT {columns} FROM returns r WHERE r.ein=? AND r.tax_year=? AND r.return_type IN ('990','990EZ','990PF')
+        ORDER BY {CANONICAL_ORDER} LIMIT 1""", keys)
+    count = conn.execute("SELECT count(*) FROM temp.appended_canonical_keys").fetchone()[0]
+    conn.execute("DROP TABLE temp.appended_canonical_keys")
+    conn.commit()
+    return count
+
+
 def rebuild_canonical(conn: sqlite3.Connection) -> None:
     conn.execute('DELETE FROM canonical_by_ein_year')
-    conn.executescript("""
+    conn.executescript(f"""
         INSERT OR REPLACE INTO canonical_by_ein_year (ein, tax_year, filing_id, return_type, return_ts, amended_return_ind, period_end)
         SELECT ein, tax_year, filing_id, return_type, return_ts, amended_return_ind, period_end
         FROM (
           SELECT r.ein, r.tax_year, r.filing_id, r.return_type, r.return_ts, r.amended_return_ind, r.period_end,
                  ROW_NUMBER() OVER (
                    PARTITION BY r.ein, r.tax_year
-                   ORDER BY (r.return_ts IS NOT NULL) DESC, r.return_ts DESC, IFNULL(r.amended_return_ind, '0') DESC, r.filing_id DESC
+                   ORDER BY {CANONICAL_ORDER}
                  ) AS rn
           FROM returns r
           WHERE r.tax_year IS NOT NULL AND r.return_type IN ('990','990EZ','990PF')

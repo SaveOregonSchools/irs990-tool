@@ -27,6 +27,7 @@ import urllib.request
 import zipfile
 from contextlib import contextmanager
 from dataclasses import dataclass
+from functools import cached_property
 from datetime import date, datetime, timezone
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
@@ -140,7 +141,7 @@ class SourceCandidate:
     def display_name(self) -> str:
         return str(self.path) + ("::" + self.member if self.member else "")
 
-    @property
+    @cached_property
     def source_key(self) -> str:
         identity = str(self.path.resolve()) + "\x1f" + (self.member or "")
         return hashlib.sha256(identity.encode("utf-8")).hexdigest()

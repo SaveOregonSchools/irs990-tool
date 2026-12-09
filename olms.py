@@ -1507,7 +1507,7 @@ def build_irs_matches(
 
     if irs_db_path is not None and Path(irs_db_path).exists() and target_names:
         path = Path(irs_db_path).expanduser().resolve()
-        irs = sqlite3.connect(f"file:{path.as_posix()}?mode=ro&immutable=1", uri=True)
+        irs = sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)
         try:
             batch: List[Tuple[str, str, str, str, str, str, str]] = []
             cursor = irs.execute("SELECT ein,org_name,dba_name,city,state,zip FROM returns")
@@ -1551,31 +1551,31 @@ def build_irs_matches(
     for org in org_rows:
         f_num = int(org["f_num"])
         variants = _organization_name_variants(org)
-        candidates: Dict[Tuple[str, str], sqlite3.Row] = {}
+        # Keep the strongest filed location for each name and EIN. An older
+        # address for the same filer must not displace a supported location.
+        best = {}
+        org_zip = zip5(org["zip"])
+        org_city = normalize_name(org["city"])
+        org_state = normalize_name(org["state"])
         for variant in variants:
             for candidate in conn.execute(
                 "SELECT * FROM irs_identity_candidates WHERE name_norm=?", (variant,)
             ):
-                candidates[(candidate["ein"], candidate["irs_name"])] = candidate
-        scored = []
-        for candidate in candidates.values():
-            same_zip = bool(zip5(org["zip"]) and zip5(org["zip"]) == candidate["irs_zip"])
-            same_city_state = bool(
-                normalize_name(org["city"]) and normalize_name(org["city"]) == normalize_name(candidate["irs_city"])
-                and normalize_name(org["state"]) == normalize_name(candidate["irs_state"])
-            )
-            same_state = bool(
-                normalize_name(org["state"]) and normalize_name(org["state"]) == normalize_name(candidate["irs_state"])
-            )
-            if same_zip:
-                score, method, confidence = 1.0, "EXACT_NAME_ZIP5", 0.99
-            elif same_city_state:
-                score, method, confidence = 0.9, "EXACT_NAME_CITY_STATE", 0.97
-            elif same_state:
-                score, method, confidence = 0.5, "EXACT_NAME_STATE_REVIEW", 0.80
-            else:
-                score, method, confidence = 0.0, "EXACT_NAME_LOCATION_MISMATCH", 0.55
-            scored.append((candidate, score, method, confidence))
+                same_state = bool(org_state and org_state == normalize_name(candidate["irs_state"]))
+                if org_zip and org_zip == candidate["irs_zip"]:
+                    score, method, confidence = 1.0, "EXACT_NAME_ZIP5", 0.99
+                elif same_state and org_city and org_city == normalize_name(candidate["irs_city"]):
+                    score, method, confidence = 0.9, "EXACT_NAME_CITY_STATE", 0.97
+                elif same_state:
+                    score, method, confidence = 0.5, "EXACT_NAME_STATE_REVIEW", 0.80
+                else:
+                    score, method, confidence = 0.0, "EXACT_NAME_LOCATION_MISMATCH", 0.55
+                key = (candidate["ein"], candidate["irs_name"])
+                order = (-score, candidate["irs_state"], candidate["irs_city"],
+                         candidate["irs_zip"], candidate["source_kind"], variant)
+                if key not in best or order < best[key][0]:
+                    best[key] = (order, (candidate, score, method, confidence))
+        scored = [best[key][1] for key in sorted(best)]
         strong_eins = {item[0]["ein"] for item in scored if item[1] >= 0.9 and item[0]["ein"] not in rejected[f_num]}
         accepted_ein = next(iter(strong_eins)) if len(strong_eins) == 1 else None
         if not scored:
@@ -1681,11 +1681,11 @@ def build_irs_matches(
         conn.executescript(
             """
             DROP TABLE IF EXISTS temp_counterparty_irs_matches;
-            CREATE TEMP TABLE temp_counterparty_irs_matches AS
-            SELECT cp.counterparty_id, MIN(c.ein) AS ein,
-                   CASE WHEN cp.zip5<>'' AND cp.zip5=c.irs_zip THEN 'EXACT_NAME_ZIP5'
-                        ELSE 'EXACT_NAME_CITY_STATE' END AS method,
-                   CASE WHEN cp.zip5<>'' AND cp.zip5=c.irs_zip THEN 0.99 ELSE 0.97 END AS confidence
+            CREATE TEMP TABLE temp_counterparty_irs_matches (
+                counterparty_id TEXT PRIMARY KEY, ein TEXT, zip_match INTEGER
+            ) WITHOUT ROWID;
+            INSERT INTO temp_counterparty_irs_matches
+            SELECT cp.counterparty_id, MIN(c.ein), MAX(cp.zip5<>'' AND cp.zip5=c.irs_zip)
             FROM counterparties cp
             JOIN irs_identity_candidates c ON c.name_norm=cp.canonical_name_norm
             WHERE (cp.zip5<>'' AND cp.zip5=c.irs_zip)
@@ -1693,12 +1693,15 @@ def build_irs_matches(
             GROUP BY cp.counterparty_id
             HAVING COUNT(DISTINCT c.ein)=1;
 
-            UPDATE counterparties
-            SET matched_ein=(SELECT m.ein FROM temp_counterparty_irs_matches m WHERE m.counterparty_id=counterparties.counterparty_id),
-                match_status='MATCHED_HIGH_CONFIDENCE',
-                match_method=(SELECT m.method FROM temp_counterparty_irs_matches m WHERE m.counterparty_id=counterparties.counterparty_id),
-                match_confidence=(SELECT m.confidence FROM temp_counterparty_irs_matches m WHERE m.counterparty_id=counterparties.counterparty_id)
-            WHERE counterparty_id IN (SELECT counterparty_id FROM temp_counterparty_irs_matches);
+            UPDATE counterparties AS cp
+            SET matched_ein=m.ein, match_status='MATCHED_HIGH_CONFIDENCE',
+                match_method=CASE WHEN m.zip_match THEN 'EXACT_NAME_ZIP5' ELSE 'EXACT_NAME_CITY_STATE' END,
+                match_confidence=CASE WHEN m.zip_match THEN 0.99 ELSE 0.97 END
+            FROM temp_counterparty_irs_matches AS m WHERE cp.counterparty_id=m.counterparty_id;
+            UPDATE counterparties AS cp
+            SET matched_ein=NULL, match_status='UNMATCHED', match_method=NULL, match_confidence=NULL
+            WHERE cp.match_status='MATCHED_HIGH_CONFIDENCE'
+              AND NOT EXISTS(SELECT 1 FROM temp_counterparty_irs_matches m WHERE m.counterparty_id=cp.counterparty_id);
             DROP TABLE temp_counterparty_irs_matches;
             """
         )
@@ -1874,7 +1877,7 @@ def _delete_refreshed_years(conn: sqlite3.Connection, years: Sequence[int]) -> N
 
 
 def _copy_database(source: Path, destination: Path) -> None:
-    source_conn = sqlite3.connect(f"file:{source.as_posix()}?mode=ro", uri=True)
+    source_conn = sqlite3.connect(source.resolve(strict=True).as_uri() + "?mode=ro", uri=True)
     destination_conn = sqlite3.connect(destination)
     try:
         source_conn.backup(destination_conn)
