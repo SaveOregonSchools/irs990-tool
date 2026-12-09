@@ -7,6 +7,7 @@ import pytest
 
 import grant_ai_assist_v1 as grant_ai
 import resolve_grant_recipients as grant_resolver
+import stage_grant_update as stage
 from risk_source_identity import (
     ensure_risk_source_identity,
     read_risk_source_identity,
@@ -192,6 +193,85 @@ def _seed_source_identity(path: Path):
         return identity
     finally:
         conn.close()
+
+
+def test_staged_reconciliation_matches_full_rebuild_and_preserves_unchanged_timestamps(tmp_path, monkeypatch):
+    prior_main, prior_work = tmp_path / "prior.db", tmp_path / "prior-work.db"
+    main, work = tmp_path / "stage.db", tmp_path / "work.db"
+    reference, ref_work = tmp_path / "full.db", tmp_path / "full-work.db"
+    for db in (prior_main, main, reference):
+        _build_main(db)
+    for db in (prior_work, work, ref_work):
+        _build_work(db)
+    a = argparse.Namespace(db=main, work_db=work, prior_db=prior_main, prior_work_db=prior_work, min_free_gib=0)
+    assert stage.reconcile_applied(a) == (1, 1, 1)
+    grant_ai.cmd_apply_decisions(_args(reference, ref_work))
+    actual, visible = _visible_layer(main)
+    ref, ref_visible = _visible_layer(reference)
+    assert [r[:-1] for r in actual] == [r[:-1] for r in ref] and visible == ref_visible
+    with sqlite3.connect(main) as c:
+        c.execute("UPDATE grant_recipient_ai_applied SET applied_at='original time'")
+    assert stage.reconcile_applied(a) == (1, 0, 0)
+    assert _visible_layer(main)[0][0][-1] == "original time"
+    with sqlite3.connect(main) as c:
+        c.execute("UPDATE grant_recipient_ai_decision SET selected_name='Updated name'")
+    assert stage.reconcile_applied(a) == (1, 1, 0)
+    assert _visible_layer(main)[0][0][3] == "Updated name"
+    with sqlite3.connect(main) as c:
+        c.execute("UPDATE grant_recipient_ai_decision SET auto_accept=0")
+    before = _visible_layer(main)
+    with monkeypatch.context() as patch:
+        def fail(conn):
+            raise RuntimeError("interrupted publication")
+        patch.setattr(grant_ai, "_create_final_view", fail)
+        with pytest.raises(RuntimeError, match="interrupted publication"):
+            stage.reconcile_applied(a)
+    assert _visible_layer(main) == before
+    assert stage.reconcile_applied(a) == (0, 0, 1)
+    assert _visible_layer(main)[0] == []
+    a.db = prior_main
+    with pytest.raises((ValueError, RuntimeError), match="database"):
+        stage.reconcile_applied(a)
+    assert _visible_layer(prior_main)[0][0][1] == "SIG_OLD"
+
+
+@pytest.mark.parametrize("model", [
+    "rule:reported_ein_identity_lookup", "rule:reported_ein_address_location",
+    "rule:reported_ein_from_filing_unverified",
+])
+def test_filed_correction_takes_precedence_per_payment(tmp_path, monkeypatch, model):
+    path = tmp_path / "stage.db"
+    _build_main(path)
+    monkeypatch.setattr(grant_ai, "SIG_GRANT_TABLE", "main.placements")
+    with sqlite3.connect(path) as conn:
+        conn.executescript("""
+            DELETE FROM grant_recipient_resolved;
+            DELETE FROM grant_recipient_ai_applied;
+            ALTER TABLE grant_recipient_resolved ADD COLUMN match_method TEXT;
+            ALTER TABLE grant_recipient_resolved ADD COLUMN match_status TEXT;
+            ALTER TABLE grant_recipient_resolved ADD COLUMN recipient_reported_ein TEXT;
+            CREATE TABLE placements(grant_id INTEGER PRIMARY KEY,signature_hash TEXT);
+        """)
+        conn.execute("UPDATE grant_recipient_ai_decision SET model=?", (model,))
+        methods = ("filed_identity_corrected", "filed_schedule_corrected", "filed_counterparty_identified",
+                   "name_address_match", "filed_identity_reported", "filed_identity_corrected")
+        for gid, method in enumerate(methods, 1):
+            resolved = "111111111" if gid == 6 else "222222222"
+            conn.execute("INSERT INTO grant_recipient_resolved VALUES (?,?,?,?,?,?,?)",
+                         (gid, resolved, "Named recipient", .99, method, "name_address_high_confidence", "111111111"))
+            conn.execute("INSERT INTO placements VALUES (?, 'SIG_CURRENT')", (gid,))
+            conn.execute("INSERT INTO grant_recipient_ai_applied VALUES (?, 'SIG_CURRENT','111111111','Reported',"
+                         ".97,'KEEP_REPORTED_EIN',?,'prior time')", (gid, model))
+        source, params = grant_ai._applied_source_sql(None, conn=conn)
+        assert {row[0] for row in conn.execute(source, params)} == {4, 5, 6}
+        assert grant_ai.remove_superseded_reported_shortcuts(conn) == 3
+        assert grant_ai.remove_superseded_reported_shortcuts(conn) == 0
+        assert list(conn.execute("SELECT grant_id,applied_at FROM grant_recipient_ai_applied ORDER BY grant_id")) == [
+            (4, "prior time"), (5, "prior time"), (6, "prior time")]
+        assert conn.execute("SELECT model FROM grant_recipient_ai_decision").fetchone() == (model,)
+        for reviewed_model in ("archived-review-model", "rule:candidate_evidence"):
+            conn.execute("UPDATE grant_recipient_ai_decision SET model=?", (reviewed_model,))
+            assert {row[0] for row in conn.execute(source, params)} == set(range(1, 7))
 
 
 def test_apply_full_refresh_refuses_typo_without_creating_work_db(tmp_path):
@@ -519,7 +599,7 @@ def test_deterministic_resolver_preserves_database_id_and_rotates_revision(
     sqlite3.connect(main).close()
     identity_before = _seed_source_identity(main)
 
-    monkeypatch.setattr(grant_resolver, "build_org_index", lambda _conn: object())
+    monkeypatch.setattr(grant_resolver, "build_org_index", lambda _conn, *, enable_fuzzy: object())
     monkeypatch.setattr(
         grant_resolver,
         "process",

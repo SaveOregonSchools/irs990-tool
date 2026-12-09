@@ -13,6 +13,7 @@
 from typing import List, Tuple, Iterable, Optional
 from collections import OrderedDict
 from common import connect_ro, normalize_eins
+from queries import _grant_review_query as review_query
 
 META = {
     "key": "ngo_grants_io",
@@ -404,58 +405,8 @@ JOIN latest_names ln ON ln.ln_ein    = rf.ein
 ORDER BY rf.ein, j.tax_year DESC, total_amount DESC, j.recipient_name, j.recipient_ein
 """
 
-_ENHANCED_GSRC_CTE_BODY = """
-  SELECT
-    rr.grant_id,
-    rr.filing_id,
-    rr.recipient_reported_ein,
-    rr.recipient_reported_name,
-    rr.recipient_city,
-    rr.recipient_state,
-    rr.recipient_zip,
-    rr.cash_amount,
-    rr.noncash_amount,
-    rr.purpose,
-    CASE WHEN aa.selected_ein IS NOT NULL AND aa.selected_ein <> '' THEN aa.selected_ein ELSE rr.resolved_ein END AS final_resolved_ein,
-    CASE WHEN aa.selected_ein IS NOT NULL AND aa.selected_ein <> '' THEN aa.selected_name ELSE rr.resolved_org_name END AS final_resolved_org_name,
-    CASE
-      WHEN aa.selected_ein IS NOT NULL AND aa.selected_ein <> '' AND aa.model='rule:reported_ein_identity_lookup' THEN 'reported_ein_identity_lookup'
-      WHEN aa.selected_ein IS NOT NULL AND aa.selected_ein <> '' AND aa.model='rule:reported_ein_address_location' THEN 'reported_ein_address_location'
-      WHEN aa.selected_ein IS NOT NULL AND aa.selected_ein <> '' AND aa.model='rule:reported_ein_from_filing_unverified' THEN 'reported_ein_from_filing_unverified'
-      WHEN aa.selected_ein IS NOT NULL AND aa.selected_ein <> '' AND aa.model LIKE 'rule:reported_ein%' THEN 'reported_ein_rule'
-      WHEN aa.selected_ein IS NOT NULL AND aa.selected_ein <> '' AND aa.model LIKE 'rule:%' THEN 'deterministic_rule'
-      WHEN aa.selected_ein IS NOT NULL AND aa.selected_ein <> '' THEN 'ai_adjudicated'
-      ELSE 'deterministic'
-    END AS final_match_source,
-    CASE WHEN aa.selected_ein IS NOT NULL AND aa.selected_ein <> '' THEN aa.ai_confidence ELSE rr.confidence END AS final_confidence,
-    rr.match_status,
-    rr.match_method,
-    rr.confidence AS deterministic_confidence,
-    rr.name_score,
-    rr.address_score,
-    rr.warning_flags,
-    aa.model AS ai_model,
-    d.decision AS ai_decision,
-    d.selected_candidate_id AS ai_selected_candidate_id,
-    d.confidence AS ai_confidence,
-    d.reason_codes_json AS ai_reason_codes,
-    d.explanation AS ai_explanation,
-    d.needs_human_review AS ai_needs_human_review,
-    d.auto_accept AS ai_auto_accept,
-    d.validation_status AS ai_validation_status,
-    d.validation_error AS ai_validation_error
-  FROM grant_recipient_resolved rr
-  LEFT JOIN grant_recipient_ai_applied aa ON aa.grant_id = rr.grant_id
-  LEFT JOIN grant_recipient_ai_decision d ON d.signature_hash = aa.signature_hash
-"""
-
-_ENHANCED_PAID_GSRC_CTE_BODY = _ENHANCED_GSRC_CTE_BODY.replace(
-    "  FROM grant_recipient_resolved rr\n"
-    "  LEFT JOIN grant_recipient_ai_applied aa ON aa.grant_id = rr.grant_id",
-    "  FROM grant_recipient_resolved rr\n"
-    "  JOIN candidate_grants cg ON cg.grant_id = rr.grant_id\n"
-    "  LEFT JOIN grant_recipient_ai_applied aa ON aa.grant_id = rr.grant_id",
-)
+_ENHANCED_GSRC_CTE_BODY = review_query.projection()
+_ENHANCED_PAID_GSRC_CTE_BODY = review_query.projection(paid=True)
 
 _ENHANCED_AUDIT_SELECT = """
   CASE
@@ -769,12 +720,17 @@ def _build_received_where(return_all: bool, eins: List[str], recipient_state: Op
     return g_where, g_params, c_where, c_params
 
 def _build_received_enhanced_sql(return_all: bool, eins: List[str], recipient_state: Optional[str],
-                                 min_year: Optional[int], max_year: Optional[int]):
+                                 min_year: Optional[int], max_year: Optional[int], *, reviewed=False):
     c_clauses, c_params = [], []
     if (min_year is not None) and (max_year is not None):
         c_clauses.append("c.tax_year BETWEEN ? AND ?")
         c_params.extend([min_year, max_year])
     c_where = "WHERE " + " AND ".join(c_clauses) if c_clauses else ""
+
+    if reviewed:
+        cte, params = review_query.received_cte(return_all, eins, recipient_state)
+        return cte + _SQL_RECEIVED_ENHANCED_SELECT.format(c_where_clause=c_where,
+            audit_select=_ENHANCED_AUDIT_SELECT.format(alias="j")), params + c_params
 
     if return_all:
         rr_clauses, rr_params = [], []
@@ -834,6 +790,7 @@ def _query(return_all: bool, mode: str, eins: List[str],
     conn = connect_ro()
     if use_resolved:
         _ensure_enhanced_objects(conn)
+    reviewed = use_resolved and review_query.exists(conn)
     rows_all: List[Tuple] = []
 
     def _run_paid(ein_subset: Optional[List[str]], budget: int) -> List[Tuple]:
@@ -845,7 +802,7 @@ def _query(return_all: bool, mode: str, eins: List[str],
         if use_resolved:
             sql = _SQL_PAID_ENHANCED.format(
                 where_clause=("\n" + where_clause if where_clause else ""),
-                paid_gsrc_cte_body=_ENHANCED_PAID_GSRC_CTE_BODY,
+                paid_gsrc_cte_body=review_query.projection(paid=True, reviewed=reviewed),
                 audit_select=_ENHANCED_AUDIT_SELECT.format(alias="gsrc"),
             )
         else:
@@ -858,7 +815,7 @@ def _query(return_all: bool, mode: str, eins: List[str],
             sql, params = _build_received_enhanced_sql(
                 return_all if ein_subset is None else False,
                 [] if ein_subset is None else ein_subset,
-                recipient_state, min_year, max_year,
+                recipient_state, min_year, max_year, reviewed=reviewed,
             )
         else:
             g_where, g_params, c_where, c_params = _build_received_where(

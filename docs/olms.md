@@ -123,6 +123,39 @@ Malformed central `filings` rows fail final validation by default. Detail-row
 quarantines allow `COMPLETED_WITH_WARNINGS` so long as every row is audited.
 `--allow-filing-errors` exists for an explicitly reviewed exceptional build.
 
+An original LM-2 Schedule 14 can resolve an ambiguous literal pipe in a payer
+name or address. Save the filed HTML from the DOL Online Public Disclosure Room and
+record its SHA-256, report ID, file number and period end. Add the source year,
+the schema hash from `import_sources`, and the SHA-256 of the exact
+`import_errors.raw_record` encoded as UTF-8. Keep the HTML with the local
+manifest. Pass `--payer-address-reviews path/to/reviews.json` during rebuilds
+and automatic refreshes that should reuse the evidence.
+
+```json
+{
+  "format": "olms_filed_payer_addresses_v1",
+  "reviews": [{
+    "source_year": 2026,
+    "schema_sha256": "<64 hex characters>",
+    "raw_sha256": "<64 hex characters>",
+    "report_file": "filed-report.html",
+    "report_sha256": "<64 hex characters>",
+    "report_id": 93,
+    "file_number": "123-456",
+    "period_end": "2026-06-30"
+  }]
+}
+```
+
+The importer compares the six filed name and address lines, including a
+blank PO box, to every valid address-field split of the original row. The
+payer classification and the itemized, non-itemized and total amounts must
+agree with the same Schedule 14 entry.
+A unique agreement preserves the literal pipe and records the filed URL and
+both hashes in `import_repairs`. A changed row or competing interpretation
+goes through the ordinary parser and quarantine rules. The filing register
+must agree with the LM-2 file number, form and period end before publication.
+
 Audit tables include `import_runs`, `import_sources`, `import_years`,
 `import_table_stats`, `import_repairs`, `import_errors`,
 `import_duplicate_conflicts`, `import_orphans`, and

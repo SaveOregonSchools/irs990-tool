@@ -21,6 +21,7 @@ from dataclasses import dataclass
 import hashlib
 from itertools import groupby, islice
 import os
+import re
 import sqlite3
 import stat
 import sys
@@ -31,6 +32,8 @@ from typing import Any, Callable, Deque, Dict, Iterable, Iterator, List, Mapping
 import xml.etree.ElementTree as ET
 
 from common import DB_PATH, configured_xml_root
+import grant_filer_names
+import grant_filed_payees
 from risk_source_identity import (
     RiskSourceIdentity,
     ensure_risk_source_identity,
@@ -651,7 +654,11 @@ CREATE TABLE IF NOT EXISTS grants (
   non_cash_assistance_amt NUMERIC,
   non_cash_assistance_desc TEXT,
   valuation_method_used_desc TEXT,
-  purpose_of_grant_txt TEXT
+  purpose_of_grant_txt TEXT,
+  filed_payee_source TEXT,
+  recipient_person_nm TEXT,
+  filed_payee_group TEXT,
+  filed_payee_ordinal INTEGER
 );
 """,
 """
@@ -1173,6 +1180,7 @@ INDEXES = [
     'CREATE INDEX IF NOT EXISTS idx_sched_r_unrelated_filing ON irs990_schedule_r_unrelated_org_txbl_partnership_grp(filing_id);',
     'CREATE INDEX IF NOT EXISTS idx_grants_filing_id ON grants(filing_id);',
     'CREATE INDEX IF NOT EXISTS idx_grants_recipient_ein ON grants(recipient_ein);',
+    'CREATE INDEX IF NOT EXISTS idx_grants_filed_payee ON grants(id) WHERE filed_payee_source IS NOT NULL;',
     'CREATE INDEX IF NOT EXISTS idx_grants_filing_recipient ON grants(filing_id, recipient_ein);',
     'CREATE INDEX IF NOT EXISTS idx_grants_recipient_filing ON grants(recipient_ein, filing_id);',
     'CREATE INDEX IF NOT EXISTS idx_grants_state_norm ON grants(COALESCE(us_state_abbreviation_cd, foreign_province_or_state_nm));',
@@ -1475,6 +1483,31 @@ def should_keep_grant_row(group: ET.Element, row: Mapping[str, Any]) -> bool:
     )
 
 
+def filer_matching_names(root, first_line):
+    def joined(first, second):
+        if not first or not second:
+            return first or second
+        return first + ("" if first.endswith("-") else " ") + second
+
+    second_line = first_text_paths(root, [p.replace("Line1", "Line2") for p in HEADER_PATHS["org_name"]])
+    alias = None
+    for owner in grant_filer_names.filer_name_owners(root):
+        for node in owner:
+            if local(node.tag) in grant_filer_names.DBA_TAGS:
+                alias = joined(rel_first_text(node, ["BusinessNameLine1Txt","BusinessNameLine1"]),
+                               rel_first_text(node, ["BusinessNameLine2Txt","BusinessNameLine2"])) or norm_text(node.text)
+                if alias:
+                    break
+        if alias:
+            break
+    legal = joined(first_line, second_line)
+    if legal and not alias:
+        label = re.search(r"\b(?:D\s*/\s*B\s*/\s*A|DBA|DOING BUSINESS AS)\b[\s:.-]+(.+)", legal, re.I)
+        if label:
+            alias = label.group(1).strip()
+    return legal, alias
+
+
 def header_extract(root: ET.Element, p: Path) -> Optional[Dict[str, Any]]:
     rtype = first_text_paths(root, HEADER_PATHS["return_type"])
     tax_year = norm_int(first_text_paths(root, HEADER_PATHS["tax_year"]))
@@ -1484,6 +1517,7 @@ def header_extract(root: ET.Element, p: Path) -> Optional[Dict[str, Any]]:
 
     schema_version = next((v for k, v in root.attrib.items() if local(k).lower().endswith('version')), None)
 
+    org_name = first_text_paths(root, HEADER_PATHS["org_name"])
     return {
         'filing_id': p.stem,
         'source_file': str(p),
@@ -1494,8 +1528,10 @@ def header_extract(root: ET.Element, p: Path) -> Optional[Dict[str, Any]]:
         'schema_version': schema_version,
         'return_ts': first_text_paths(root, HEADER_PATHS["return_ts"]),
         'amended_return_ind': normalize_bool01(first_text_paths(root, HEADER_PATHS["amended"])),
-        'org_name': first_text_paths(root, HEADER_PATHS["org_name"]),
+        'org_name': org_name,
         'dba_name': first_text_paths(root, HEADER_PATHS["dba_name"]),
+        'grant_matching_names': filer_matching_names(root, org_name),
+        'grant_filed_subsection': grant_filer_names.filed_subsection(root),
         'in_care_of_name': first_text_paths(root, HEADER_PATHS["incareof"]),
         'us_address_line1': first_text_paths(root, HEADER_PATHS["us1"]),
         'us_address_line2': first_text_paths(root, HEADER_PATHS["us2"]),
@@ -1511,15 +1547,68 @@ def header_extract(root: ET.Element, p: Path) -> Optional[Dict[str, Any]]:
     }
 
 
+_PAID_GRANT_TAGS = {
+    'recipient_ein': col_candidates('recipient_ein'),
+    'business_name_line1_txt': col_candidates('business_name_line1_txt'),
+    'business_name_line2_txt': col_candidates('business_name_line2_txt'),
+    'us_address_line1_txt': ('AddressLine1Txt',),
+    'us_address_line2_txt': ('AddressLine2Txt',),
+    'us_city_nm': ('CityNm',),
+    'us_state_abbreviation_cd': ('StateAbbreviationCd',),
+    'us_zip_cd': ('ZIPCd',),
+    'foreign_address_line1_txt': ('ForeignAddressLine1Txt',),
+    'foreign_city_nm': ('ForeignCityNm',),
+    'foreign_province_or_state_nm': ('ProvinceOrStateNm',),
+    'foreign_postal_cd': ('ForeignPostalCd',),
+    'foreign_country_cd': ('CountryCd',),
+    'ircsection_desc': ('IRCSectionDesc',),
+    'cash_grant_amt': col_candidates('cash_grant_amt'),
+    'non_cash_assistance_amt': col_candidates('non_cash_assistance_amt'),
+    'non_cash_assistance_desc': ('NonCashAssistanceDesc',),
+    'valuation_method_used_desc': ('ValuationMethodUsedDesc',),
+    'purpose_of_grant_txt': ('PurposeOfGrantTxt', 'GrantOrContributionPurposeTxt'),
+    'amount_fallback': ('Amt',),
+}
+_PAID_GRANT_FIELD = {tag.lower(): field for field, tags in _PAID_GRANT_TAGS.items() for tag in tags}
+
+
+def extract_paid_grants(groups: Sequence[ET.Element], hdr: Mapping[str, Any]) -> List[Dict[str, Any]]:
+    grants = []
+    for ordinal, g in enumerate(groups, 1):
+        row = {
+            'filing_id': hdr['filing_id'],
+            'filer_ein': hdr['ein'],
+            'filer_name': hdr['org_name'],
+            **dict.fromkeys(_PAID_GRANT_TAGS),
+        }
+        # Aliases share a field. As in the original filings, the first nonblank
+        # occurrence in document order wins, including names nested in BusinessName.
+        for node in g.iter():
+            field = _PAID_GRANT_FIELD.get(local(node.tag).lower())
+            if field is not None and row[field] is None:
+                row[field] = norm_text(node.text)
+        row['cash_grant_amt'] = first_present(norm_num(row['cash_grant_amt']), norm_num(row.pop('amount_fallback')))
+        row['non_cash_assistance_amt'] = norm_num(row['non_cash_assistance_amt'])
+        evidence = grant_filed_payees.group_evidence(g, row, ordinal)
+        if should_keep_grant_row(g, row) or evidence.get('recipient_person_nm'):
+            row.update(evidence)
+            grants.append(row)
+    return grants
+
+
 def extract_file(file_path: str) -> Dict[str, Any]:
     p = Path(file_path)
     try:
-        root = ET.parse(str(p)).getroot()
+        data = p.read_bytes()
+        digest = hashlib.sha256(data).hexdigest()
+        root = ET.fromstring(data)
+        del data
     except Exception as e:
         return {'error': f'parse_error:{p}: {e}'}
     hdr = header_extract(root, p)
     if hdr is None:
         return {'error': f'missing_required_header:{p}'}
+    hdr['grant_xml_sha256'] = digest
 
     filing_id = hdr['filing_id']
     fns = form_nodes(root)
@@ -1621,43 +1710,8 @@ def extract_file(file_path: str) -> Dict[str, Any]:
         'person_nm': one_of(fns['990EZ'] if fns['990EZ'] is not None else root, ['IndividualWithBooksNm', 'PersonNm'])
     }
 
-    grants = []
-    for g in find_groups(root, GROUP_TAGS['grants']):
-        row = {
-            'filing_id': filing_id,
-            'filer_ein': hdr['ein'],
-            'filer_name': hdr['org_name'],
-            'recipient_ein': descendants_first_by_col(g, 'recipient_ein'),
-            'business_name_line1_txt': (
-                descendants_first_by_col(g, 'business_name_line1_txt')
-                or rel_first_text(g, ['RecipientBusinessName/BusinessNameLine1Txt'])
-            ),
-            'business_name_line2_txt': (
-                descendants_first_by_col(g, 'business_name_line2_txt')
-                or rel_first_text(g, ['RecipientBusinessName/BusinessNameLine2Txt'])
-            ),
-            'us_address_line1_txt': descendants_text_first(g, ['AddressLine1Txt']),
-            'us_address_line2_txt': descendants_text_first(g, ['AddressLine2Txt']),
-            'us_city_nm': descendants_text_first(g, ['CityNm']),
-            'us_state_abbreviation_cd': descendants_text_first(g, ['StateAbbreviationCd']),
-            'us_zip_cd': descendants_text_first(g, ['ZIPCd', 'ZipCd']),
-            'foreign_address_line1_txt': descendants_text_first(g, ['ForeignAddressLine1Txt']),
-            'foreign_city_nm': descendants_text_first(g, ['ForeignCityNm']),
-            'foreign_province_or_state_nm': descendants_text_first(g, ['ProvinceOrStateNm']),
-            'foreign_postal_cd': descendants_text_first(g, ['ForeignPostalCd']),
-            'foreign_country_cd': descendants_text_first(g, ['CountryCd']),
-            'ircsection_desc': descendants_text_first(g, ['IRCSectionDesc']),
-            'cash_grant_amt': first_present(
-                descendants_num_by_col(g, 'cash_grant_amt'),
-                norm_num(descendants_text_first(g, ['Amt']))
-            ),
-            'non_cash_assistance_amt': descendants_num_by_col(g, 'non_cash_assistance_amt'),
-            'non_cash_assistance_desc': descendants_text_first(g, ['NonCashAssistanceDesc']),
-            'valuation_method_used_desc': descendants_text_first(g, ['ValuationMethodUsedDesc']),
-            'purpose_of_grant_txt': descendants_text_first(g, ['PurposeOfGrantTxt', 'GrantOrContributionPurposeTxt']),
-        }
-        if should_keep_grant_row(g, row):
-            grants.append(row)
+    grants = extract_paid_grants(find_groups(root, GROUP_TAGS['grants']), hdr)
+    hdr['grant_filed_disclosures'] = grant_filer_names.disclosures.extract(root) if grants else None
 
     contractors = []
     for c in find_groups(root, GROUP_TAGS['contractors']):
@@ -1782,10 +1836,12 @@ def iter_xml_files(root: Path) -> Iterable[str]:
 
 def build_schema(conn: sqlite3.Connection) -> None:
     exec_all(conn, DDL, 'tables')
+    grant_filer_names.create_schema(conn)
     conn.commit()
 
 
 SCHEMA_MIGRATIONS = {
+    'grants': grant_filed_payees.SCHEMA,
     'irs990_pf_root': [
         ('website_address_txt', 'TEXT'),
         ('legislative_political_acty_ind', 'TEXT'),
@@ -1881,44 +1937,31 @@ def _delete_multirow_children(conn: sqlite3.Connection, filing_id: str) -> None:
         conn.execute(f'DELETE FROM "{table}" WHERE filing_id = ?', (filing_id,))
 
 
-def existing_filing_keys(conn: sqlite3.Connection) -> Tuple[set, set]:
-    filing_ids = set()
-    object_ids = set()
-    try:
-        for (filing_id,) in conn.execute("SELECT filing_id FROM returns"):
-            if filing_id:
-                filing_ids.add(filing_id)
-                object_ids.add(object_id_from_filing_id(filing_id))
-    except sqlite3.OperationalError:
-        pass
-    return filing_ids, object_ids
-
-
 def select_xml_files(xml_dirs: Sequence[Path], append_only: bool, conn: sqlite3.Connection) -> Tuple[List[str], Dict[str, int]]:
-    existing_ids, existing_object_ids = existing_filing_keys(conn) if append_only else (set(), set())
-    selected: List[str] = []
-    seen_input_object_ids = set()
-    stats = {
-        'total': 0,
-        'selected': 0,
-        'skipped_existing': 0,
-        'skipped_duplicate_input': 0,
-    }
+    first_files: Dict[str, str] = {}
+    occurrences: Dict[str, int] = {}
     for xml_dir in xml_dirs:
         for fp in iter_xml_files(xml_dir):
-            stats['total'] += 1
-            stem = Path(fp).stem
-            object_id = object_id_from_filing_id(stem)
-            if append_only and (stem in existing_ids or object_id in existing_object_ids):
-                stats['skipped_existing'] += 1
-                continue
-            if object_id in seen_input_object_ids:
-                stats['skipped_duplicate_input'] += 1
-                continue
-            seen_input_object_ids.add(object_id)
-            selected.append(fp)
-            stats['selected'] += 1
-    return selected, stats
+            object_id = object_id_from_filing_id(Path(fp).stem)
+            first_files.setdefault(object_id, fp)
+            occurrences[object_id] = occurrences.get(object_id, 0) + 1
+
+    # Keep only incoming IDs in memory. Historical stems can have mixed-case
+    # suffixes and surrounding whitespace, so use the same normalizer on both.
+    skipped_existing = 0
+    if append_only and first_files and conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='returns'").fetchone():
+        for (filing_id,) in conn.execute("SELECT filing_id FROM returns"):
+            object_id = object_id_from_filing_id(filing_id)
+            if filing_id and first_files.pop(object_id, None) is not None:
+                skipped_existing += occurrences[object_id]
+                if not first_files:
+                    break
+    selected = list(first_files.values())
+    total = sum(occurrences.values())
+    return selected, {
+        'total': total, 'selected': len(selected), 'skipped_existing': skipped_existing,
+        'skipped_duplicate_input': total - skipped_existing - len(selected),
+    }
 
 
 def _manifest_relative_path(value: Any) -> str:
@@ -2294,16 +2337,38 @@ def build_views_indexes(conn: sqlite3.Connection) -> None:
     conn.commit()
 
 
+# Keep the ordering identical for complete rebuilds and incremental appends.
+CANONICAL_ORDER = "(r.return_ts IS NOT NULL) DESC, r.return_ts DESC, IFNULL(r.amended_return_ind, '0') DESC, r.filing_id DESC"
+
+
+def refresh_appended_canonical(conn: sqlite3.Connection, filing_ids) -> int:
+    """Re-rank just the organization/year pairs affected by verified, append-only filings."""
+    conn.execute("CREATE TEMP TABLE IF NOT EXISTS appended_canonical_keys (ein TEXT, tax_year INTEGER, PRIMARY KEY(ein,tax_year)) WITHOUT ROWID")
+    conn.execute("DELETE FROM temp.appended_canonical_keys")
+    conn.executemany("""INSERT OR IGNORE INTO temp.appended_canonical_keys
+        SELECT ein,tax_year FROM returns WHERE filing_id=? AND tax_year IS NOT NULL AND return_type IN ('990','990EZ','990PF')""",
+        ((filing_id,) for filing_id in filing_ids))
+    keys = conn.execute("SELECT ein,tax_year FROM temp.appended_canonical_keys ORDER BY ein,tax_year")
+    columns = "ein,tax_year,filing_id,return_type,return_ts,amended_return_ind,period_end"
+    conn.executemany(f"""INSERT OR REPLACE INTO canonical_by_ein_year ({columns})
+        SELECT {columns} FROM returns r WHERE r.ein=? AND r.tax_year=? AND r.return_type IN ('990','990EZ','990PF')
+        ORDER BY {CANONICAL_ORDER} LIMIT 1""", keys)
+    count = conn.execute("SELECT count(*) FROM temp.appended_canonical_keys").fetchone()[0]
+    conn.execute("DROP TABLE temp.appended_canonical_keys")
+    conn.commit()
+    return count
+
+
 def rebuild_canonical(conn: sqlite3.Connection) -> None:
     conn.execute('DELETE FROM canonical_by_ein_year')
-    conn.executescript("""
+    conn.executescript(f"""
         INSERT OR REPLACE INTO canonical_by_ein_year (ein, tax_year, filing_id, return_type, return_ts, amended_return_ind, period_end)
         SELECT ein, tax_year, filing_id, return_type, return_ts, amended_return_ind, period_end
         FROM (
           SELECT r.ein, r.tax_year, r.filing_id, r.return_type, r.return_ts, r.amended_return_ind, r.period_end,
                  ROW_NUMBER() OVER (
                    PARTITION BY r.ein, r.tax_year
-                   ORDER BY (r.return_ts IS NOT NULL) DESC, r.return_ts DESC, IFNULL(r.amended_return_ind, '0') DESC, r.filing_id DESC
+                   ORDER BY {CANONICAL_ORDER}
                  ) AS rn
           FROM returns r
           WHERE r.tax_year IS NOT NULL AND r.return_type IN ('990','990EZ','990PF')
@@ -2406,8 +2471,18 @@ def load_data(
         print('[load] no new XML files to load')
         return 0
 
-    def persist(row):
+    grant_filer_names.create_schema(conn)
+    grant_columns = (
+        'filing_id', 'filer_ein', 'filer_name', 'recipient_ein', 'business_name_line1_txt', 'business_name_line2_txt',
+        'us_address_line1_txt', 'us_address_line2_txt', 'us_city_nm', 'us_state_abbreviation_cd', 'us_zip_cd',
+        'foreign_address_line1_txt', 'foreign_city_nm', 'foreign_province_or_state_nm', 'foreign_postal_cd',
+        'foreign_country_cd', 'ircsection_desc', 'cash_grant_amt', 'non_cash_assistance_amt', 'non_cash_assistance_desc',
+        'valuation_method_used_desc', 'purpose_of_grant_txt', *grant_filed_payees.COLUMNS,
+    )
+    grant_insert = f"INSERT INTO grants ({','.join(grant_columns)}) VALUES ({','.join('?' for _ in grant_columns)})"
+    def persist(row, *, replacing=False):
         h = row['header']
+        grant_filer_names.store(conn, h, replacing=replacing)
         ins("""INSERT OR REPLACE INTO returns (
             filing_id, source_file, ein, return_type, tax_year, period_end, schema_version, return_ts, amended_return_ind,
             org_name, dba_name, in_care_of_name, us_address_line1, us_address_line2, city, state, zip,
@@ -2447,9 +2522,7 @@ def load_data(
         ins_singleton('irs990_ez_books_in_care_of_detail', ['address_line1_txt','city_nm','state_abbreviation_cd','zipcd','phone_num','person_nm'])
 
         for r in row['grants']:
-            ins("""INSERT INTO grants (
-                filing_id,filer_ein,filer_name,recipient_ein,business_name_line1_txt,business_name_line2_txt,us_address_line1_txt,us_address_line2_txt,us_city_nm,us_state_abbreviation_cd,us_zip_cd,foreign_address_line1_txt,foreign_city_nm,foreign_province_or_state_nm,foreign_postal_cd,foreign_country_cd,ircsection_desc,cash_grant_amt,non_cash_assistance_amt,non_cash_assistance_desc,valuation_method_used_desc,purpose_of_grant_txt
-            ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""", [r.get(k) for k in ['filing_id','filer_ein','filer_name','recipient_ein','business_name_line1_txt','business_name_line2_txt','us_address_line1_txt','us_address_line2_txt','us_city_nm','us_state_abbreviation_cd','us_zip_cd','foreign_address_line1_txt','foreign_city_nm','foreign_province_or_state_nm','foreign_postal_cd','foreign_country_cd','ircsection_desc','cash_grant_amt','non_cash_assistance_amt','non_cash_assistance_desc','valuation_method_used_desc','purpose_of_grant_txt']])
+            ins(grant_insert, [r.get(k) for k in grant_columns])
 
         for r in row['irs990_contractor_compensation_grp']:
             ins("""INSERT INTO irs990_contractor_compensation_grp (
@@ -2493,7 +2566,7 @@ def load_data(
             conn.execute(f'SAVEPOINT {savepoint}')
             try:
                 _delete_multirow_children(conn, filing_id)
-                persist(row)
+                persist(row, replacing=True)
             except BaseException:
                 conn.execute(f'ROLLBACK TO {savepoint}')
                 conn.execute(f'RELEASE {savepoint}')

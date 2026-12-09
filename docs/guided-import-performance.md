@@ -1,5 +1,7 @@
 # Guided import performance roadmap
 
+The opt-in staged runner now supports incremental first-pass resolution, selective fast/balanced candidate reuse and reviewed-decision migration. The web import still uses the full-refresh sequence. [Implementation, commands and remaining release work](automatic-updates.md)
+
 ## Objective
 
 Monthly IRS XML and EO-BMF updates should scale primarily with the data that

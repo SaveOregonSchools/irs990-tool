@@ -22,6 +22,8 @@ from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Dict, Iterable, Iterator, List, Optional, Sequence, TextIO, Tuple
 
+import olms_payer_reviews
+
 
 SCHEMA_VERSION = "1"
 RULE_VERSION = "LMRDA_ANNUAL_90_DAY_V1"
@@ -116,6 +118,7 @@ class ParseResult:
     values: Optional[List[object]] = None
     repair_type: Optional[str] = None
     error: Optional[str] = None
+    repair_reason: Optional[str] = None
 
     @property
     def ok(self) -> bool:
@@ -550,7 +553,50 @@ def _record_hash(values: Sequence[object]) -> str:
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
-def import_source(conn: sqlite3.Connection, run_id: int, source: SourceSpec) -> Dict[str, int]:
+def _corroborate_payer_address(record: LogicalRecord, source: SourceSpec, reviews: dict) -> None:
+    """Resolve one extra delimiter only when the filing independently supplies its address lines."""
+    if record.start_line != record.end_line or "equally plausible repairs" not in (record.result.error or ""):
+        return
+    raw_sha = hashlib.sha256(record.raw.encode("utf-8")).hexdigest()
+    review = reviews.get((source.year, source.schema_hash, raw_sha))
+    if review is None:
+        return
+    parts = record.raw.split("|")
+    address_fields = ("name", "po_box", "street", "city", "state", "zip")
+    names = [column.sql_name for column in source.columns]
+    amount_fields = ("itemized", "non_itemized", "total")
+    required = {*address_fields, *amount_fields, "type_or_class", "rpt_id", "payer_payee_type", "rcpt_disb_type"}
+    if len(parts) != len(names) + 1 or not required.issubset(names):
+        return
+    matches = []
+    for i, column in enumerate(source.columns):
+        if column.sql_name not in address_fields or not column.can_absorb_pipe:
+            continue
+        merged = [*parts[:i], "|".join(parts[i:i+2]), *parts[i+2:]]
+        values = _try_values(merged, source.columns)
+        if values is None:
+            continue
+        row = dict(zip(names, values))
+        address = tuple(" ".join(str(row[field] or "").split()) for field in address_fields)
+        payer = (*address, normalize_text(row["type_or_class"]), *(row[field] for field in amount_fields))
+        if (row["rpt_id"], row["payer_payee_type"], row["rcpt_disb_type"]) == (review.report_id, 1001, 1201) and payer in review.payers:
+            matches.append(values)
+    if len(matches) == 1:
+        record.result = ParseResult(values=matches[0], repair_type="FILED_PAYER_ADDRESS", repair_reason=review.reason)
+
+
+def _verify_filed_payer_parents(conn, run_id, reviews):
+    for year, schema, raw in conn.execute("""
+        SELECT r.source_year,s.schema_hash,r.raw_record FROM import_repairs r
+        JOIN import_sources s ON s.import_source_id=r.import_source_id
+        WHERE r.import_run_id=? AND r.repair_type='FILED_PAYER_ADDRESS'""", (run_id,)):
+        review = reviews[year, schema, hashlib.sha256(raw.encode("utf-8")).hexdigest()]
+        filing = conn.execute("SELECT f_num,pd_covered_to,form_type FROM filings WHERE rpt_id=?", (review.report_id,)).fetchone()
+        if filing is None or tuple(filing) != (review.file_number, review.period_end, "LM-2"):
+            raise ValueError(f"OLMS filing {review.report_id} differs from the retained LM-2 address evidence.")
+
+
+def import_source(conn: sqlite3.Connection, run_id: int, source: SourceSpec, *, payer_reviews=None) -> Dict[str, int]:
     data_hash, encoding = _file_hash_and_encoding(source.data_path)
     meta_hash = hashlib.sha256(source.meta_path.read_bytes()).hexdigest()
     cur = conn.execute(
@@ -606,6 +652,8 @@ def import_source(conn: sqlite3.Connection, run_id: int, source: SourceSpec) -> 
             )
         for logical in iter_logical_records(handle, source.columns):
             stats["attempted"] += 1
+            if not logical.result.ok and payer_reviews and source.table_name == "payer_payee":
+                _corroborate_payer_address(logical, source, payer_reviews)
             if not logical.result.ok:
                 severity = "ERROR" if source.table_name == "filings" else "WARNING"
                 conn.execute(
@@ -649,7 +697,7 @@ def import_source(conn: sqlite3.Connection, run_id: int, source: SourceSpec) -> 
                     (
                         run_id, source_id, source.year, source.table_name,
                         logical.start_line, logical.end_line, logical.result.repair_type,
-                        "Schema-guided repair produced one valid interpretation.",
+                        logical.result.repair_reason or "Schema-guided repair produced one valid interpretation.",
                         logical.raw,
                         json.dumps(values, ensure_ascii=False),
                     ),
@@ -1459,7 +1507,7 @@ def build_irs_matches(
 
     if irs_db_path is not None and Path(irs_db_path).exists() and target_names:
         path = Path(irs_db_path).expanduser().resolve()
-        irs = sqlite3.connect(f"file:{path.as_posix()}?mode=ro&immutable=1", uri=True)
+        irs = sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)
         try:
             batch: List[Tuple[str, str, str, str, str, str, str]] = []
             cursor = irs.execute("SELECT ein,org_name,dba_name,city,state,zip FROM returns")
@@ -1503,31 +1551,31 @@ def build_irs_matches(
     for org in org_rows:
         f_num = int(org["f_num"])
         variants = _organization_name_variants(org)
-        candidates: Dict[Tuple[str, str], sqlite3.Row] = {}
+        # Keep the strongest filed location for each name and EIN. An older
+        # address for the same filer must not displace a supported location.
+        best = {}
+        org_zip = zip5(org["zip"])
+        org_city = normalize_name(org["city"])
+        org_state = normalize_name(org["state"])
         for variant in variants:
             for candidate in conn.execute(
                 "SELECT * FROM irs_identity_candidates WHERE name_norm=?", (variant,)
             ):
-                candidates[(candidate["ein"], candidate["irs_name"])] = candidate
-        scored = []
-        for candidate in candidates.values():
-            same_zip = bool(zip5(org["zip"]) and zip5(org["zip"]) == candidate["irs_zip"])
-            same_city_state = bool(
-                normalize_name(org["city"]) and normalize_name(org["city"]) == normalize_name(candidate["irs_city"])
-                and normalize_name(org["state"]) == normalize_name(candidate["irs_state"])
-            )
-            same_state = bool(
-                normalize_name(org["state"]) and normalize_name(org["state"]) == normalize_name(candidate["irs_state"])
-            )
-            if same_zip:
-                score, method, confidence = 1.0, "EXACT_NAME_ZIP5", 0.99
-            elif same_city_state:
-                score, method, confidence = 0.9, "EXACT_NAME_CITY_STATE", 0.97
-            elif same_state:
-                score, method, confidence = 0.5, "EXACT_NAME_STATE_REVIEW", 0.80
-            else:
-                score, method, confidence = 0.0, "EXACT_NAME_LOCATION_MISMATCH", 0.55
-            scored.append((candidate, score, method, confidence))
+                same_state = bool(org_state and org_state == normalize_name(candidate["irs_state"]))
+                if org_zip and org_zip == candidate["irs_zip"]:
+                    score, method, confidence = 1.0, "EXACT_NAME_ZIP5", 0.99
+                elif same_state and org_city and org_city == normalize_name(candidate["irs_city"]):
+                    score, method, confidence = 0.9, "EXACT_NAME_CITY_STATE", 0.97
+                elif same_state:
+                    score, method, confidence = 0.5, "EXACT_NAME_STATE_REVIEW", 0.80
+                else:
+                    score, method, confidence = 0.0, "EXACT_NAME_LOCATION_MISMATCH", 0.55
+                key = (candidate["ein"], candidate["irs_name"])
+                order = (-score, candidate["irs_state"], candidate["irs_city"],
+                         candidate["irs_zip"], candidate["source_kind"], variant)
+                if key not in best or order < best[key][0]:
+                    best[key] = (order, (candidate, score, method, confidence))
+        scored = [best[key][1] for key in sorted(best)]
         strong_eins = {item[0]["ein"] for item in scored if item[1] >= 0.9 and item[0]["ein"] not in rejected[f_num]}
         accepted_ein = next(iter(strong_eins)) if len(strong_eins) == 1 else None
         if not scored:
@@ -1633,11 +1681,11 @@ def build_irs_matches(
         conn.executescript(
             """
             DROP TABLE IF EXISTS temp_counterparty_irs_matches;
-            CREATE TEMP TABLE temp_counterparty_irs_matches AS
-            SELECT cp.counterparty_id, MIN(c.ein) AS ein,
-                   CASE WHEN cp.zip5<>'' AND cp.zip5=c.irs_zip THEN 'EXACT_NAME_ZIP5'
-                        ELSE 'EXACT_NAME_CITY_STATE' END AS method,
-                   CASE WHEN cp.zip5<>'' AND cp.zip5=c.irs_zip THEN 0.99 ELSE 0.97 END AS confidence
+            CREATE TEMP TABLE temp_counterparty_irs_matches (
+                counterparty_id TEXT PRIMARY KEY, ein TEXT, zip_match INTEGER
+            ) WITHOUT ROWID;
+            INSERT INTO temp_counterparty_irs_matches
+            SELECT cp.counterparty_id, MIN(c.ein), MAX(cp.zip5<>'' AND cp.zip5=c.irs_zip)
             FROM counterparties cp
             JOIN irs_identity_candidates c ON c.name_norm=cp.canonical_name_norm
             WHERE (cp.zip5<>'' AND cp.zip5=c.irs_zip)
@@ -1645,12 +1693,15 @@ def build_irs_matches(
             GROUP BY cp.counterparty_id
             HAVING COUNT(DISTINCT c.ein)=1;
 
-            UPDATE counterparties
-            SET matched_ein=(SELECT m.ein FROM temp_counterparty_irs_matches m WHERE m.counterparty_id=counterparties.counterparty_id),
-                match_status='MATCHED_HIGH_CONFIDENCE',
-                match_method=(SELECT m.method FROM temp_counterparty_irs_matches m WHERE m.counterparty_id=counterparties.counterparty_id),
-                match_confidence=(SELECT m.confidence FROM temp_counterparty_irs_matches m WHERE m.counterparty_id=counterparties.counterparty_id)
-            WHERE counterparty_id IN (SELECT counterparty_id FROM temp_counterparty_irs_matches);
+            UPDATE counterparties AS cp
+            SET matched_ein=m.ein, match_status='MATCHED_HIGH_CONFIDENCE',
+                match_method=CASE WHEN m.zip_match THEN 'EXACT_NAME_ZIP5' ELSE 'EXACT_NAME_CITY_STATE' END,
+                match_confidence=CASE WHEN m.zip_match THEN 0.99 ELSE 0.97 END
+            FROM temp_counterparty_irs_matches AS m WHERE cp.counterparty_id=m.counterparty_id;
+            UPDATE counterparties AS cp
+            SET matched_ein=NULL, match_status='UNMATCHED', match_method=NULL, match_confidence=NULL
+            WHERE cp.match_status='MATCHED_HIGH_CONFIDENCE'
+              AND NOT EXISTS(SELECT 1 FROM temp_counterparty_irs_matches m WHERE m.counterparty_id=cp.counterparty_id);
             DROP TABLE temp_counterparty_irs_matches;
             """
         )
@@ -1826,7 +1877,7 @@ def _delete_refreshed_years(conn: sqlite3.Connection, years: Sequence[int]) -> N
 
 
 def _copy_database(source: Path, destination: Path) -> None:
-    source_conn = sqlite3.connect(f"file:{source.as_posix()}?mode=ro", uri=True)
+    source_conn = sqlite3.connect(source.resolve(strict=True).as_uri() + "?mode=ro", uri=True)
     destination_conn = sqlite3.connect(destination)
     try:
         source_conn.backup(destination_conn)
@@ -1849,10 +1900,12 @@ def build_database(
     irs_match_overrides: Optional[Path] = None,
     skip_irs_matching: bool = False,
     match_counterparties: bool = True,
+    payer_address_reviews: Optional[Path] = None,
 ) -> Dict[str, object]:
     input_root = Path(input_root).expanduser().resolve()
     db_path = Path(db_path).expanduser().resolve()
     sources = discover_sources(input_root, years)
+    payer_reviews = olms_payer_reviews.load_reviews(payer_address_reviews)
     selected_years = sorted({source.year for source in sources})
     db_path.parent.mkdir(parents=True, exist_ok=True)
     temp_path = db_path.parent / f".{db_path.stem}.build-{uuid.uuid4().hex}.db"
@@ -1885,7 +1938,7 @@ def build_database(
         )
         year_hashes: Dict[int, List[Tuple[str, str]]] = defaultdict(list)
         for source in sources:
-            stats = import_source(conn, run_id, source)
+            stats = import_source(conn, run_id, source, payer_reviews=payer_reviews)
             year_hashes[source.year].extend(
                 [
                     (source.data_path.name, str(stats["data_hash"])),
@@ -1906,6 +1959,8 @@ def build_database(
         identical, conflicting = deduplicate_sources(conn, run_id)
         orphan_count = record_orphans(conn, run_id)
         create_source_indexes(conn)
+        if payer_reviews:
+            _verify_filed_payer_parents(conn, run_id, payer_reviews)
         data_as_of = rebuild_derived(
             conn,
             as_of_date=as_of_date,

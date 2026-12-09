@@ -1,0 +1,232 @@
+import hashlib
+import io
+import sqlite3
+from contextlib import closing
+from pathlib import Path
+from types import SimpleNamespace
+
+import fac_revision_sources as fac
+import monthly_filings
+import monthly_update as monthly
+import pytest
+import release_bundle as bundle
+
+
+def inputs():
+    refs = {
+        k: {"status": "checked", "detail": {"assets": [{"asset": "x", "status": "unchanged"}]}}
+        for k in monthly.discovery.FAMILIES
+    }
+    refs["irs_xml_2026"] = {
+        "status": "checked",
+        "detail": {"change": {}, "batches": {"2026_TEOS_XML_10A": {"loaded": 21}}},
+    }
+    return refs
+
+
+def sealed(tmp_path, monkeypatch):
+    from queries import _risk_network
+
+    monkeypatch.setattr(_risk_network, "available", lambda *a: True)
+    paths = {k: tmp_path / (k + ".db") for k in bundle.ENV}
+    for k, p in paths.items():
+        with closing(sqlite3.connect(p)) as c:
+            c.execute("CREATE TABLE sample(value)")
+            c.execute("INSERT INTO sample VALUES (?)", (k,))
+            c.commit()
+    receipt = tmp_path / "receipt.json"
+    bundle.write(receipt, {"date": "2026-11-10"})
+    manifest = bundle.seal(paths, {"source": receipt}, {})
+    source = tmp_path / "release.json"
+    bundle.write(source, manifest)
+    return source, manifest
+
+
+def test_once_per_month_current_release_needs_no_database_copy(tmp_path, monkeypatch):
+    path, parent = sealed(tmp_path, monkeypatch)
+    conf = {"state_dir": str(tmp_path / "state"), "initial_manifest": str(path), "ai_enabled": False}
+    checked = []
+
+    def observe(*args):
+        checked.append(1)
+        return {"parent": parent["release_id"], "sources": inputs()}
+
+    def forbid(*args):
+        pytest.fail("A current release started a build")
+
+    for _ in range(2):
+        got = monthly.run(conf, month="2026-12", discover=observe, build=forbid)
+        assert got["status"] == "current"
+    assert checked == [1]
+    assert not list((tmp_path / "state").rglob("*.db"))
+    monthly.run(conf, month="2027-01", discover=observe, build=forbid)
+    assert len(checked) == 2
+
+
+def test_failed_stage_does_not_advance_head_and_resumes_pinned_observations(tmp_path, monkeypatch):
+    path, parent = sealed(tmp_path, monkeypatch)
+    conf = {
+        "state_dir": str(tmp_path / "state"),
+        "initial_manifest": str(path),
+        "build_root": str(tmp_path / "build"),
+        "min_free_gib": 0.001,
+    }
+    s = inputs()
+    s["fac"]["detail"]["assets"][0]["status"] = "changed"
+    s["olms"]["detail"]["assets"][0]["status"] = "inconclusive"
+
+    def fail(*args):
+        raise RuntimeError("disk floor")
+
+    def check(*args):
+        return {"parent": parent["release_id"], "sources": s}
+
+    with pytest.raises(RuntimeError, match="disk floor"):
+        monthly.run(conf, month="2026-12", discover=check, build=fail)
+    head = tmp_path / "state" / "staging-head.json"
+    assert not head.exists()
+    with pytest.raises(ValueError, match="already started"):
+        monthly.run(conf, month="2026-12", discover=check, build=fail)
+
+    def build(cfg, prior, plan, folder, _):
+        assert set(plan["groups"]) == {"fac"} and plan["holds"][0]["source"] == "olms"
+        bundle.write(folder / "candidate.json", parent)
+        return parent
+
+    done = monthly.run(conf, month="2026-12", resume=True, discover=fail, build=build)
+    assert done["status"] == "verified_with_holds"
+    assert bundle.load(head)["manifest"] == done["candidate"]
+    assert Path(done["candidate"]).parent == tmp_path / "build" / "2026-12"
+
+
+def test_estimated_disk_shortfall_pauses_before_acquisition_then_resumes(tmp_path, monkeypatch):
+    source, parent = sealed(tmp_path, monkeypatch)
+    directory = tmp_path / "state"
+    cfg = dict(state_dir=str(directory), initial_manifest=str(source), min_free_gib=200)
+    s = inputs()
+    s["eo_bmf"]["detail"]["assets"][0]["status"] = "changed"
+    opened = []
+
+    def check(*args):
+        opened.append(1)
+        return {"parent": parent["release_id"], "sources": s}
+
+    def build(cfg, prior, plan, folder, observed):
+        assert len(opened) == 1
+        bundle.write(folder / "candidate.json", parent)
+        return parent
+
+    core_size = sum(parent["files"][k]["size"] for k in ("main", "grants", "graph"))
+    available = SimpleNamespace(free=202 * monthly.GIB + core_size - 1)
+    monkeypatch.setattr(monthly.shutil, "disk_usage", lambda _: available)
+    result = monthly.run(cfg, month="2026-12", discover=check, build=build)
+    assert result["status"] == "paused_for_space"
+    assert result["space_estimate"]["shortfall_bytes"] == 1
+    assert not (directory / "staging-head.json").exists()
+    assert not list(directory.rglob("*.db"))
+    assert not list(directory.rglob("candidate.json"))
+    available.free += 1
+    done = monthly.run(cfg, month="2026-12", resume=True, discover=check, build=build)
+    assert done["status"] == "verified" and len(opened) == 1
+
+
+def test_review_keeps_stale_source_out_of_the_apply_plan():
+    s = inputs()
+    s["irs_xml_2026"]["detail"]["change"] = {"changed": 1}
+    s["irs_xml_2026"]["detail"]["batches"]["2026_TEOS_XML_11A"] = {"unlocated": 4}
+    s["screening"] = {"status": "partial", "detail": {"assets": [{"asset": "x", "status": "changed"}]}}
+    todo = monthly.plan(s)
+    assert not todo["groups"] and not todo["batches"]
+    assert {x["source"] for x in todo["holds"]} == {"screening", "irs_xml_2026"}
+
+
+def test_index_corrections_stay_open_until_the_specific_review_has_been_resolved():
+    s = inputs()
+    detail = s["irs_xml_2026"]["detail"]
+    detail.update(change={"removed": 1}, sha256="compared-revision")
+    held = monthly.plan(s)["holds"]
+    detail.update(change=None, batches={"2026_TEOS_XML_11A": {"unlocated": 1}})
+    assert monthly.plan(s, held)["holds"] == held
+    cleared = monthly.plan(s, held, [held[0]["id"]])
+    assert cleared["batches"] == ["2026_TEOS_XML_11A"] and not cleared["holds"]
+
+
+def test_only_changed_signatures_are_sent_when_ai_is_selected(tmp_path):
+    prior = {"main": "old-main", "grants": "old-grants"}
+    paths = {"main": "main", "grants": "grants"}
+    base = dict(bmf_dir="bmf", grant_archive="arc", prior_review_audit="audit")
+    cfg = dict(xml_roots=["originals"], min_free_gib=200, ai_enabled=False, ai_min_total_amount=2_000_000)
+    args = monthly_filings.grant_args(prior, paths, base, cfg, tmp_path)
+    assert "--ai" not in args and "--bootstrap" not in args
+    cfg["ai_enabled"] = True
+    args = monthly_filings.grant_args(prior, paths, base, cfg, tmp_path)
+    assert (
+        "--ai" in args
+        and args[args.index("--ai-min-total-amount") + 1] == "2000000"
+        and "--ai-include-backlog" not in args
+    )
+
+
+def test_cached_dashboard_totals_must_agree_with_the_release():
+    with closing(sqlite3.connect(":memory:")) as c:
+        c.executescript("""CREATE TABLE returns(filing_id); CREATE TABLE grants(grant_id);
+            CREATE TABLE app_data_stats(section,metric,count);
+            INSERT INTO returns VALUES ('a'); INSERT INTO grants VALUES (1);
+            INSERT INTO app_data_stats VALUES ('filings','total_filings',1),('final_view','total_rows',1);""")
+        assert bundle.verify_dashboard_counts(c) == {"filings": 1, "grants": 1}
+        c.execute("INSERT INTO grants VALUES (2)")
+        with pytest.raises(ValueError, match="counts differ"):
+            bundle.verify_dashboard_counts(c)
+
+
+def test_release_rejects_mixed_files_and_amended_receipts(tmp_path, monkeypatch):
+    path, manifest = sealed(tmp_path, monkeypatch)
+    verified = bundle.verify(manifest, full=True)
+    different = {k: v["path"] for k, v in verified.items()}
+    different["main"], different["grants"] = different["grants"], different["main"]
+    with pytest.raises(ValueError, match="digests"):
+        bundle.verify(manifest, mapping=different)
+    bundle.write(tmp_path / "receipt.json", {"date": "2026-12-07"})
+    with pytest.raises(ValueError, match="receipt changed"):
+        bundle.verify(manifest)
+
+
+@pytest.mark.parametrize("new,full", [(b"unchanged-prefix-A2", False), (b"completely-altered!", True)])
+def test_fac_reconstruction_requires_publisher_hash(tmp_path, monkeypatch, new, full):
+    old = b"unchanged-prefix-A1"
+    cache = tmp_path / "old.csv"
+    cache.write_bytes(old)
+    tag = hashlib.md5(new).hexdigest()
+    url = fac.fac_bulk.CURRENT_DOWNLOAD_URLS[0]
+    asset = dict(
+        source_url=url,
+        asset=url.rsplit("/", 1)[1],
+        local_file=str(cache),
+        installed_sha256=hashlib.sha256(old).hexdigest(),
+        status="changed",
+        provider_bytes=len(new),
+        etag=tag,
+    )
+    calls = []
+
+    class Reply(io.BytesIO):
+        pass
+
+    def get(request, timeout):
+        span = request.get_header("Range")
+        calls.append(span)
+        prefix = int(span.split("=")[1].split("-")[0]) if span else 0
+        r = Reply(new[prefix:])
+        r.status = 206 if span else 200
+        r.headers = {"ETag": tag, "Content-Range": f"bytes {prefix}-{len(new) - 1}/{len(new)}"}
+        return r
+
+    monkeypatch.setattr(fac, "TAIL", 3)
+    result = fac.acquire(asset, tmp_path / "new", opener=SimpleNamespace(open=get))
+    assert Path(result["file"]).read_bytes() == new and (None in calls) == full
+    assert (
+        fac.acquire(
+            asset, tmp_path / "new", opener=SimpleNamespace(open=lambda *a: pytest.fail("repeated download"))
+        )["transfer_bytes"]
+        == 0
+    )

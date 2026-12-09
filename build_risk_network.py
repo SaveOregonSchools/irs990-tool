@@ -21,8 +21,11 @@ from contextlib import closing
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, Iterable, Iterator, List, Mapping, Optional, Sequence, Set, Tuple
+from typing import Any, Callable, Dict, Iterable, Iterator, List, Mapping, Optional, Sequence, Set, Tuple
 from urllib.parse import quote
+
+import grant_recipient_source_reviews as filed_reviews
+import grant_nonspecific_recipients as nonspecific
 
 from risk_source_identity import (
     PortableSourceStamp,
@@ -35,6 +38,7 @@ from risk_source_identity import (
 
 
 SCHEMA_VERSION = "1"
+EDGE_POLICY_VERSION = "1"
 DEFAULT_SIDECAR_NAME = "risk_network.db"
 DEFAULT_MAIN_DB_PATH = Path(__file__).resolve().parent / "db" / "irs990.db"
 MAX_INCREMENTAL_FILINGS = 100_000
@@ -43,6 +47,7 @@ DETERMINISTIC_GRANT_TABLE = "grant_recipient_resolved"
 RAW_GRANT_TABLE = "grants"
 APPLIED_GRANT_TABLE = "grant_recipient_ai_applied"
 ENHANCED_GRANT_SCOREABLE_SOURCES = frozenset({
+    filed_reviews.CONFIRMED,
     "ai_assisted",
     "reported_ein_address_location",
     "reported_ein_identity_lookup",
@@ -236,6 +241,7 @@ class BuildConfig:
     contractor_hub_threshold: int = 50
     batch_size: int = 500
     canonical_only: bool = True
+    sort_hub_validation: bool = False
 
 
 @dataclass(frozen=True)
@@ -617,6 +623,29 @@ def _enhanced_row_artifact_problem(row: sqlite3.Row) -> str:
         expected_confidence = row["__applied_confidence"]
         expected_source = _model_derived_enhanced_source(model)
 
+    if "__label_reason" in row.keys() and row["__label_reason"] is not None:
+        reason = nonspecific.reason(row["__base_recipient_reported_name"], row["__base_grantor_name"])
+        if reason != row["__label_reason"]:
+            return "invalid_filed_recipient_label"
+        reported = nonspecific.supplied_ein(row["__base_recipient_reported_ein"], row["__base_grantor_ein"])
+        if not reported or reported != expected_ein:
+            expected_ein, expected_name, expected_confidence, expected_source = "", "", 0.0, reason
+    if "__filed_grant_id" in row.keys() and row["__filed_grant_id"] is not None:
+        current = (
+            row["__filed_state"] == "current"
+            and row["__filed_reported_ein"] == (row["__base_recipient_reported_ein"] or "")
+            and row["__filed_base_ein"] == (row["__base_resolved_ein"] or "")
+            and row["__filed_base_status"] == (row["__base_match_status"] or "")
+            and row["__filed_applied_ein"] == (row["__applied_selected_ein"] or "")
+            and row["__filed_applied_model"] == (row["__applied_model"] or "")
+        )
+        expected_ein, expected_name, expected_confidence = "", "", 0.0
+        expected_source = filed_reviews.UNRESOLVED if current else filed_reviews.PENDING
+        if current and row["__filed_disposition"] == "confirmed":
+            expected_ein, expected_name = row["__filed_selected_ein"], row["__filed_selected_name"]
+            if not re.fullmatch(r"[0-9]{9}", expected_ein or "") or not _clean(expected_name):
+                return "invalid_filed_recipient_review"
+            expected_confidence, expected_source = 1.0, filed_reviews.CONFIRMED
     if not _artifact_value_matches(row["__enhanced_final_resolved_ein"], expected_ein):
         return "final_resolved_ein_mismatch"
     if not _artifact_value_matches(row["__enhanced_final_resolved_org_name"], expected_name):
@@ -628,7 +657,7 @@ def _enhanced_row_artifact_problem(row: sqlite3.Row) -> str:
     return ""
 
 
-def _enhanced_artifact_projection(enhanced_alias: str = "enhanced") -> str:
+def _enhanced_artifact_projection(enhanced_alias: str = "enhanced", *, reviewed: bool = False, references: bool = False) -> str:
     base_columns = (
         "grant_id", "filing_id", "recipient_reported_ein", "recipient_reported_name",
         "cash_amount", "noncash_amount", "total_amount", "purpose", "match_status",
@@ -657,6 +686,12 @@ def _enhanced_artifact_projection(enhanced_alias: str = "enhanced") -> str:
         f"{enhanced_alias}.{column} AS __enhanced_{column}"
         for column in enhanced_columns
     )
+    if reviewed:
+        pieces.extend(f"filed.{column} AS __filed_{column}" for column in (
+            "grant_id", "state", "disposition", "selected_ein", "selected_name", "reported_ein",
+            "base_ein", "base_status", "applied_ein", "applied_model"))
+    if references:
+        pieces.extend(("recipient_label.reason AS __label_reason", "base.grantor_ein AS __base_grantor_ein", "base.grantor_name AS __base_grantor_name"))
     pieces.append(f"{enhanced_alias}.*")
     return ", ".join(pieces)
 
@@ -925,6 +960,16 @@ def validate_full_source(
             f"grant_id={applied_problem[0]!r}, problem={applied_problem[1]}."
         )
 
+    reviewed = filed_reviews.exists(conn)
+    if reviewed:
+        filed_reviews.verify_materialized(conn)
+    references = nonspecific.exists(conn)
+    if references:
+        nonspecific.verify_catalog(conn)
+    final = filed_reviews.final_values_sql("base", "applied", reviewed, references=references)
+    review_join = filed_reviews.review_join("base") if reviewed else ""
+    if references:
+        review_join += nonspecific.join("base")
     enhanced_artifact_problem = conn.execute(
         f"""SELECT enhanced.grant_id
             FROM {ENHANCED_GRANT_VIEW} AS enhanced
@@ -932,6 +977,7 @@ def validate_full_source(
               ON base.grant_id=enhanced.grant_id
             LEFT JOIN {APPLIED_GRANT_TABLE} AS applied
               ON applied.grant_id=base.grant_id
+            {review_join}
             WHERE CAST(enhanced.grant_id AS TEXT) IS NOT CAST(base.grant_id AS TEXT)
                OR enhanced.filing_id IS NOT base.filing_id
                OR enhanced.recipient_reported_ein IS NOT base.recipient_reported_ein
@@ -942,27 +988,10 @@ def validate_full_source(
                OR enhanced.purpose IS NOT base.purpose
                OR enhanced.match_status IS NOT base.match_status
                OR enhanced.warning_flags IS NOT base.warning_flags
-               OR enhanced.final_resolved_ein IS NOT
-                    CASE WHEN applied.grant_id IS NULL THEN base.resolved_ein
-                         ELSE applied.selected_ein END
-               OR enhanced.final_resolved_org_name IS NOT
-                    CASE WHEN applied.grant_id IS NULL THEN base.resolved_org_name
-                         ELSE applied.selected_name END
-               OR enhanced.final_confidence IS NOT
-                    CASE WHEN applied.grant_id IS NULL THEN base.confidence
-                         ELSE applied.ai_confidence END
-               OR LOWER(TRIM(CAST(enhanced.final_match_source AS TEXT))) IS NOT
-                    CASE
-                      WHEN applied.grant_id IS NULL THEN 'deterministic'
-                      WHEN applied.model='rule:reported_ein_identity_lookup'
-                        THEN 'reported_ein_identity_lookup'
-                      WHEN applied.model='rule:reported_ein_address_location'
-                        THEN 'reported_ein_address_location'
-                      WHEN applied.model='rule:reported_ein_from_filing_unverified'
-                        THEN 'reported_ein_from_filing_unverified'
-                      WHEN applied.model LIKE 'rule:%' THEN 'reported_ein_rule'
-                      ELSE 'ai_assisted'
-                    END
+               OR enhanced.final_resolved_ein IS NOT ({final['ein']})
+               OR enhanced.final_resolved_org_name IS NOT ({final['name']})
+               OR enhanced.final_confidence IS NOT ({final['confidence']})
+               OR LOWER(TRIM(CAST(enhanced.final_match_source AS TEXT))) IS NOT ({final['source']})
             LIMIT 1"""
     ).fetchone()
     if enhanced_artifact_problem is not None:
@@ -1363,6 +1392,11 @@ class NetworkBuilder:
 
     def grant_edges(self) -> Iterator[Tuple[Any, ...]]:
         enhanced = _object_exists(self.source, ENHANCED_GRANT_VIEW)
+        reviewed = enhanced and filed_reviews.exists(self.source)
+        references = enhanced and nonspecific.exists(self.source)
+        review_join = filed_reviews.review_join("base") if reviewed else ""
+        if references:
+            review_join += nonspecific.join("base")
         table = ENHANCED_GRANT_VIEW if enhanced else DETERMINISTIC_GRANT_TABLE
         if not _object_exists(self.source, table):
             self._record_status("grants", table, False, "Run resolve_grant_recipients.py first")
@@ -1427,7 +1461,7 @@ class NetworkBuilder:
                 # production. Drive through the indexed raw-grant table, then use
                 # its row ID to reach the resolver row; this keeps one-EIN and
                 # incremental builds from scanning ~24 million resolution rows.
-                projection = _enhanced_artifact_projection("rr") if enhanced else "rr.*"
+                projection = _enhanced_artifact_projection("rr", reviewed=reviewed, references=references) if enhanced else "rr.*"
                 artifact_joins = (
                     f"LEFT JOIN {DETERMINISTIC_GRANT_TABLE} AS base ON base.grant_id=rr.grant_id "
                     f"LEFT JOIN {APPLIED_GRANT_TABLE} AS applied ON applied.grant_id=base.grant_id"
@@ -1437,7 +1471,7 @@ class NetworkBuilder:
                   SELECT {projection}
                   FROM {RAW_GRANT_TABLE} AS g{grant_index_hint}
                   JOIN {table} AS rr ON rr.grant_id=g.id
-                  {artifact_joins}
+                  {artifact_joins} {review_join}
                   WHERE g.filing_id IN ({placeholders})
                   ORDER BY g.filing_id,g.id
                 """
@@ -1446,12 +1480,13 @@ class NetworkBuilder:
                 placeholders = ",".join("?" for _ in ids)
                 if enhanced:
                     sql = f"""
-                      SELECT {_enhanced_artifact_projection('rr')}
+                      SELECT {_enhanced_artifact_projection('rr', reviewed=reviewed, references=references)}
                       FROM {table} AS rr
                       LEFT JOIN {DETERMINISTIC_GRANT_TABLE} AS base
                         ON base.grant_id=rr.grant_id
                       LEFT JOIN {APPLIED_GRANT_TABLE} AS applied
                         ON applied.grant_id=base.grant_id
+                      {review_join}
                       WHERE rr.filing_id IN ({placeholders})
                       ORDER BY rr.filing_id,rr.grant_id
                     """
@@ -1736,17 +1771,24 @@ def refresh_hub_metadata(conn: sqlite3.Connection, config: BuildConfig,
       FROM risk_network_edge{where}
       GROUP BY target_key,target_type
     """, [now] + params)
-    if target_keys is None:
-        edge_where = ""
-    else:
-        edge_where = " WHERE target_key IN (SELECT target_key FROM tmp_risk_affected_key)"
-    conn.execute(f"""
+    if target_keys is not None:
+        # A shared target may have thousands of existing edges at the correct
+        # degree. Avoid journaling those rows and rewriting their scoring index.
+        conn.execute("""
+            UPDATE risk_network_edge AS e
+            SET hub_degree=n.distinct_org_count, hub_suppressed=n.is_hub
+            FROM tmp_risk_affected_key AS t
+            CROSS JOIN risk_network_node_stats AS n ON n.target_key=t.target_key
+            WHERE e.target_key=t.target_key
+              AND (e.hub_degree<>n.distinct_org_count OR e.hub_suppressed<>n.is_hub)
+        """)
+        return
+    conn.execute("""
       UPDATE risk_network_edge
       SET hub_degree=COALESCE((SELECT distinct_org_count FROM risk_network_node_stats n
                                WHERE n.target_key=risk_network_edge.target_key),0),
           hub_suppressed=COALESCE((SELECT is_hub FROM risk_network_node_stats n
                                    WHERE n.target_key=risk_network_edge.target_key),0)
-      {edge_where}
     """)
 
 
@@ -1760,6 +1802,7 @@ def write_meta(conn: sqlite3.Connection, source_path: Path, mode: str,
     ).fetchone()
     values = {
         "schema_version": SCHEMA_VERSION,
+        "edge_policy_version": EDGE_POLICY_VERSION,
         "build_status": "complete",
         "build_mode": mode,
         "build_scope": build_scope,
@@ -1816,6 +1859,8 @@ def validate_completed_sidecar(
     expected_scope: str,
     source_snapshot: SourceSnapshot,
     full_preflight: Optional[FullSourcePreflight] = None,
+    sort_hubs: bool = False,
+    progress: Optional[Callable[[], int]] = None,
 ) -> None:
     """Reopen and validate the completed temporary database before publication."""
 
@@ -1830,6 +1875,8 @@ def validate_completed_sidecar(
         "idx_risk_filing_source_year",
     }
     with closing(connect_source_readonly(sidecar_path)) as conn:
+        if progress is not None:
+            conn.set_progress_handler(progress, 100000)
         print("Validating temporary sidecar with PRAGMA quick_check...", flush=True)
         quick_check = [str(row[0]) for row in conn.execute("PRAGMA quick_check")]
         if quick_check != ["ok"]:
@@ -1884,20 +1931,39 @@ def validate_completed_sidecar(
                 + ", ".join(missing_indexes)
             )
 
+        # Both filing IDs have ordered indexes. SQLite can compare their keys
+        # without reading each edge payload or looking up a filing for every edge.
         orphan_edge = conn.execute(
-            """SELECT e.edge_id
-               FROM risk_network_edge AS e
-               LEFT JOIN risk_network_filing_state AS state
-                 ON state.filing_id=e.filing_id
-               WHERE state.filing_id IS NULL
+            """WITH missing(filing_id) AS (
+                   SELECT filing_id FROM risk_network_edge
+                   EXCEPT SELECT filing_id FROM risk_network_filing_state
+                   ORDER BY filing_id LIMIT 1
+               )
+               SELECT e.edge_id FROM missing
+               CROSS JOIN risk_network_edge AS e ON e.filing_id=missing.filing_id
                LIMIT 1"""
         ).fetchone()
         if orphan_edge is not None:
             raise RuntimeError(
                 f"Temporary risk-network sidecar has an edge without filing state: {orphan_edge[0]!r}"
             )
-        hub_mismatch = conn.execute(
-            """SELECT e.edge_id
+        if sort_hubs:
+            # External sorting reads both large tables in physical order. Keep
+            # every distinct degree and suppression value for a given target.
+            conn.execute("PRAGMA temp_store=FILE")
+            hub_query = """
+                WITH mismatch(target_key, degree, suppressed) AS (
+                    SELECT target_key,hub_degree,hub_suppressed FROM risk_network_edge NOT INDEXED
+                    EXCEPT
+                    SELECT target_key,distinct_org_count,is_hub FROM risk_network_node_stats NOT INDEXED
+                    ORDER BY 1,2,3 LIMIT 1
+                )
+                SELECT e.edge_id FROM mismatch AS m
+                CROSS JOIN risk_network_edge AS e ON e.target_key=m.target_key
+                    AND e.hub_degree=m.degree AND e.hub_suppressed=m.suppressed
+                LIMIT 1"""
+        else:
+            hub_query = """SELECT e.edge_id
                FROM risk_network_edge AS e
                LEFT JOIN risk_network_node_stats AS node
                  ON node.target_key=e.target_key
@@ -1905,7 +1971,7 @@ def validate_completed_sidecar(
                   OR e.hub_degree<>node.distinct_org_count
                   OR e.hub_suppressed<>node.is_hub
                LIMIT 1"""
-        ).fetchone()
+        hub_mismatch = conn.execute(hub_query).fetchone()
         if hub_mismatch is not None:
             raise RuntimeError(
                 f"Temporary risk-network sidecar has inconsistent hub metadata: {hub_mismatch[0]!r}"
@@ -2282,6 +2348,7 @@ def rebuild_sidecar(source_path: Path, sidecar_path: Path, filings: Sequence[Fil
             expected_edges=edge_count,
             expected_scope="selected",
             source_snapshot=snapshot,
+            sort_hubs=config.sort_hub_validation,
         )
         assert_source_path_matches_snapshot(source_path, snapshot)
         assert_source_portable_stamp_matches_snapshot(source_path, snapshot)
@@ -2419,6 +2486,7 @@ def rebuild_full_sidecar(
             expected_scope=scope,
             source_snapshot=snapshot,
             full_preflight=full_preflight,
+            sort_hubs=config.sort_hub_validation,
         )
         assert_source_path_matches_snapshot(source_path, snapshot)
         assert_source_portable_stamp_matches_snapshot(source_path, snapshot)
@@ -2564,8 +2632,11 @@ def default_sidecar_path(source_path: Path) -> Path:
 
 
 def build_parser() -> argparse.ArgumentParser:
+    from update_risk_network import add_arguments
+
     parser = argparse.ArgumentParser(description="Build the fraud/risk relationship-network SQLite sidecar")
     sub = parser.add_subparsers(dest="command", required=True)
+    add_arguments(sub.add_parser("update-release", help="Stage a verified graph from the prior and current main releases"))
     for command in ("plan", "rebuild", "incremental"):
         p = sub.add_parser(command)
         p.add_argument(
@@ -2590,6 +2661,8 @@ def build_parser() -> argparse.ArgumentParser:
             p.add_argument("--full", action="store_true", help="Plan or run an unbounded, streaming full-database rebuild")
         if command == "rebuild":
             p.add_argument("--yes", action="store_true", help="Confirm replacement of the destination sidecar")
+            p.add_argument("--sort-hub-validation", action="store_true",
+                           help="Use SQLite temporary disk space to compare all edge and node hub values in sorted order")
     return parser
 
 
@@ -2599,6 +2672,9 @@ def _has_selector(args: argparse.Namespace) -> bool:
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     args = build_parser().parse_args(argv)
+    if args.command == "update-release":
+        from update_risk_network import run_args
+        return run_args(args)
     source_path = Path(args.db).resolve()
     if not source_path.is_file():
         raise RuntimeError(f"Source database not found: {source_path}")
@@ -2622,6 +2698,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         contractor_hub_threshold=max(1, int(args.contractor_hub_threshold)),
         batch_size=min(900, max(1, int(args.batch_size))),
         canonical_only=not bool(args.include_noncanonical),
+        sort_hub_validation=getattr(args, "sort_hub_validation", False),
     )
     if args.command == "plan" and args.full:
         selected_count: Optional[int] = None
