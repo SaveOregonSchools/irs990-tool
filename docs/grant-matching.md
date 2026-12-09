@@ -455,6 +455,18 @@ decision output directory. Individual `decisions_*.jsonl` rows keep only
 per-record details such as `processed_at`, retry attempt, and candidate-id retry
 count.
 
+### Switch local Ollama models
+
+Choose the local model with `--model`. Use a new decision directory for each model and the same input directory for paired reviews. The following example runs a review with a locally installed Nemotron model. Replace the URL with the native chat endpoint of the server that holds both models.
+
+```powershell
+py grant_ai_batch_worker.py --input-dir exports\ai_packets --output-dir exports\nemotron_review --ollama-url http://127.0.0.1:11434/api/chat --model nemotron-3.5-bolt:e4b --unload-ollama-model grant-ai-adjudicator:gemma4-12b --parallel-workers 4
+```
+
+The optional `--unload-ollama-model` flag takes one model name. Repeat it to release other known residents. Before the first pending packet, the worker verifies that the target is installed, checks [Ollama's resident model list](https://docs.ollama.com/api/ps), sends [a zero keep-alive request](https://docs.ollama.com/faq#how-do-i-keep-a-model-loaded-in-memory-or-make-it-unload-immediately) for each named resident and waits for it to leave memory. A failed check stops the run before inference. Installed files stay on the server. With no flag or no pending work, the worker skips the switch.
+
+On a shared server, coordinate with other users before releasing a model. A resident model may still be serving requests. Other clients can reload a released model. The worker never restarts the server or evicts unlisted models. The same option is available on `stage_grant_update.py` with `--ai --ai-provider ollama --ai-mode review`. The monthly job does not request model unloading.
+
 ### Test A Single Packet File
 
 ```bash

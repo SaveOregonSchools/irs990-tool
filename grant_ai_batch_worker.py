@@ -54,6 +54,7 @@ import sys
 import time
 import uuid
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 from typing import Any, Dict, Iterable, Iterator, List, Optional, Sequence, Tuple
@@ -325,6 +326,56 @@ def build_messages(packet: Dict[str, Any], args: argparse.Namespace, extra_user_
     return messages
 
 
+def ollama_control(chat_url, route, body=None, timeout=30):
+    """Address the native Ollama API on the same server as the worker."""
+    url = urllib.parse.urlsplit(chat_url)
+    path = url.path.rstrip("/")
+    if (url.scheme not in ("http", "https") or not url.hostname or url.username is not None
+            or not path.endswith("/api/chat") or url.query or url.fragment):
+        raise ValueError("Model switching requires a native Ollama /api/chat URL")
+    request = urllib.request.Request(
+        url._replace(path=path.removesuffix("chat") + route).geturl(),
+        data=None if body is None else json.dumps(body).encode(),
+        headers={"Content-Type": "application/json"},
+    )
+    with urllib.request.urlopen(request, timeout=timeout) as response:
+        return json.load(response)
+
+
+def unload_ollama_models(chat_url, names, *, target=None, timeout=30):
+    """Release only explicitly named models, then verify eviction before inference."""
+    def tag(name):
+        if not isinstance(name, str) or not name.strip() or name != name.strip():
+            raise ValueError("Specify an exact Ollama model name")
+        return name if ":" in name.rsplit("/", 1)[-1] else name + ":latest"
+
+    def inventory(route):
+        models = ollama_control(chat_url, route, timeout=timeout)["models"]
+        if not isinstance(models, list):
+            raise ValueError("Invalid Ollama model inventory")
+        return {tag(m["name"]) for m in models}
+
+    requested = {tag(n) for n in names}
+    if not requested:
+        return []
+    if target is not None:
+        if tag(target) in requested:
+            raise ValueError("Cannot unload the selected Ollama model before review")
+        if tag(target) not in inventory("tags"):
+            raise ValueError("Requested Ollama model is not installed. No models were unloaded.")
+    selected = sorted(requested & inventory("ps"))
+    for model in selected:
+        result = ollama_control(chat_url, "generate", {"model": model, "keep_alive": 0, "stream": False}, timeout)
+        if result.get("done") is not True:
+            raise RuntimeError(f"Ollama did not confirm unload of {model}")
+    deadline = time.monotonic() + timeout
+    while selected and requested & inventory("ps"):
+        if time.monotonic() >= deadline:
+            raise RuntimeError("Ollama model still resident. Stop other requests before switching.")
+        time.sleep(0.5)
+    return selected
+
+
 def call_ollama(packet: Dict[str, Any], args: argparse.Namespace, extra_user_instruction: str = "") -> Dict[str, Any]:
     payload: Dict[str, Any] = {
         "model": args.model,
@@ -370,7 +421,7 @@ def call_ollama(packet: Dict[str, Any], args: argparse.Namespace, extra_user_ins
     usage = getattr(args, "record_usage", None)
     if usage:
         usage(packet_signature(packet), {key: data.get(key) for key in
-              ("prompt_eval_count", "eval_count", "total_duration", "load_duration", "done_reason")})
+              ("model", "prompt_eval_count", "eval_count", "total_duration", "load_duration", "done_reason")})
     return result
 
 
@@ -605,6 +656,10 @@ def process_file(input_path: Path, args: argparse.Namespace) -> Tuple[int, int, 
         if saved != total:
             raise RuntimeError("Incomplete Codex batch")
         return saved, saved, 0
+    if getattr(args, "unload_ollama_model", None) and not getattr(args, "_ollama_prepared", False):
+        unloaded = unload_ollama_models(args.ollama_url, args.unload_ollama_model, target=args.model)
+        print(f"Ollama preflight verified. Unloaded {unloaded}", flush=True)
+        args._ollama_prepared = True
     ok_count = err_count = processed = 0
     with out_path.open("a", encoding="utf-8") as out_fh, err_path.open("a", encoding="utf-8") as err_fh:
         if args.parallel_workers <= 1:
@@ -666,6 +721,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--reasoning-effort", choices=("low", "medium", "high"), help="Codex only. Defaults to low")
     p.add_argument("--model")
     p.add_argument("--ollama-url", default="http://127.0.0.1:11434/api/chat")
+    p.add_argument("--unload-ollama-model", action="append", metavar="NAME",
+                   help="Before the first pending review, unload this resident model by name. Repeat for others.")
     p.add_argument("--format-mode", choices=["schema", "json", "none"], default="schema")
     p.add_argument("--num-ctx", type=int, default=8192)
     p.add_argument("--num-predict", type=int, default=700)
@@ -698,6 +755,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     args = build_parser().parse_args(argv)
     if args.provider == "codex":
         import grant_codex
+        if args.unload_ollama_model:
+            raise ValueError("Ollama unloading is unavailable with --provider codex")
         args.reasoning_effort = args.reasoning_effort or "low"
         grant_codex.options(args.groups_per_request, args.parallel_workers, args.credit_budget, args.reasoning_effort)
         if (args.model not in (None, grant_codex.MODEL) or args.omit_system_message

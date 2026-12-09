@@ -53,6 +53,8 @@ def arguments(argv):
     p.add_argument("--ai-min-total-amount", type=float, default=0, help="Inclusive total dollars across grants sharing a recipient signature")
     p.add_argument("--model", default=os.getenv("IRS_GRANT_AI_MODEL") or ai.DEFAULT_MODEL)
     p.add_argument("--ollama-url", default=os.getenv("IRS_GRANT_AI_OLLAMA_URL") or ai.DEFAULT_OLLAMA_URL)
+    p.add_argument("--unload-ollama-model", action="append", default=argparse.SUPPRESS, metavar="NAME",
+                   help="Explicitly release a resident Ollama model before the first review. Repeat for others.")
     p.add_argument("--omit-system-message", action="store_true", help="Use a grant model with the system prompt embedded in its Modelfile")
     p.add_argument("--min-free-gib", type=float, default=200)
     p.add_argument("--execute", action="store_true", help="Write to the staging pair and run directory. Default prints the plan.")
@@ -61,6 +63,8 @@ def arguments(argv):
     if getattr(args, "ai_include_backlog", False) and not args.ai:
         p.error("--ai-include-backlog requires --ai.")
     provider = getattr(args, "ai_provider", "ollama")
+    if hasattr(args, "unload_ollama_model") and (not args.ai or provider != "ollama"):
+        p.error("--unload-ollama-model requires --ai with the Ollama provider.")
     codex_fields = ("ai_groups_per_request", "ai_workers", "ai_credit_budget", "ai_reasoning_effort")
     if provider == "codex":
         import grant_codex
@@ -182,6 +186,8 @@ def commands(a):
                            "--parallel-workers", str(getattr(a, "ai_workers", 2))])
         else:
             worker.extend(["--ollama-url", a.ollama_url])
+            for name in getattr(a, "unload_ollama_model", []):
+                worker.extend(["--unload-ollama-model", name])
             if a.omit_system_message:
                 worker.append("--omit-system-message")
         yield "ai", worker
