@@ -142,7 +142,13 @@ def support(evidence, main, record, headers):
         return hold("crowded_address")
     # A legacy importer sometimes treated the second legal line as a DBA.
     # Keep the original row as a possible rival even if its full XML name differs.
-    # Require every *positive* return used below to have a verified header.
+    # Headers are cached across the batch. A different item's request must
+    # never supply a filing omitted from this candidate's refreshed legal facts.
+    local_returns = {
+        (owner, r["filing"], r["year"], r["place"], r["name"])
+        for owner, entry in facts["candidates"].items()
+        for r in entry["returns"] if r["kind"] == "returns_org_name"
+    }
     for owner, label, yr, kind, ref, _ in profiles:
         if (
             kind != "return"
@@ -159,9 +165,16 @@ def support(evidence, main, record, headers):
             or h["ein"] != owner
             or h["place"] != item["place"]
             or h["year"] != yr
+            or (owner, ref, yr, h["place"], h["name"]) not in local_returns
             or relationship(item["label"], name_key(h["name"])) not in EXACT
         ):
             return hold("incomplete_or_conflicting_header")
+        # A verified XML header can still belong to a superseded return.
+        if not main.execute(
+            "SELECT 1 FROM canonical_by_ein_year WHERE ein=? AND tax_year=? AND filing_id=?",
+            (owner, yr, ref),
+        ).fetchone():
+            return hold("noncanonical_return")
     for owner, entry in facts["candidates"].items():
         for h in entry["returns"]:
             if h["kind"] != "returns_org_name" or h["place"] != item["place"]:

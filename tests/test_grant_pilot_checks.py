@@ -1,8 +1,10 @@
 """Blind support is distinct from permission to change a payment."""
 
+import sqlite3
+
 import pytest
 
-from grant_pilot_checks import Finding, _one_year, screen
+from grant_pilot_checks import Finding, _one_year, screen, support
 
 A = "473201111"
 B = "563201222"
@@ -25,12 +27,84 @@ def check(profiles, witnesses=()):
 
 
 def test_missing_candidate_header_vetoes_even_an_unrelated_rival():
-    from grant_pilot_checks import support
-
     item = dict(ITEM, noncanonical=False, mismatch=False, place="IN46201|INDIANAPOLIS|200 MAIN ST",
                 years=[2024], crowded=False)
     facts = dict(omitted={}, candidates={A: dict(omitted={}), B: dict(omitted={"unverified_headers": 1})})
     assert support(None, None, dict(input=item, facts=facts), {}).reason == "unverified_header"
+
+
+@pytest.fixture
+def exact_returns():
+    """Two exact legal returns and the corresponding local, refreshed candidate facts."""
+    db = sqlite3.connect(":memory:")
+    db.executescript("""
+        CREATE TABLE grants(id INTEGER PRIMARY KEY, filer_name, filing_id, filer_ein);
+        CREATE TABLE canonical_by_ein_year(ein, tax_year, filing_id, PRIMARY KEY(ein,tax_year));
+        CREATE TABLE profile(ein, label, yr, kind, ref, active, place);
+        CREATE TABLE witness(id, place);
+        CREATE TABLE payment(id, donor, filing, yr, reported, name1, name2);
+    """)
+    db.execute("INSERT INTO grants VALUES(1,'Other Grantmaker','target',?)", ITEM["target_donors"])
+    place = "IN46201|INDIANAPOLIS|200 MAIN ST"
+    item = dict(ITEM, ids=[1], name=LABEL, noncanonical=False, mismatch=False,
+                place=place, years=[2024], crowded=False)
+    candidates = {e: dict(omitted={}, returns=[]) for e in item["eids"]}
+    facts = dict(omitted={}, candidates=candidates, other_reports=[], nearby=[])
+    headers = {}
+    for row in LEGAL:
+        ein, name, year, _, ref, _ = row
+        db.execute("INSERT INTO profile VALUES(?,?,?,?,?,?,?)", (*row, place))
+        db.execute("INSERT INTO canonical_by_ein_year VALUES(?,?,?)", (ein, year, ref))
+        common = dict(name=name, place=place, year=year)
+        headers[ref] = dict(common, issue="", ein=ein)
+        candidates[ein]["returns"].append(dict(common, kind="returns_org_name", filing=ref))
+    try:
+        yield db, dict(input=item, facts=facts), headers
+    finally:
+        db.close()
+
+
+def test_batch_header_cannot_fill_a_gap_in_one_items_returns(exact_returns):
+    db, record, headers = exact_returns
+    assert support(db, db, record, headers) == Finding("direct", "two_dated_returns", A, ("r23", "r24"))
+    record["facts"]["candidates"][A]["returns"].pop(0)
+    alone = support(db, db, record, {"r24": headers["r24"]})
+    assert alone == Finding("hold", "incomplete_or_conflicting_header")
+    # Another item in the same batch requested r23. This item did not.
+    assert support(db, db, record, headers) == alone
+
+
+@pytest.mark.parametrize("change", [
+    dict(kind="returns_dba_name"), dict(year=2022), dict(place="OTHER"), dict(name="Other Network"),
+])
+def test_local_evidence_must_match_the_verified_legal_header(exact_returns, change):
+    db, record, headers = exact_returns
+    record["facts"]["candidates"][A]["returns"][0].update(change)
+    assert support(db, db, record, headers) == Finding("hold", "incomplete_or_conflicting_header")
+
+
+def test_header_on_a_different_candidate_does_not_count(exact_returns):
+    db, record, headers = exact_returns
+    candidates = record["facts"]["candidates"]
+    candidates[B]["returns"].append(candidates[A]["returns"].pop(0))
+    assert support(db, db, record, headers) == Finding("hold", "incomplete_or_conflicting_header")
+
+
+@pytest.mark.parametrize("replacement", ["amended23", None])
+def test_superseded_or_absent_return_cannot_supply_positive_evidence(exact_returns, replacement):
+    db, record, headers = exact_returns
+    if replacement:
+        db.execute("UPDATE canonical_by_ein_year SET filing_id=? WHERE tax_year=2023", (replacement,))
+    else:
+        db.execute("DELETE FROM canonical_by_ein_year WHERE tax_year=2023")
+    assert support(db, db, record, headers) == Finding("hold", "noncanonical_return")
+
+
+def test_unrelated_site_neighbor_needs_no_positive_header(exact_returns):
+    db, record, headers = exact_returns
+    db.execute("INSERT INTO profile VALUES(?, 'LIONS SPORTS LEAGUE', 2024, 'return', 'other', 1, ?)",
+               (B, record["input"]["place"]))
+    assert support(db, db, record, headers) == Finding("direct", "two_dated_returns", A, ("r23", "r24"))
 
 
 def test_corroboration_and_unique_donors():

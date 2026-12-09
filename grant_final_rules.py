@@ -1,6 +1,8 @@
 """Versioned, staging-only identity decisions. These findings are never an import."""
 from grant_dispatch_screen import review_hold
 from grant_evidence_keys import name_key, relationship, site, valid_ein
+from grant_evidence_verify import related_label
+from grant_pilot_evidence import MAX_SITE, _shared_institution
 from grant_pilot_packets import present
 from grant_recipient_class import classify, status_values
 from grant_review_corroboration import collect as verify_donors
@@ -10,7 +12,7 @@ from grant_review_stage import check_choice
 from grant_source_screen import screen
 from release_bundle import require
 
-VERSION = "grant-supervised-1.1"
+VERSION = "grant-supervised-1.2"
 EXACT = {"exact", "spacing"}
 
 
@@ -65,25 +67,51 @@ def filing_conflict(main, original, ein):
     return ""
 
 
-def shared_site_start(main, record, owner):
-    """A new filer and an established payee can share a site during a transition."""
-    item = record["input"]
-    if not item["place"]:
-        return False
+def canonical(main, owner, year, filing):
+    return bool(main.execute(
+        "SELECT 1 FROM canonical_by_ein_year WHERE ein=? AND tax_year=? AND filing_id=?",
+        (owner, year, filing)).fetchone())
+
+
+def site_issue(main, evidence, item, owner):
+    """Check all legal identities here, including rivals missing from a shortlist."""
     years = set(item["years"])
-    for eid, candidate in record["facts"]["candidates"].items():
-        if eid == owner:
+    if not item["place"] or not years:
+        return "incomplete_target"
+    rows = evidence.execute(
+        """SELECT ein,label,yr,kind,ref FROM profile INDEXED BY profile_site
+           WHERE place<>'' AND place=? AND (kind='return' OR (kind='bmf_name' AND active=1))
+           LIMIT ?""", (item["place"], MAX_SITE + 1)).fetchall()
+    if len(rows) > MAX_SITE:
+        return "crowded_address"
+    owners, shared, contemporaries = set(), set(), set()
+    for eid, label, year, kind, ref in rows:
+        if not valid_ein(eid):
             continue
-        for row in candidate["returns"]:
-            if (row["kind"] == "returns_org_name" and row["year"] in years
-                    and row["place"] == item["place"] and not main.execute(
-                        "SELECT 1 FROM canonical_by_ein_year WHERE ein=? AND tax_year<? LIMIT 1",
-                        (owner, row["year"])).fetchone()):
-                return True
-    return False
+        nearby = years if kind == "bmf_name" else {y for y in years if year and abs(y-year) <= 1}
+        if not nearby or (kind == "return" and not canonical(main, eid, year, ref)):
+            continue
+        relation = relationship(item["label"], label)
+        if eid == owner:
+            if kind == "return" and relation in EXACT:
+                owners.add(year)
+            continue
+        if relation in EXACT or related_label(item["label"], label) or _shared_institution(item["label"], label):
+            return "shared_site_related_identity"
+        shared.update(nearby)
+        if kind == "return" and year in years:
+            contemporaries.add(year)
+    for year in sorted(shared):
+        if year in contemporaries and not main.execute(
+                "SELECT 1 FROM canonical_by_ein_year WHERE ein=? AND tax_year<? LIMIT 1",
+                (owner, year)).fetchone():
+            return "shared_site_first_filing"
+        if year not in owners:
+            return "shared_site_no_same_year_return"
+    return ""
 
 
-def dated_proof(item, owner, candidate, headers, reports):
+def dated_proof(main, item, owner, candidate, headers, reports):
     """Require affirmative, exact site and legal name evidence for every distinct grant year."""
     def same(r):
         return (r["place"] == item["place"] and bool(r["place"])
@@ -97,18 +125,24 @@ def dated_proof(item, owner, candidate, headers, reports):
             continue
         header = headers.get(r["filing"])
         if (header and not header["issue"] and header["ein"] == owner
-                and header["year"] == r["year"] and same(header)):
+                and header["year"] == r["year"] and same(header)
+                and canonical(main, owner, r["year"], r["filing"])):
             filings[r["filing"]] = r["year"]
     excluded = set(item["donors"]) | set(item["target_donors"]) | {owner}
     witnesses = [r for r in reports if r["ein"] == owner and r["donor"] not in excluded
                  and r["filing"] not in item["filings"] and r["place"] == item["place"]
                  and r["id"] not in item["excluded_ids"] and r["id"] not in item["ids"]
-                 and relationship(item["label"], r["label"]) in EXACT]
+                 and relationship(item["label"], r["label"]) in EXACT
+                 and canonical(main, r["donor"], r["year"], r["filing"])]
     proofs = {}
     for year in sorted(set(item["years"])):
         returns = {fid: y for fid, y in filings.items() if abs(year-y) <= 1}
         years = set(returns.values())
-        donors = {r["donor"]: r["id"] for r in witnesses if abs(year-r["year"]) <= 1}
+        # Preserve a dated anchor even when one donor appears again in a later year.
+        donors = {}
+        for r in sorted(witnesses, key=lambda t: (t["year"] > year, abs(t["year"]-year), t["id"])):
+            if abs(year-r["year"]) <= 1:
+                donors.setdefault(r["donor"], r["id"])
         if not (any(y <= year for y in years) or any(
                 r["year"] in (year - 1, year) for r in witnesses)):
             return None
@@ -176,8 +210,9 @@ def resolve(main, evidence, root, record, original, gate, headers, *, manual_hol
     issue = filing_conflict(main, original, owner)
     if issue:
         return kind, decision("E", issue)
-    if shared_site_start(main, record, owner):
-        return kind, decision("E", "shared_site_first_filing")
+    issue = site_issue(main, evidence, item, owner)
+    if issue:
+        return kind, decision("E", issue)
     role = verify_role(main, root, record, [owner])
     if any(x["kind"] == "formed_later" for x in role.get(owner, ())):
         return kind, decision("E", "formed_later")
@@ -185,6 +220,6 @@ def resolve(main, evidence, root, record, original, gate, headers, *, manual_hol
     if (reports["competing"] or reports["crowded"]
             or (set(reports["verified"]) | set(reports["unverified"])) - {owner}):
         return kind, decision("E", "conflicting_or_incomplete_reports")
-    result = dated_proof(item, owner, record["facts"]["candidates"][owner], headers,
+    result = dated_proof(main, item, owner, record["facts"]["candidates"][owner], headers,
                          reports["verified"].get(owner, []))
     return kind, result or decision("E", "insufficient_dated_evidence")

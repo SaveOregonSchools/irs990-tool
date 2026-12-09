@@ -3,7 +3,7 @@ from math import isfinite
 
 from grant_dispatch_screen import private_text, review_hold
 from grant_evidence_keys import name_key, relationship
-from grant_final_rules import decision, filing_conflict, resolve, shared_site_start
+from grant_final_rules import decision, filing_conflict, resolve, site_issue
 from grant_pilot_packets import present
 from grant_review_stage import check_choice
 from grant_supervised_checks import examine
@@ -117,6 +117,7 @@ def check_proposal(main, work, evidence, root, record, original, case, selected,
     extra = filing_conflict(main, original, selected)
     if extra:
         result["holds"] = sorted(set(result["holds"]) | {extra})
-    if shared_site_start(main, record, selected):
-        result["holds"] = sorted(set(result["holds"]) | {"shared_site_first_filing"})
+    shared = site_issue(main, evidence, record["input"], selected)
+    if shared:
+        result["holds"] = sorted(set(result["holds"]) | {shared})
     return result

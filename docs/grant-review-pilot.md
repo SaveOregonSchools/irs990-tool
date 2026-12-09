@@ -58,3 +58,14 @@ Use `grant_final_stage` for new cohorts. The older trial functions below it are 
 ### Validation boundary
 
 The frozen baseline was tested on two disjoint samples before the first-filing hold was introduced. Score the original blind result, including discrepancies. Keep later source review and offline replays separate. Report abstentions and unsupported proposals alongside agreement, and never treat a suggested EIN, a model vote or a reference label as permission to replace an existing decision.
+
+## Historical comparison with models disabled
+
+Use version `grant-supervised-1.2` in a fresh staging directory. Preserve the earlier journal and review decisions. A historical replay is a counterfactual comparison. It must never feed a replacement directly to an importer.
+
+1. Bind the source release and registry snapshot before work. Open source databases read-only. Reconcile the original XML payment by canonical filer and year, ordinal, name, address, amounts and file digest. A schedule heading, privacy notice or recipient pool cannot identify one beneficiary. Keep its source row and amount.
+2. Rebuild with prior choices masked. Exclude the payer, target filings and target rows from donor evidence. Use `route_all(..., enabled=False)`. Check every positive filing against the canonical return for its own EIN and year. A batch header cache can only verify a legal return included in that case's evidence.
+3. Check the entire indexed delivery site for related identities outside the candidate list. A shared site requires a matching same-year return. Keep first-year cases with a contemporaneous competing filer on hold. A missing return is inconclusive, including for organizations that rarely file.
+4. For a comparison of previously inferred rows, run `legacy_hold` against the effective view and the verified original, passing the fresh decision and `site_eins_for_year`. The opt-in `resolve_staged` wrapper is only for new, unprotected inputs. It withholds a legacy inference without exact site and name evidence and separate dated corroboration. Production resolver defaults are unchanged.
+5. Reconcile prior decisions, holds, filed corrections and signature membership separately. Keep missing, partial or divergent groups out of group adjudication. Check the prior and proposed identities symmetrically for conflicting filings and donor reports. Distinguish verification of cited evidence from support outside the proof set. New groups require a full membership check with `protected` and agreement across all payments before review.
+6. Save local evidence pointers and proposed dispositions separately. Report protected records, conflicting evidence and incomplete groups separately from proposals. Do not infer a negative from a missing source or use model agreement to override a hold.

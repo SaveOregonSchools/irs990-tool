@@ -3,7 +3,7 @@ import sqlite3
 
 import pytest
 
-from grant_final_rules import dated_proof, decision, filing_conflict, intake, shared_site_start
+from grant_final_rules import dated_proof, decision, filing_conflict, intake, site_issue
 
 OWNER = "548941231"
 PLACE = "OR97201|PORTLAND|1 MAIN ST"
@@ -27,7 +27,7 @@ def test_filed_and_missing_are_distinct():
         decision("D", "model", ein=OWNER)
 
 
-def proof(years, reports=(), active=False, target=(2022,), **extras):
+def proof(years, reports=(), active=False, target=(2022,), superseded=(), **extras):
     item = dict(years=target, place=PLACE, label=NAME, donors=["459183271"],
                 target_donors=["459183271"], ids=[7], excluded_ids=[7], filings=["T"])
     headers = {str(y): dict(ein=OWNER, name=NAME, place=PLACE, year=y, issue="")
@@ -36,7 +36,13 @@ def proof(years, reports=(), active=False, target=(2022,), **extras):
         h.update(extras)
     candidate = dict(returns=[dict(kind="returns_org_name", filing=str(y), year=y) for y in years],
                      bmf=[dict(kind="bmf_name", status="01" if active else "03", name=NAME, place=PLACE)])
-    return dated_proof(item, OWNER, candidate, headers, reports)
+    with closing(sqlite3.connect(":memory:")) as db:
+        db.execute("CREATE TABLE canonical_by_ein_year(ein, tax_year, filing_id)")
+        filings = [(OWNER, y, str(y)) for y in years]
+        filings.extend((r["donor"], r["year"], r["filing"]) for r in reports)
+        db.executemany("INSERT INTO canonical_by_ein_year VALUES(?,?,?)",
+                       (r for r in filings if r[2] not in superseded))
+        return dated_proof(db, item, OWNER, candidate, headers, reports)
 
 
 def witness(donor="912831245", gid=1, year=2022):
@@ -61,20 +67,43 @@ def test_independent_sources_and_year_coverage():
     assert not proof([], [witness(), witness(gid=2)], active=True)
 
 
-def test_hold_at_shared_site_in_first_known_filing_year():
+def test_superseded_returns_and_donors_never_count():
+    assert not proof([2022, 2023], superseded={"2022"})
+    assert not proof([2022], [witness()], superseded={"OUT1"})
+    assert proof([2022, 2023], active=True, superseded={"2023"})["level"] == "C"
+    result = proof([2023], [witness(), witness(gid=2, year=2023)], active=True)
+    assert result["proof"]["2022"]["donors"] == [1]
+
+
+def test_shared_sites_include_off_list_legal_names_and_only_current_returns():
+    item = dict(years=[2022], place=PLACE, label=NAME)
     with closing(sqlite3.connect(":memory:")) as db:
-        db.executescript("""CREATE TABLE canonical_by_ein_year(ein, tax_year);
-                            INSERT INTO canonical_by_ein_year VALUES('548941231', 2022);""")
-        rival = dict(kind="returns_org_name", year=2022, place=PLACE)
-        candidates = {OWNER: {"returns": [dict(rival)]}, "123456789": {"returns": [rival]}}
-        row = dict(input=dict(years=[2022, 2023], place=PLACE), facts=dict(candidates=candidates))
-        assert shared_site_start(db, row, OWNER)
-        for change in (dict(year=2021), dict(year=2023), dict(place=PLACE+" B"), dict(kind="alias")):
-            candidates["123456789"]["returns"] = [dict(rival, **change)]
-            assert not shared_site_start(db, row, OWNER)
-        candidates["123456789"]["returns"] = [rival]
-        db.execute("INSERT INTO canonical_by_ein_year VALUES(?, 2020)", (OWNER,))
-        assert not shared_site_start(db, row, OWNER)
+        db.executescript("""CREATE TABLE canonical_by_ein_year(ein, tax_year, filing_id);
+            CREATE TABLE profile(place,label,ein,yr,kind,ref,active);
+            CREATE INDEX profile_site ON profile(place,label,ein,yr) WHERE place<>'';
+            INSERT INTO canonical_by_ein_year VALUES('548941231',2022,'M');""")
+        db.execute("INSERT INTO profile VALUES(?,?,?,2022,'return','M',1)", (PLACE,NAME,OWNER))
+        db.execute("INSERT INTO profile VALUES(?,?,?,2022,'return','R',1)", (PLACE,"BLUE BIRD","781234561"))
+        assert not site_issue(db, db, item, OWNER)
+        db.execute("INSERT INTO canonical_by_ein_year VALUES('781234561',2022,'R')")
+        assert site_issue(db, db, item, OWNER) == "shared_site_first_filing"
+        db.execute("INSERT INTO canonical_by_ein_year VALUES(?,2020,'P')", (OWNER,))
+        assert not site_issue(db, db, item, OWNER)
+        db.execute("UPDATE profile SET label=? WHERE ref='R'", (NAME + " FOUNDATION",))
+        assert site_issue(db, db, item, OWNER) == "shared_site_related_identity"
+        db.execute("UPDATE profile SET place=? WHERE ref='R'", (PLACE + " STE 4",))
+        assert not site_issue(db, db, item, OWNER)
+        db.execute("UPDATE profile SET kind='bmf_name' WHERE ref='M'")
+        db.execute("INSERT INTO profile VALUES(?,?,?,NULL,'bmf_name','U',1)", (PLACE,"OTHER","781234562"))
+        assert site_issue(db, db, item, OWNER) == "shared_site_no_same_year_return"
+
+
+@pytest.mark.parametrize("name", ["Under the Health Insurance Portability and Account",
+                                  "284 nonprofit agencies that feed hungry people",
+                                  "Various foodshelves", "River Trust 2021 Grants"])
+def test_anonymous_schedules_never_enter_inference(name):
+    row = dict(payment(""), name1=name, donor_name="RIVER TRUST")
+    assert intake(dict(grants=[row], verified=True))[1]["level"] == "F"
 
 
 def test_public_versus_private_filing():

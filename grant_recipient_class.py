@@ -1,6 +1,7 @@
 """Original-payee routing for the staging pipeline. No inferred identity or model inputs."""
 import re
 
+from grant_evidence_disclosures import decisive_category
 from grant_evidence_keys import valid_ein
 from grant_filed_payees import NO_NAME, PERSON_TAGS
 from grant_recipient_triage import cues
@@ -88,7 +89,8 @@ def _flags(grant, main):
     first, second = _clean(grant.get("name1")), _clean(grant.get("name2"))
     label = " ".join(filter(None, (first, second)))
     tags = cues({"grants": [grant]})
-    if (source == NO_NAME or not label or group_label(label) or group_label(first) or
+    if (source == NO_NAME or not label or decisive_category(label, grant.get("donor_name") or "")
+            or group_label(label) or group_label(first) or
             "statement_review" in tags or "pooled_or_statement_payee" in grant.get("flags", ())):
         flags.add("aggregate")
     if "individual_status_review" in tags:
