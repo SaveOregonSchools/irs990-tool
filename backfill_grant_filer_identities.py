@@ -9,6 +9,7 @@ from xml.etree import ElementTree
 
 import grant_filer_names as names
 import grant_identity_conflicts as conflicts
+import grant_nonspecific_recipients as nonspecific
 from scan_xml_sources import portable_path_hint, resolve_relative_path
 
 
@@ -23,7 +24,7 @@ def conflict_query(conn):
         WHERE match_status IN ('conflicting_ein_match','possible_bad_ein_corrected')"""
     if conn.execute("SELECT 1 FROM sqlite_schema WHERE name='grant_resolver_checkpoint'").fetchone():
         prior = conn.execute("SELECT policy FROM grant_resolver_checkpoint WHERE id=1").fetchone()
-        if prior and json.loads(prior[0])[0] in ("nonfuzzy_v3_filed_conflicts","nonfuzzy_v4_source_references"):
+        if prior and json.loads(prior[0])[0] in ("nonfuzzy_v3_filed_conflicts", nonspecific.PREVIOUS_POLICY, nonspecific.POLICY):
             sql += f""" UNION ALL SELECT grant_id,recipient_reported_ein,resolved_ein,warning_flags FROM grant_recipient_resolved
                 WHERE match_method IN {conflicts.FILED_METHODS_SQL}"""
     return sql

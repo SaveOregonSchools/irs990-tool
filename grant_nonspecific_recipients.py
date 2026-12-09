@@ -1,13 +1,16 @@
 """Recognize filed attachment references and unnamed recipient groups without treating them as organizations."""
 
-from functools import lru_cache
+from functools import lru_cache, partial
 import re
+import grant_evidence_disclosures as disclosures
 
 
 TABLE = "grant_recipient_nonspecific_label"
 ATTACHMENT = "filed_attachment_reference"
 GROUP = "filed_recipient_group"
 FIRST_PASS_STATUS = "nonspecific_recipient"
+PREVIOUS_POLICY = "nonfuzzy_v4_source_references"
+POLICY = "nonfuzzy_v5_aggregate_disclosures"
 
 # Entire labels must describe a document, a list, or an unnamed group. Additional
 # organization names and specific beneficiary descriptions remain available for matching.
@@ -37,9 +40,7 @@ STARTS = ("SEE", "REFER", "PLEASE", "AS ", "PER", "ATTACH", "ENCLOS", "DETAIL", 
           "VARIOUS", "MULTIPLE", "NUMEROUS", "SEVERAL", "INDIVIDUAL", "PATIENT", "STUDENT", "NEEDY", "ELIGIBLE", "SCHOLARSHIP")
 
 
-@lru_cache(maxsize=32768)
-def reason(label, donor_name=""):
-    raw = (label or "").strip().upper()
+def _previous_reason(raw, donor_name):
     if not raw.startswith(STARTS):
         return ""
     if CATEGORY_REFERENCE.fullmatch(raw):
@@ -63,6 +64,18 @@ def reason(label, donor_name=""):
     return ""
 
 
+@lru_cache(maxsize=32768)
+def reason(label, donor_name="", *, new_only=False):
+    raw = (label or "").strip().upper()
+    previous = _previous_reason(raw, donor_name)
+    if previous:
+        return "" if new_only else previous
+    category = disclosures.decisive_category(raw, donor_name)
+    if category in ("schedule_reference", "annual_grant_list"):
+        return ATTACHMENT
+    return GROUP if category else ""
+
+
 def supplied_ein(reported, donor):
     from grant_ai_assist_v1 import digits9, usable_reported_ein
 
@@ -74,20 +87,24 @@ def exists(conn):
     return conn.execute("SELECT 1 FROM main.sqlite_schema WHERE type='table' AND name=?", (TABLE,)).fetchone() is not None
 
 
-def labels(conn):
+def labels(conn, *, new_only=False):
+    classify = partial(reason, new_only=True) if new_only else reason
     for label, in conn.execute("SELECT DISTINCT recipient_reported_name FROM main.grant_recipient_resolved ORDER BY recipient_reported_name"):
-        finding = reason(label)
+        finding = classify(label)
         if finding:
             yield label, "", finding
-        elif label and DONOR_REFERENCE.fullmatch(label.strip().upper()):
+            continue
+        raw = (label or "").strip().upper()
+        if DONOR_REFERENCE.fullmatch(raw) or disclosures.donor_heading(raw):
             for donor, in conn.execute("SELECT DISTINCT grantor_name FROM main.grant_recipient_resolved WHERE recipient_reported_name=?", (label,)):
-                if reason(label, donor):
-                    yield label, donor, ATTACHMENT
+                finding = classify(label, donor)
+                if finding:
+                    yield label, donor, finding
 
 
-def reviewed_ids(conn):
+def reviewed_ids(conn, *, new_only=False):
     """Use the recipient-name index to revisit older outputs when upgrading the resolver policy."""
-    for label, donor, _ in labels(conn):
+    for label, donor, _ in labels(conn, new_only=new_only):
         yield from (r[0] for r in conn.execute("SELECT grant_id FROM main.grant_recipient_resolved WHERE recipient_reported_name=? AND (?='' OR grantor_name=?)", (label, donor, donor)))
 
 

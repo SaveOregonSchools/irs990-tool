@@ -115,7 +115,7 @@ def test_v3_upgrade_only_reopens_source_labels_and_related_identity_inputs(tmp_p
         assert outcomes[10]==outcomes[11]==outcomes[13]=="" and outcomes[12]==outcomes[14]==ein
         assert c.execute(f"SELECT resolved_ein,match_status FROM {resolver.RESOLVED_TABLE} WHERE grant_id=15").fetchone()==("","unresolved")
         assert c.execute(f"SELECT processed_at FROM {resolver.RESOLVED_TABLE} WHERE grant_id=2").fetchone()[0]=="original"
-        assert json.loads(c.execute(f"SELECT policy FROM {updates.TABLE}").fetchone()[0])[0]=="nonfuzzy_v4_source_references"
+        assert json.loads(c.execute(f"SELECT policy FROM {updates.TABLE}").fetchone()[0])[0]==labels.POLICY
     assert ai.make_identity_row(ein=ein,source="returns_dba_name",source_detail="XML",source_rank=12,
                                 legal_name="Filed Family Charity",alias_name="See Attached") is None
 

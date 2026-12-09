@@ -59,6 +59,16 @@ Review flags can overlap. A payment may have multiple competing EINs. Count each
 
 The self_disclosure table isolates high-priority self-links where a missing EIN and the label suggest a privacy notice, a list, a group of recipients or a schedule reference. A verified ordinal confirms what the filing says. It does not prove that the filer paid itself or identify individual beneficiaries. Check the filing and its attachments before attributing any such amount to an organization.
 
+### Handle aggregate payments in the resolver
+
+The audit flags possible disclosures for inspection. The first pass and the final recipient view use a narrower rule. They recognize complete group descriptions, privacy notices, attachment references, and annual grant lists that repeat the grantor's name. The two verified program headings require the corresponding grantor name. A number followed by a plural noun can be a real organization name, so numeric descriptions have a separate, limited grammar.
+
+When a disclosure lacks a usable third-party EIN, retain the filed name, any reported EIN, the original amounts (including missing amounts), and previous decisions. The first pass records `nonspecific_recipient`. In the final view, `filed_recipient_group` and `filed_attachment_reference` have no assigned recipient, even if an older applied decision or the donor's address suggested one. If the filer reported a usable third-party EIN, only an assignment agreeing with that EIN can survive this guard.
+
+The v5 resolver policy rechecks the affected descriptions and changed aliases during an incremental upgrade. A v4 baseline needs only the newly covered descriptions. Older supported baselines also revisit earlier categories. Before promotion, compare old and new links by grant ID, inspect each lost named recipient against the filing, and check that downstream graph inputs agree with the final view. Keep the original records and adjudication history available for review.
+
+For independent validation, read the original payment and each explicit donor report at its filed position. Compare both name and address lines, EIN, year, amounts and purpose. Count a donor only once per target. Search for contrary reports before picking a representative per donor. Distinguish previously unused evidence for that payment from sources unused across the entire batch. Separate a new exact match from a historical address, abbreviation or related entity that needs interpretation. A missing payee EIN limits what even a corroborated match can prove.
+
 ## Expand candidate lists for review
 
 All screened payments can use the postcode search during matching. For a more expensive search of the held groups, run the separate review step after verification. The optional dollar filter applies to the full original signature amount, including any already resolved siblings. It has no effect on match eligibility. Omit the filter to include all eligible open groups. The optional limit selects the largest groups first.

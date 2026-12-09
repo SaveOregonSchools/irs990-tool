@@ -148,7 +148,7 @@ def historical_filed_name_changes(conn, first, second):
         expected = set()
         if enhanced.normalize_name(legal):
             expected.add(("returns_org_name", legal, ""))
-        if enhanced.normalize_name(alias) and not nonspecific.reason(alias) and enhanced.normalize_name(alias) != enhanced.normalize_name(legal):
+        if enhanced.normalize_name(alias) and not nonspecific.reason(alias, legal) and enhanced.normalize_name(alias) != enhanced.normalize_name(legal):
             expected.add(("returns_dba_name", legal, alias))
         stored = set()
         if has_identities:
@@ -192,12 +192,13 @@ def plan(conn, xml_dirs=(), bmf_before=None, bmf_after=None, *, staged_filings_d
     policy_grants = set()
     if RESOLVER_CHECKPOINT in tables and resolver.RESOLVED_TABLE in tables:
         checkpoint = conn.execute(f"SELECT policy FROM main.{RESOLVER_CHECKPOINT} WHERE id=1").fetchone()
-        if checkpoint and json.loads(checkpoint[0])[0] != "nonfuzzy_v4_source_references":
-            policy_grants.update(nonspecific.reviewed_ids(conn))
+        if checkpoint and json.loads(checkpoint[0])[0] != nonspecific.POLICY:
+            new_only = json.loads(checkpoint[0])[0] == nonspecific.PREVIOUS_POLICY
+            policy_grants.update(nonspecific.reviewed_ids(conn, new_only=new_only))
             # Removing a documentary pointer from a filer's aliases can affect older grants at its address.
             lookup_sql = resolver.org_input_sql(conn)
             for row in conn.execute(f"SELECT * FROM ({lookup_sql}) q WHERE q.dba_name IS NOT NULL AND q.dba_name<>''"):
-                if nonspecific.reason(row["dba_name"]):
+                if nonspecific.reason(row["dba_name"], row["org_name"], new_only=new_only):
                     names = (row["org_name"], row["dba_name"])
                     location = row["us_address_line1"], row["city"], row["state"], row["zip"]
                     add_identity(first, resolver, row["ein"], names, *location)
