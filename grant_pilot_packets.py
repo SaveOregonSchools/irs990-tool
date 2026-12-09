@@ -282,6 +282,9 @@ def present(case_id, item, facts):
         from grant_review_stage import public_notes
 
         warnings.extend(public_notes(facts["review"], candidates, item["target_donors"]))
+    if "corroboration" in facts:
+        from grant_review_supervision import public
+        warnings.extend(public(facts["corroboration"], candidates))
     if "challenge" in facts:
         extra = facts["challenge"]
         require(set(extra) == {"source", "scale"}

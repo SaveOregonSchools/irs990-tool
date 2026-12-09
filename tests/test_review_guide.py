@@ -60,7 +60,7 @@ def test_original_manifest_and_prompt_stay_byte_compatible(tmp_path):
         assert current.case_ids == ("G7",) and current.prompt_sha256 != original.prompt_sha256
 
 
-@pytest.mark.parametrize("policy", [None, "", "review-v3", "REVIEW-V2"])
+@pytest.mark.parametrize("policy", [None, "", "nonexistent-policy", "REVIEW-V2"])
 def test_unknown_policy_never_falls_back_to_original(tmp_path, policy):
     with pytest.raises(ValueError, match="Unknown adjudication policy"):
         sealed(tmp_path, policy=policy)

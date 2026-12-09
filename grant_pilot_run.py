@@ -181,6 +181,10 @@ def trial(
         with ThreadPoolExecutor(max_workers=workers) as pool:
             while queue or pending:
                 while queue and not problem and len(pending) < workers:
+                    # Stop accepting work while letting pending requests return their usage.
+                    if (dest / "pause.requested").exists():
+                        problem = "Pilot paused before next request"
+                        break
                     job = queue[0]
                     cost = transport.estimate_credits(job)
                     if total() + cost > budget:

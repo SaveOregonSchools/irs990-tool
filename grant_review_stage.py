@@ -155,6 +155,12 @@ def check_choice(row, selected):
         return "self_link"
     if row["facts"]["review"]["dates"]["candidates"][selected]["hold"]:
         return "period_review"
+    context = row["facts"].get("corroboration", {})
+    if selected in context.get("conflicts", {}):
+        return "source_conflict"
+    if selected in context.get("period_gaps", {}) or any(
+            fact["kind"] == "formed_later" for fact in context.get("filings", {}).get(selected, ())):
+        return "period_review"
     candidate = row["facts"]["candidates"][selected]
     if not (any(r["kind"] == "bmf_name" for r in candidate["bmf"])
             or any(r["kind"] == "returns_org_name" for r in candidate["returns"])):

@@ -27,9 +27,23 @@ def instructions(policy, original):
         return original
     if policy == "review-v2":
         return GUIDE
+    if policy == "review-v3":
+        return GUIDE + SOURCE_GUIDE
     if policy == "challenge-v1":
         return GUIDE + CHALLENGE
     raise ValueError("Unknown adjudication policy")
+
+
+SOURCE_GUIDE = """
+Use the dated evidence for the entire payment group. A current mailing address may differ
+from a historical or remittance site. Independent original donor filings at that exact site
+can connect an expanded spelling, alias or older name to a verified legal organization.
+An old name and later name filed by the same EIN can document continuity. Distinguish an
+operating site from a books address. A change alone does not rule out a match. Check for a
+competing entity at the same building, a new formation date, a supporting organization or a
+different legal role. Donor reports alone do not establish identity. Do not favor a distant
+namesake over local evidence. An organization missing from the choices may be the true payee.
+Never choose across a source conflict or unsupported grant years. Leave choice empty if unsure."""
 
 
 CHALLENGE = """

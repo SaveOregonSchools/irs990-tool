@@ -38,6 +38,36 @@ def test_unknown_grant_ein_never_used():
     assert s["reported_ein"]=="" and s["zip5"]=="97301" and s["street"].endswith("Suite 5")
 
 
+def test_pause_drains_pending_and_resumes_without_rebilling(tmp_path, monkeypatch):
+    monkeypatch.setattr(run.shutil, "disk_usage", lambda _: SimpleNamespace(free=300 * 2**30))
+    monkeypatch.setattr(transport, "codex_client", lambda: object())
+    audit = {k: data() for k in ("G1", "G2")}
+    cases = [packets.present(k, r["input"], r["facts"]) for k, r in audit.items()]
+    packets.freeze(tmp_path, cases, audit, {})
+    dest = tmp_path / "trial"
+    pause = dest / "pause.requested"
+    calls = []
+
+    def mock(req, **kwargs):
+        calls.append(req.case_ids)
+        if len(calls) == 1:
+            pause.touch()
+        return dict(usage=dict(input_tokens=80, output_tokens=10, cached_input_tokens=0),
+                    elapsed_seconds=.01, results=[dict(case_id=req.case_ids[0], choice="C1",
+                                                      confidence="high", reason="identity")])
+
+    monkeypatch.setattr(transport, "invoke", mock)
+    args = tmp_path, dest, transport.TERRA
+    with pytest.raises(ValueError, match="Pilot paused"):
+        run.trial(*args, workers=1, budget=10, stop_on_unknown=True)
+    progress = run.load(dest / "progress.json")
+    assert progress["saved"] == 1 and progress["unknown"] == 0
+    pause.unlink()
+    report = run.trial(*args, workers=1, budget=10, stop_on_unknown=True)
+    assert report["saved"] == report["attempts"] == 2
+    assert calls == [("G1",), ("G2",)]
+
+
 def test_cost_retry_resume_and_case_separation(tmp_path,monkeypatch):
     monkeypatch.setattr(run.shutil,"disk_usage",lambda _:SimpleNamespace(free=300*2**30))
     monkeypatch.setattr(transport,"codex_client",lambda:object())

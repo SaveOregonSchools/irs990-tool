@@ -47,7 +47,11 @@ def plan(root, key, records, checks, receipt, headers, *, ceiling, policy="origi
     if key == "sol":
         plan(root, "terra", records, checks, receipt, headers, ceiling=ceiling, policy=policy)
         first, votes, usage, _ = reconcile(root / "primary", "terra")
-        tags = referrals(first, votes)
+        if policy == "review-v3":
+            from grant_review_supervision import follow_up
+            tags = follow_up(records, votes)
+        else:
+            tags = referrals(first, votes)
         budget -= usage["credits"]
     if not tags:
         return None
