@@ -30,6 +30,7 @@ def test_complete_filed_label(name,expected):
 @pytest.mark.parametrize("name", [
     "NAMESCHEDULE ATTACHED", "SEE 642(c) ELECTION STATEMENT", "STATEMENT 30A",
     "STATEMENT 29A", "STATEMENT 28", "ATTACHMENT 21", "Name see attached schedule #1",
+    "See 642(c) Statement", "See 642c Election Statement", "See 642(c) Supplemental Statement",
     "NAMES SCHEDULE ATTACHED", "Statement No. 1", "See E-File Attachment",
     "SEE EFILE ATTACHMENT", "SEE ELECTRONIC ATTACHMENT", "Electronically presented",
     "Attachment filed electronically", "See supplemental statement", "See Exhibit 3000",
