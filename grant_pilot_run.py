@@ -110,7 +110,11 @@ def trial(
     cases = checked_cases(folder)
     policy = load(folder / "manifest.json").get("policy", "original")
     if not local and policy in {"review-v3", "challenge-v1"}:
+        from grant_packet_privacy import inspect_packet
+
         confirm_screen(folder, cases, model)
+        require(all(not inspect_packet(case)["holds"] for case in cases),
+                "Outgoing evidence requires a local privacy hold")
     jobs = list(requests(cases, model, width, num_ctx, policy=policy))
     require(jobs, "No candidates for any case")
     plan = dict(
