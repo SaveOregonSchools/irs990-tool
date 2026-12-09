@@ -19,6 +19,7 @@ from pathlib import Path
 import check_reference_updates as references
 import check_source_updates as discovery
 import monthly_filings as filings
+import monthly_historical_indexes
 import monthly_reference as reference
 import release_bundle as bundle
 import stage_grant_update as matching
@@ -93,6 +94,8 @@ def observations(cfg, parent, directory):
                 "SELECT source,status,details_json FROM observations WHERE run_id=?", (result["run_id"],)
             )
         }
+    if cfg.get("historical_index_baseline"):
+        sources.update(monthly_historical_indexes.observe(cfg, Path(paths["main"]), _opener()))
     return dict(parent=parent["release_id"], run=result, sources=sources, checked=utc())
 
 
@@ -109,6 +112,9 @@ def plan(sources, previous_holds=(), resolved=()):
             held.append(dict(source=name, reason=status, detail=detail.get("detail") or detail.get("counts")))
             continue
         if name.startswith("irs_xml_"):
+            if detail.get("historical_issue"):
+                held.append(dict(source=name, reason=detail["historical_issue"]))
+                continue
             delta = detail.get("change") or {}
             unresolved = {
                 h["id"]: h for h in previous_holds if h["source"] == name and h["id"] not in resolved
