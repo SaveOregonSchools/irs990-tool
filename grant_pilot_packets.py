@@ -292,8 +292,10 @@ def present(case_id, item, facts):
     )
 
 
-def freeze(root, cases, audit, receipt):
+def freeze(root, cases, audit, receipt, *, policy="original"):
     """Publish a sealed run only after comparing every visible EIN to the local evidence."""
+    from grant_review_guide import instructions
+    prompt = instructions(policy, PROMPT)
     root = Path(root)
     root.mkdir(parents=True, exist_ok=True)
     require(len(cases) == len(audit) > 0, "Missing or duplicate cases")
@@ -310,8 +312,10 @@ def freeze(root, cases, audit, receipt):
         cases=digest(root / "cases.json"),
         audit=digest(root / "audit.json"),
         count=len(cases),
-        prompt=sha256(PROMPT.encode()).hexdigest(),
+        prompt=sha256(prompt.encode()).hexdigest(),
         release=receipt,
     )
+    if policy != "original":
+        seal["policy"] = policy
     write(root / "manifest.json", seal)
     return seal

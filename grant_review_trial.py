@@ -36,7 +36,7 @@ def reconcile(folder, key):
     return cases, votes, usage, rows
 
 
-def plan(root, key, records, checks, receipt, headers, *, ceiling):
+def plan(root, key, records, checks, receipt, headers, *, ceiling, policy="original"):
     """Only use the remaining group budget for a reconciled Terra abstention."""
     root = Path(root)
     require(key in ("terra", "sol") and math.isfinite(ceiling) and ceiling > 0, "Invalid plan")
@@ -45,7 +45,7 @@ def plan(root, key, records, checks, receipt, headers, *, ceiling):
     tags = [k for k in records if checks[k]["route"] == "terra"]
     budget = ceiling
     if key == "sol":
-        plan(root, "terra", records, checks, receipt, headers, ceiling=ceiling)
+        plan(root, "terra", records, checks, receipt, headers, ceiling=ceiling, policy=policy)
         first, votes, usage, _ = reconcile(root / "primary", "terra")
         tags = referrals(first, votes)
         budget -= usage["credits"]
@@ -54,7 +54,8 @@ def plan(root, key, records, checks, receipt, headers, *, ceiling):
     require(budget > 0, "No remaining pilot budget")
     folder = root / ("primary" if key == "terra" else "referrals")
     if not folder.exists():
-        seal_queue(folder, tags, records, checks, receipt, headers)
+        seal_queue(folder, tags, records, checks, receipt, headers, policy=policy)
+    require(load(folder / "manifest.json").get("policy", "original") == policy, "Unexpected policy")
     require(checked_findings(folder) == {k: checks[k] for k in tags}
             and load(folder / "manifest.json")["release"] == receipt
             and load(folder / "audit.json") == {k: records[k] for k in tags}
@@ -71,9 +72,9 @@ def plan(root, key, records, checks, receipt, headers, *, ceiling):
     return folder, budget
 
 
-def execute(root, key, records, checks, receipt, headers, *, ceiling):
+def execute(root, key, records, checks, receipt, headers, *, ceiling, policy="original"):
     """Explicit opt-in. Staging only, with four workers and at most five groups per request."""
-    stage = plan(root, key, records, checks, receipt, headers, ceiling=ceiling)
+    stage = plan(root, key, records, checks, receipt, headers, ceiling=ceiling, policy=policy)
     if stage is None:
         return None
     folder, budget = stage

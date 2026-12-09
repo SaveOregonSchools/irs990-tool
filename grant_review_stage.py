@@ -172,7 +172,7 @@ def assess(evidence, main, work, records, headers):
     return checks
 
 
-def seal_queue(folder, keys, records, checks, receipt, headers):
+def seal_queue(folder, keys, records, checks, receipt, headers, *, policy="original"):
     """Create an immutable Terra queue or an authorized subset for referral."""
     folder = Path(folder)
     require(not folder.exists() and keys and len(keys) == len(set(keys)), "Invalid or existing queue")
@@ -181,9 +181,9 @@ def seal_queue(folder, keys, records, checks, receipt, headers):
     subset = {k: records[k] for k in keys}
     cases = [present(k, r["input"], r["facts"]) for k, r in subset.items()]
     for model in (TERRA, SOL):
-        jobs = list(requests(cases, model))
+        jobs = list(requests(cases, model, policy=policy))
         require({i for job in jobs for i in job.case_ids} == set(keys), "Transport omitted a case")
-    freeze(folder, cases, subset, receipt)
+    freeze(folder, cases, subset, receipt, policy=policy)
     write(folder / "checks.json", {k: checks[k] for k in keys})
     write(folder / "headers.json", headers)
     files = ("checks.json", "manifest.json", "headers.json")

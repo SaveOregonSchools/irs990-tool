@@ -12,6 +12,7 @@ from pathlib import Path
 
 import grant_pilot_transport as transport
 from grant_pilot_packets import PROMPT, present
+from grant_review_guide import instructions
 from release_bundle import digest, load, require, utc, write
 
 
@@ -20,7 +21,8 @@ def checked_cases(folder):
     seal = load(folder / "manifest.json")
     for key in ("cases", "audit"):
         require(digest(folder / (key + ".json")) == seal[key], "Changed pilot evidence")
-    require(hashlib.sha256(PROMPT.encode()).hexdigest() == seal["prompt"], "Changed decision policy")
+    prompt = instructions(seal.get("policy", "original"), PROMPT)
+    require(hashlib.sha256(prompt.encode()).hexdigest() == seal["prompt"], "Changed decision policy")
     audit = load(folder / "audit.json")
     cases = load(folder / "cases.json")
     require(
@@ -33,7 +35,7 @@ def checked_cases(folder):
     return cases
 
 
-def requests(cases, model, width=5, num_ctx=16384):
+def requests(cases, model, width=5, num_ctx=16384, *, policy="original"):
     """Never crop a candidate array. Avoid batching cases with overlapping choices."""
     require(type(width) is int and 1 <= width <= 20, "Invalid request width")
     original = [c for c in cases if c["candidates"]]
@@ -52,7 +54,7 @@ def requests(cases, model, width=5, num_ctx=16384):
     while queue:
         batch = queue.pop(0)
         try:
-            req = transport.prepare(model, batch, PROMPT, num_ctx=num_ctx if local else None)
+            req = transport.prepare(model, batch, instructions(policy, PROMPT), num_ctx=num_ctx if local else None)
         except ValueError:
             if len(batch) == 1:
                 raise
@@ -92,7 +94,8 @@ def trial(
     dest.mkdir(exist_ok=True, parents=True)
     require(shutil.disk_usage(dest).free > (reserve_gib + 1) * 2**30, "Disk reserve")
     cases = checked_cases(folder)
-    jobs = list(requests(cases, model, width, num_ctx))
+    policy = load(folder / "manifest.json").get("policy", "original")
+    jobs = list(requests(cases, model, width, num_ctx, policy=policy))
     require(jobs, "No candidates for any case")
     plan = dict(
         model=model,

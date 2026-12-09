@@ -18,7 +18,8 @@ def decisions(folder, results, *, width=5):
     cases = checked_cases(folder)
     plan = load(results / "plan.json")
     require(plan["seal"] == digest(folder / "manifest.json"), "Different pilot input")
-    jobs = list(requests(cases, plan["model"], width, plan["context"]))
+    policy = load(folder / "manifest.json").get("policy", "original")
+    jobs = list(requests(cases, plan["model"], width, plan["context"], policy=policy))
     require([q.prompt_sha256 for q in jobs] == plan["prompts"], "Prompt or batch mismatch")
     by_prompt = {job.prompt_sha256: job for job in jobs}
     require(len(by_prompt) == len(jobs), "Repeated prompt")
