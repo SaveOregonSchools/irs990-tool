@@ -20,6 +20,7 @@ MODEL = "gpt-6-luna"
 RATES = {"input": 2.5, "cached": 0.25, "output": 12.5}  # Standard credits per million
 MAX_BATCH = 20
 MAX_WORKERS = 8
+OUTPUT_RESERVES = {"low": 1500, "medium": 3000, "high": 6000}  # estimated tokens per group
 # An exporter adding a column must never silently expand the cloud payload.
 RECIPIENT_FIELDS = frozenset("""
     reported_ein name name_norm street street_norm city state zip5 country grant_count total_amount
@@ -39,13 +40,15 @@ abstain. Do not infer that a single candidate is the correct one. An explicit hu
 request always blocks automatic selection."""
 
 
-def options(size, workers, budget):
+def options(size, workers, budget, effort="low"):
     if type(size) is not int or not 1 <= size <= MAX_BATCH:
         raise ValueError("Codex groups per request must be 1â€“20")
     if type(workers) is not int or not 1 <= workers <= MAX_WORKERS:
         raise ValueError("Codex workers must be 1â€“8")
     if type(budget) not in (float, int) or not math.isfinite(budget) or budget <= 0:
         raise ValueError("Specify a finite positive estimated Codex credit budget")
+    if not isinstance(effort, str) or effort not in OUTPUT_RESERVES:
+        raise ValueError("Codex reasoning effort must be low, medium or high")
 
 
 def credits(usage):
@@ -56,9 +59,9 @@ def credits(usage):
     return ((i - c) * RATES["input"] + c * RATES["cached"] + o * RATES["output"]) / 1e6
 
 
-def reservation(raw, count):
+def reservation(raw, count, effort="low"):
     """Conservative estimate for CLI context, uncached evidence and per-group output."""
-    return ((16000 + len(raw)) * RATES["input"] + 1500 * count * RATES["output"]) / 1e6
+    return ((16000 + len(raw)) * RATES["input"] + OUTPUT_RESERVES[effort] * count * RATES["output"]) / 1e6
 
 
 def client():
@@ -147,7 +150,7 @@ def validate_results(response, keys, decision_schema):
     return results
 
 
-def invoke(auth, prompt, decision_schema, timeout):
+def invoke(auth, prompt, decision_schema, timeout, effort="low"):
     exe, env = auth
     with tempfile.TemporaryDirectory(prefix="grant-review-") as cwd:
         path = Path(cwd) / "schema.json"
@@ -156,7 +159,7 @@ def invoke(auth, prompt, decision_schema, timeout):
                "--sandbox", "read-only", "--json", "--output-schema", str(path), "-m", MODEL]
         for flag in ("shell_tool", "unified_exec", "apps", "hooks", "plugins", "memories", "multi_agent", "image_generation"):
             cmd.extend(["--disable", flag])
-        cmd.extend(["-c", 'web_search="disabled"', "-c", 'model_reasoning_effort="low"',
+        cmd.extend(["-c", 'web_search="disabled"', "-c", f'model_reasoning_effort="{effort}"',
                     "-c", 'service_tier="default"', "-"])
         result = subprocess.run(cmd, cwd=cwd, input=prompt.encode("utf-8"), env=env,
                                 capture_output=True, timeout=timeout)
@@ -191,7 +194,8 @@ def prepare_ledger(directory, resume):
 def run(packets, args, system_prompt, decision_schema, save):
     """Process small independent requests. Reserve usage before dispatch, even across resumes."""
     size, workers, budget = args.groups_per_request, args.parallel_workers, args.credit_budget
-    options(size, workers, budget)
+    effort = args.reasoning_effort
+    options(size, workers, budget, effort)
     if not packets:
         return
     auth = client()
@@ -212,7 +216,7 @@ def run(packets, args, system_prompt, decision_schema, save):
                     if len(raw) > 400000:
                         error = ValueError("Oversized evidence batch. Reduce groups per request.")
                         break
-                    reserve = reservation(raw, len(batch))
+                    reserve = reservation(raw, len(batch), effort)
                     rid = uuid.uuid4().hex
                     db.execute("BEGIN IMMEDIATE")
                     if used + reserve > budget:
@@ -225,7 +229,7 @@ def run(packets, args, system_prompt, decision_schema, save):
                     db.execute("INSERT INTO requests VALUES (?,?,NULL,?,?,?,NULL,'reserved')",
                                (rid, started, len(batch), hashlib.sha256(raw).hexdigest(), reserve))
                     db.commit()
-                    future = pool.submit(invoke, auth, prompt, decision_schema, args.timeout)
+                    future = pool.submit(invoke, auth, prompt, decision_schema, args.timeout, effort)
                     used += reserve
                     pending[future] = rid, started, batch, keys, reserve
                     at += size

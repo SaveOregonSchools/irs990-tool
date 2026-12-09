@@ -66,6 +66,7 @@ For an isolated Codex review, append these flags to the staging command. The amo
 ```text
 --ai --ai-provider codex --ai-mode review --ai-min-total-amount 100000
 --ai-groups-per-request 5 --ai-workers 2 --ai-credit-budget 25
+--ai-reasoning-effort low
 ```
 
 The corresponding monthly configuration fragment keeps AI **disabled**.
@@ -78,11 +79,14 @@ The corresponding monthly configuration fragment keeps AI **disabled**.
   "ai_min_total_amount": 100000,
   "ai_groups_per_request": 5,
   "ai_workers": 2,
+  "ai_reasoning_effort": "low",
   "ai_credit_budget": 25
 }
 ```
 
-Use the native Codex CLI with a ChatGPT sign-in on a trusted local machine. Only the Codex option sends grant evidence to OpenAI. It requires a positive estimated credit budget. It pins GPT-6 Luna at standard speed with low reasoning, excludes API credentials, disables shell, plugins, apps, web search and memories, and runs ephemeral read-only sessions from temporary folders. The CLI receives recipient evidence and candidate fields. Database paths, answer keys and prior adjudication results stay local. Check the account's data settings before using this provider.
+Use the native Codex CLI with a ChatGPT sign-in on a trusted local machine. Only the Codex option sends grant evidence to OpenAI. It requires a positive estimated credit budget. It pins GPT-6 Luna at standard speed, excludes API credentials, disables shell, plugins, apps, web search and memories, and runs ephemeral read-only sessions from temporary folders. The CLI receives recipient evidence and candidate fields. Database paths, answer keys and prior adjudication results stay local. Check the account's data settings before using this provider.
+
+The worker defaults to low reasoning. Choose `low`, `medium` or `high` with the staging option above or standalone `--reasoning-effort`. Higher effort increases the credit reservation and can increase latency. Use a separate output directory for each effort. The manifest preserves that setting and prevents mixing outputs on resume.
 
 Each export file contains up to 250 packets. Codex sends 1–20 groups per request with 1–8 simultaneous processes. These are local operating limits. Each case has distinct candidate IDs. Reordered, missing, foreign or repeated IDs stop validation. The CLI uses ordinary Codex billing. The OpenAI Batch API discount does not apply.
 

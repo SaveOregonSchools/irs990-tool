@@ -246,6 +246,7 @@ def grant_args(prior, paths, inputs, config, directory):
             raise ValueError("Unknown grant AI provider")
         if provider == "codex":
             args.extend(["--ai-provider", provider, "--ai-credit-budget", config["ai_credit_budget"],
+                         "--ai-reasoning-effort", config.get("ai_reasoning_effort", "low"),
                          "--ai-groups-per-request", config.get("ai_groups_per_request", 5),
                          "--ai-workers", config.get("ai_workers", 2)])
         if "ai_mode" in config:

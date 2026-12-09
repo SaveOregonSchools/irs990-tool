@@ -47,6 +47,7 @@ def arguments(argv):
     p.add_argument("--ai-groups-per-request", type=int, default=argparse.SUPPRESS)
     p.add_argument("--ai-workers", type=int, default=argparse.SUPPRESS)
     p.add_argument("--ai-credit-budget", type=float, default=argparse.SUPPRESS)
+    p.add_argument("--ai-reasoning-effort", choices=("low", "medium", "high"), default=argparse.SUPPRESS)
     p.add_argument("--ai-include-backlog", action="store_true", default=argparse.SUPPRESS,
                    help="With --ai, include unchanged groups deferred in earlier releases")
     p.add_argument("--ai-min-total-amount", type=float, default=0, help="Inclusive total dollars across grants sharing a recipient signature")
@@ -60,7 +61,7 @@ def arguments(argv):
     if getattr(args, "ai_include_backlog", False) and not args.ai:
         p.error("--ai-include-backlog requires --ai.")
     provider = getattr(args, "ai_provider", "ollama")
-    codex_fields = ("ai_groups_per_request", "ai_workers", "ai_credit_budget")
+    codex_fields = ("ai_groups_per_request", "ai_workers", "ai_credit_budget", "ai_reasoning_effort")
     if provider == "codex":
         import grant_codex
         if not args.ai or args.omit_system_message:
@@ -69,7 +70,7 @@ def arguments(argv):
                             getattr(args, "ai_workers", 2), getattr(args, "ai_credit_budget", None))
         args.model = grant_codex.MODEL
     elif any(hasattr(args, key) for key in codex_fields):
-        p.error("Request size, parallelism and credit limits here apply only to --ai-provider codex.")
+        p.error("Request size, parallelism, reasoning and credit limits here apply only to --ai-provider codex.")
     for key in ("db", "work_db", "prior_db", "prior_work_db", "run_dir", "bmf_dir", "archive_root"):
         setattr(args, key, getattr(args, key).expanduser().resolve())
     if args.prior_review_audit:
@@ -176,6 +177,7 @@ def commands(a):
                   "--output-dir", str(decisions), "--model", a.model, "--stop-on-error"]
         if codex:
             worker.extend(["--provider", "codex", "--credit-budget", str(a.ai_credit_budget),
+                           "--reasoning-effort", getattr(a, "ai_reasoning_effort", "low"),
                            "--groups-per-request", str(getattr(a, "ai_groups_per_request", 5)),
                            "--parallel-workers", str(getattr(a, "ai_workers", 2))])
         else:

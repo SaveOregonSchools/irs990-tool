@@ -37,7 +37,7 @@ def checked_config(path):
     if cfg.get("ai_enabled") is True and cfg.get("ai_provider") == "codex":
         import grant_codex
         grant_codex.options(cfg.get("ai_groups_per_request", 5), cfg.get("ai_workers", 2),
-                            cfg.get("ai_credit_budget"))
+                            cfg.get("ai_credit_budget"), cfg.get("ai_reasoning_effort", "low"))
     require(
         isinstance(cfg.get("ai_enabled"), bool)
         and isinstance(cfg.get("workers"), int)

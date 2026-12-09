@@ -410,7 +410,8 @@ def run_settings(args: argparse.Namespace) -> Dict[str, Any]:
         import grant_codex
         return {
             "provider": "codex", "model": grant_codex.MODEL, "format_mode": "schema",
-            "reasoning_effort": "low", "speed": "standard", "groups_per_request": args.groups_per_request,
+            "reasoning_effort": args.reasoning_effort or "low", "speed": "standard",
+            "groups_per_request": args.groups_per_request,
             "system_sha256": hashlib.sha256((get_system_prompt(args) + "\n" + grant_codex.INSTRUCTIONS).encode()).hexdigest(),
             "schema_sha256": packet_input_sha256(grant_codex.schema(AI_DECISION_SCHEMA)),
             "credit_rates": grant_codex.RATES,
@@ -662,6 +663,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--provider", choices=("ollama", "codex"), default="ollama")
     p.add_argument("--groups-per-request", type=int, default=5, help="Codex only. Independent groups per call")
     p.add_argument("--credit-budget", type=float, help="Estimated Codex credits per output directory")
+    p.add_argument("--reasoning-effort", choices=("low", "medium", "high"), help="Codex only. Defaults to low")
     p.add_argument("--model")
     p.add_argument("--ollama-url", default="http://127.0.0.1:11434/api/chat")
     p.add_argument("--format-mode", choices=["schema", "json", "none"], default="schema")
@@ -696,12 +698,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     args = build_parser().parse_args(argv)
     if args.provider == "codex":
         import grant_codex
-        grant_codex.options(args.groups_per_request, args.parallel_workers, args.credit_budget)
+        args.reasoning_effort = args.reasoning_effort or "low"
+        grant_codex.options(args.groups_per_request, args.parallel_workers, args.credit_budget, args.reasoning_effort)
         if (args.model not in (None, grant_codex.MODEL) or args.omit_system_message
                 or args.write_failures_as_human_review or args.format_mode != "schema"
                 or args.overwrite or not args.resume or args.think or args.timeout <= 0):
             raise ValueError("Codex requires Luna, schema mode, explicit instructions and resumable outputs")
         args.model = grant_codex.MODEL
+    elif args.reasoning_effort:
+        raise ValueError("--reasoning-effort requires --provider codex")
     elif not args.model:
         args.model = "gemma4:12b"
     if args.provider == "ollama" and args.stop_on_error and (args.parallel_workers != 1 or args.write_failures_as_human_review):

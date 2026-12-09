@@ -73,7 +73,8 @@ def test_codex_only_receives_evidence_and_binds_ids_to_each_group():
 def fake_cli(monkeypatch):
     calls = []
     monkeypatch.setattr(luna, "client", lambda: object())
-    def invoke(auth, prompt, schema, timeout):
+    def invoke(auth, prompt, schema, timeout, effort):
+        assert effort in luna.OUTPUT_RESERVES
         cases = json.loads(prompt.split("<case-data>\n")[1].split("\n</case-data>")[0])
         calls.append(len(cases))
         rows = [decision(case_id=r["case_id"],candidate_id=r["candidates"][0]["candidate_id"]) for r in cases]
@@ -104,6 +105,20 @@ def test_batch_resume_no_duplicate_spend_and_reject_changed_input(monkeypatch,tm
         worker.main(flags)
     with pytest.raises(RuntimeError,match="different settings"):
         worker.main(flags[:4])
+
+
+def test_effort_changes_the_reservation_and_cannot_mix_with_prior_outputs(monkeypatch, tmp_path):
+    calls = fake_cli(monkeypatch)
+    flags = run_flags(tmp_path, 1)
+    assert worker.main([*flags, "--reasoning-effort", "high"]) == 0
+    manifest = json.loads((tmp_path/"out"/"worker_run_manifest.json").read_text())
+    assert manifest["settings"]["reasoning_effort"] == "high"
+    with pytest.raises(RuntimeError, match="different settings"):
+        worker.main(flags)
+    assert calls == [1]
+    assert luna.reservation(b"data", 5, "high") > luna.reservation(b"data", 5, "medium") > luna.reservation(b"data", 5)
+    with pytest.raises(ValueError, match="reasoning"):
+        luna.options(1, 1, 1, "unknown")
 
 
 def test_import_requires_codex_manifest_and_matching_request_metadata():
@@ -226,9 +241,10 @@ def test_monthly_disabled_local_and_explicit_codex_modes(tmp_path,monkeypatch):
     assert "ai" not in plan()
     cfg.update(ai_enabled=True)
     assert "--ollama-url" in plan()["ai"] and "apply_ai" in plan()
-    cfg.update(ai_provider="codex",ai_workers=3,ai_credit_budget=20)
+    cfg.update(ai_provider="codex",ai_workers=3,ai_credit_budget=20,ai_reasoning_effort="high")
     p=plan()
     assert "--ollama-url" not in p["ai"] and "gpt-6-luna" in p["ai"]
+    assert p["ai"][p["ai"].index("--reasoning-effort")+1] == "high"
     assert "--changed-since" in p["export_ai"] and "--dry-run" in p["validate_ai"]
     assert "import_ai" not in p and "apply_ai" not in p
     cfg.update(ai_mode="apply")
