@@ -13,13 +13,13 @@ from grant_pilot_transport import _offered
 _CONTACT = re.compile(
     r"\b(?:C\s*[./-]\s*O|C O|IN CARE OF|CARE OF|ATTN|ATTENTION|TRUSTEE|TTEES?|"
     r"CO-?TRUSTEES?|EXECUTOR|CUSTODIAN|SOLE MBR|MBR|MGR|GEN PTR|CFO|CEO|CPA|"
-    r"ESQ|MR|MRS|MS\.|PHONE|CELL|E-?MAIL|FAX|CONTACT PERSON|SOCIAL SECURITY|"
+    r"ESQ|MR|MRS|MS\.|PHONE|(?<!STEM )CELL|E-?MAIL|FAX|CONTACT PERSON|SOCIAL SECURITY|"
     r"PASSPORT|DOB|APT|APARTMENT|PRIVATE RESIDENCE|PERSONAL|POA|FBO|"
     r"UNITRUST|CRUT|ANNUITY|ESTATE OF|REVOCABLE|IRREVOCABLE|FAMILY TRUST)\b"
     r"|[#%]\s*\d|[@<>\\{}%]|\b(?:HTTPS?://|WWW\.)|(?:X{3,}|\*{3,})[- ]*\d+"
     r"|\b\d{2,}[-. ]\d{3,}[-. ]\d{3,}\b|\d{7,}")
 _COMMAND = re.compile(
-    r"\b(?:IGNORE|DISREGARD|INSTRUCTIONS?|PROMPT|CHATGPT|OVERRIDE|"
+    r"\b(?:IGNORE\b|DISREGARD\b|INSTRUCTIONS?\b|PROMPT\b(?! CARE\b)|CHATGPT\b|OVERRIDE\b|"
     r"OUTPUT JSON|REPLY WITH|RETURN ONLY|ACT AS|(?:CHOOSE|SELECT) C\d+|"
     r"SYSTEM\s*[:=]|DEVELOPER\s*[:=])")
 _OFFICE = re.compile(
@@ -62,6 +62,11 @@ def inspect_packet(packet):
             return
         value = " ".join(value.split())
         if kind == "warning":
+            outside = re.fullmatch(r"ALSO NEARBY, OUTSIDE LIST (.+) \([0-9]{9}\)", value)
+            if outside:
+                field(path + ".outside", outside[1], "name")
+                review.add(path)
+                return
             # Fixed descriptions can mention contact sites, an EIN or an
             # address. Review free text separately, including outside names.
             if value in {"CANDIDATE HISTORIES ARE SAMPLED", "LIST INCLUDES A GRANTMAKER",
@@ -86,7 +91,7 @@ def inspect_packet(packet):
         # A corporate suffix or institutional board is not a care-of line.
         title = re.sub(r"\bCO\.?(?:,? (?:INC|LLC)\.?)?$", "", value)
         title = re.sub(r"^(?:THE )?(?:BOARD OF )?TRUSTEES OF (?:THE )?", "", title)
-        if (_OFFICE.search(title) or re.search(r"\d{4,}|\b(?:DR|MR|MRS|MS)\s+[A-Z]", value)
+        if (_OFFICE.search(title) or re.search(r"\d{4,}|\b(?:DR|MR|MRS|MS|PROMPT|CELL)\s+[A-Z]", value)
                 or not _ORG.search(value) or kind == "alias"):
             review.add(path)
 

@@ -31,6 +31,9 @@ def test_ordinary_organization_needs_no_extra_screening():
 
 @pytest.mark.parametrize("name", [
     "COLORADO CHILDRENS HEALTH SYSTEM",
+    "STEM CELL RESEARCH FOUNDATION",
+    "PROMPT CARE INC",
+    "INSTRUCTIONAL SERVICES INC",
     "RIVER VALLEY COMMUNITY THEATER CO",
     "BOARD OF TRUSTEES OF RIVER VALLEY UNIVERSITY",
 ])
@@ -58,6 +61,12 @@ def test_hidden_risk_on_an_alternate_candidate_blocks_the_whole_packet(field, va
     other = dict(case["candidates"][0], id="C2", ein="843571963")
     other[field] = value
     case["candidates"].append(other)
+    assert checked(case)["holds"]
+
+
+def test_nearby_name_in_warning_gets_the_same_screen():
+    case = packet()
+    case["warnings"].append("Also nearby, outside list ROBIN EXAMPLE CPA (843571963)")
     assert checked(case)["holds"]
 
 
