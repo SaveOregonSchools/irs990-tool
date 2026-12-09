@@ -12,25 +12,28 @@ from grant_pilot_transport import TERRA, SOL
 from grant_review_dates import build_dates, date_warning
 from grant_review_documents import build_documents, document_warning
 from grant_review_intake import inspect_payments
-from grant_review_retrieval import expand
+from grant_history_candidates import additional, prior_veto
 from release_bundle import digest, require, write
 from dataclasses import asdict
 
 
-def enrich(main, work, evidence, root, original_audit, originals):
+def enrich(main, work, evidence, root, original_audit, originals, *, names=None):
     """Rehydrate every candidate, including new search leads, before source checks."""
     require(set(original_audit) == set(originals), "Incomplete source audit")
     records = {}
     for key, old in original_audit.items():
         item = deepcopy(old["input"])
         capture = inspect_payments(item, originals[key])
-        additions = expand(work, evidence, item)
+        history = names.search(item) if names and not capture["holds"] else {}
+        additions = (additional(work, evidence, item, originals[key], history=history)
+                     if not capture["holds"] else {})
         if capture["common_lead"] and capture["common_lead"] not in item["eids"]:
             additions[capture["common_lead"]] = "embedded_identifier"
         require(all(e and valid_ein(e) == e and e not in item["target_donors"]
                     for e in additions), "Unsafe expansion")
         item["eids"] = list(dict.fromkeys(item["eids"] + list(additions)))
-        records[key] = dict(input=item, intake=capture, expanded=additions)
+        records[key] = dict(input=item, intake=capture, expanded=additions, history=history,
+                            prior_veto=prior_veto(old) if additions else "")
     data = PilotEvidence(evidence, work).enrich_many(request_for(v["input"]) for v in records.values())
     for record, facts in zip(records.values(), data, strict=True):
         item = record["input"]
@@ -62,6 +65,8 @@ def public_notes(review, candidates, donors):
             labels.append("Do not assign this candidate across the group or infer a successor.")
         if review["expanded"].get(ein, "").endswith("_missing_unit"):
             labels.append("An address lacks the unit. Confirm the legal recipient independently.")
+        if ein in review["expanded"]:
+            labels.append("Additional search lead only. Require independent legal identity evidence.")
         label = document_warning(review["documents"], ein)
         if label:
             labels.append(label)
@@ -126,6 +131,8 @@ def route(row, finding, protection):
                     and ein not in item["target_donors"] and (not finding.ein or finding.ein == ein)):
                 return "receipt_review", ein
         return "partial_or_conflicting_receipt", ""
+    if row.get("prior_veto"):
+        return row["prior_veto"], ""
     if finding.category in ("direct", "corroborated"):
         return ("period_review", "") if dates[finding.ein]["hold"] else ("rules_review", finding.ein)
     if finding.reason != "no_exact_legal_site":
