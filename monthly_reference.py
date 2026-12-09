@@ -13,6 +13,7 @@ import shutil
 import sqlite3
 import zipfile
 import uuid
+from collections import Counter
 from contextlib import closing
 from pathlib import Path
 from urllib.parse import urlencode
@@ -272,6 +273,32 @@ def stage_fac(rows, parent, dest, target):
     return dict(coverage=coverage, revision=str(revised), historic=str(archive))
 
 
+def same_olms_filings(retained, raw):
+    """Compare complete records, including duplicates and fields with embedded newlines."""
+    columns = olms.parse_metadata(retained.with_name("lm_data_meta.txt"))
+    _, encoding = olms._file_hash_and_encoding(retained)
+
+    def records(stream):
+        counts = Counter()
+        for row in olms.iter_logical_records(stream, columns):
+            if not row.result.ok:
+                return None
+            counts[row.raw] += 1
+        return counts
+
+    try:
+        with (
+            retained.open(encoding=encoding, newline="") as before,
+            io.TextIOWrapper(io.BytesIO(raw), encoding=encoding, newline="") as after,
+        ):
+            if before.readline().rstrip("\r\n") != after.readline().rstrip("\r\n"):
+                return False
+            previous = records(before)
+            return previous is not None and previous == records(after)
+    except UnicodeDecodeError:
+        return False
+
+
 def olms_years(rows, parent, dest, opener):
     """Pin annual DOL members, reusing acquired members and ignoring archive ordering."""
     previous = Path(parent["olms_receipts"])
@@ -324,21 +351,39 @@ def olms_years(rows, parent, dest, opener):
                     require(
                         re.fullmatch(r"[a-zA-Z0-9_ .-]+\.(?:txt|rtf)", name, re.I), "Unexpected DOL member"
                     )
-                    raw = z.read(m)
-                    hashes[name] = hashlib.sha256(raw).hexdigest()
-                    if hashes[name] != old_members.get(name):
-                        path = inputs / year / name
-                        path.parent.mkdir(parents=True, exist_ok=True)
-                        if path.exists():
-                            require(digest(path) == hashes[name], "Conflicting DOL resume input")
-                        else:
-                            with path.open("xb") as output:
-                                output.write(raw)
+                    with z.open(m) as stream:
+                        hashes[name] = hashlib.file_digest(stream, "sha256").hexdigest()
+                # Keep the original input and its source line numbers when only the filing order changed.
+                filing = f"lm_data_data_{year}.txt"
+                changed = {
+                    n for n in hashes.keys() | old_members.keys() if hashes.get(n) != old_members.get(n)
+                }
+                repacked = {}
+                if (
+                    changed == {filing}
+                    and filing in hashes
+                    and filing in old_members
+                    and "lm_data_meta.txt" in hashes
+                    and same_olms_filings(root / year / filing, z.read(filing))
+                ):
+                    repacked[filing] = hashes[filing]
+                    hashes[filing] = old_members[filing]
+                for name, sha in hashes.items():
+                    if old_members.get(name) == sha:
+                        continue
+                    path = inputs / year / name
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    if path.exists():
+                        require(digest(path) == sha, "Conflicting DOL resume input")
+                    else:
+                        with z.open(name) as source, path.open("xb") as output:
+                            shutil.copyfileobj(source, output)
             rec = dict(
                 year=int(year),
                 source=checks.OLMS,
                 obtained_at=utc(),
                 members=hashes,
+                equivalent_provider_members=repacked,
                 zip_bytes=size,
                 archive_sha256=hashlib.sha256(data).hexdigest(),
             )

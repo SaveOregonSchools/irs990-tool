@@ -69,6 +69,7 @@ def test_failed_stage_does_not_advance_head_and_resumes_pinned_observations(tmp_
         "state_dir": str(tmp_path / "state"),
         "initial_manifest": str(path),
         "build_root": str(tmp_path / "build"),
+        "min_free_gib": 0.001,
     }
     s = inputs()
     s["fac"]["detail"]["assets"][0]["status"] = "changed"
@@ -96,6 +97,37 @@ def test_failed_stage_does_not_advance_head_and_resumes_pinned_observations(tmp_
     assert done["status"] == "verified_with_holds"
     assert bundle.load(head)["manifest"] == done["candidate"]
     assert Path(done["candidate"]).parent == tmp_path / "build" / "2026-12"
+
+
+def test_estimated_disk_shortfall_pauses_before_acquisition_then_resumes(tmp_path, monkeypatch):
+    source, parent = sealed(tmp_path, monkeypatch)
+    directory = tmp_path / "state"
+    cfg = dict(state_dir=str(directory), initial_manifest=str(source), min_free_gib=200)
+    s = inputs()
+    s["eo_bmf"]["detail"]["assets"][0]["status"] = "changed"
+    opened = []
+
+    def check(*args):
+        opened.append(1)
+        return {"parent": parent["release_id"], "sources": s}
+
+    def build(cfg, prior, plan, folder, observed):
+        assert len(opened) == 1
+        bundle.write(folder / "candidate.json", parent)
+        return parent
+
+    core_size = sum(parent["files"][k]["size"] for k in ("main", "grants", "graph"))
+    available = SimpleNamespace(free=202 * monthly.GIB + core_size - 1)
+    monkeypatch.setattr(monthly.shutil, "disk_usage", lambda _: available)
+    result = monthly.run(cfg, month="2026-12", discover=check, build=build)
+    assert result["status"] == "paused_for_space"
+    assert result["space_estimate"]["shortfall_bytes"] == 1
+    assert not (directory / "staging-head.json").exists()
+    assert not list(directory.rglob("*.db"))
+    assert not list(directory.rglob("candidate.json"))
+    available.free += 1
+    done = monthly.run(cfg, month="2026-12", resume=True, discover=check, build=build)
+    assert done["status"] == "verified" and len(opened) == 1
 
 
 def test_review_keeps_stale_source_out_of_the_apply_plan():

@@ -25,7 +25,7 @@ import release_bundle as bundle
 import stage_grant_update as matching
 import update_risk_network as graph
 from release_bundle import digest, load, require, ro, utc, write
-from risk_network_changes import Reserve
+from risk_network_changes import GIB, Reserve
 
 FINISHED = {"verified", "verified_with_holds", "current", "current_with_holds"}
 
@@ -301,6 +301,32 @@ def stage(cfg, parent, todo, directory, observation_path):
     return candidate
 
 
+def space_estimate(directory, parent, todo, min_free_gib):
+    components = set(todo["groups"]) & {"fac", "olms", "screening"}
+    if "eo_bmf" in todo["groups"] or todo["batches"]:
+        components.update(("main", "grants", "graph"))
+    if todo["batches"]:
+        components.add("olms")
+    sizes = {name: parent["files"][name]["size"] for name in sorted(components)}
+    # A resumed run already owns the space used by its private database files.
+    remaining = sum(sizes.values())
+    for name, size in sizes.items():
+        output = directory / (name + ".db")
+        if output.is_file() and not output.is_symlink() and output.stat().st_nlink == 1:
+            remaining -= min(size, output.stat().st_size)
+    free = shutil.disk_usage(directory).free
+    required = remaining + int(min_free_gib * GIB) + Reserve.BUFFER
+    return dict(
+        directory=str(directory),
+        free_bytes=free,
+        prior_size_of_changed_databases=sum(sizes.values()),
+        components=sizes,
+        remaining_database_bytes=remaining,
+        required_free_bytes=required,
+        shortfall_bytes=max(0, required - free),
+    )
+
+
 def run(cfg, *, month, resume=False, discover=observations, build=stage):
     require(
         len(month) == 7 and datetime.strptime(month, "%Y-%m").strftime("%Y-%m") == month,
@@ -369,16 +395,13 @@ def run(cfg, *, month, resume=False, discover=observations, build=stage):
             if todo["groups"] or todo["batches"]:
                 build_dir = Path(cfg.get("build_root", root)).resolve() / month
                 build_dir.mkdir(parents=True, exist_ok=True)
-                components = set(todo["groups"]) & {"fac", "olms", "screening"}
-                if "eo_bmf" in todo["groups"] or todo["batches"]:
-                    components.update(("main", "grants", "graph"))
-                if todo["batches"]:
-                    components.add("olms")
-                state["space_estimate"] = dict(
-                    directory=str(build_dir),
-                    free_bytes=shutil.disk_usage(build_dir).free,
-                    prior_size_of_changed_databases=sum(parent["files"][k]["size"] for k in components),
-                )
+                estimate = space_estimate(build_dir, parent, todo, cfg["min_free_gib"])
+                state["space_estimate"] = estimate
+                if estimate["shortfall_bytes"]:
+                    state.update(status="paused_for_space", last_attempt=utc())
+                    write(statefile, state)
+                    return state
+                state.update(status="building")
                 write(statefile, state)
                 candidate = build(cfg, parent, todo, build_dir, observed)
                 state.update(
@@ -456,6 +479,11 @@ def main():
         return 0
     if args.worker:
         final = run(cfg, month=month, resume=args.resume)
+        if final["status"] == "paused_for_space":
+            print(
+                f"Staging paused. Additional space needed: {final['space_estimate']['shortfall_bytes']:,} bytes"
+            )
+            return 3
         return 2 if any(h.get("reason") in {"partial", "unavailable"} for h in final.get("holds", [])) else 0
     scratch = Path(cfg.get("build_root", root)) / "scratch"
     scratch.mkdir(exist_ok=True, parents=True)

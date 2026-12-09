@@ -25,6 +25,8 @@ GRANT_FIELDS = (
 
 
 class Reserve:
+    BUFFER = 2 * GIB
+
     def __init__(self, directory: Path, gib: float):
         if not 0 < gib < float("inf"):
             raise ValueError("A positive finite free-space minimum is required")
@@ -37,7 +39,7 @@ class Reserve:
     def check(self, additional=0):
         free = min(shutil.disk_usage(p).free for p in self.directories)
         self.minimum = min(free, getattr(self, "minimum", free))
-        if free < self.floor + 2 * GIB + additional:
+        if free < self.floor + self.BUFFER + additional:
             raise RuntimeError(f"Free-space guard stopped the update with {free:,} bytes available")
         return free
 
