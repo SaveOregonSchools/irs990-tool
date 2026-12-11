@@ -4,6 +4,7 @@ import re
 from grant_nonspecific_recipients import reason
 from grant_pilot_packets import present
 from grant_recipient_triage import hold as recipient_hold
+from grant_recipient_class import classify
 from release_bundle import require
 
 
@@ -33,6 +34,8 @@ def private_text(value):
 
 def review_hold(original, packet):
     """Hold the whole group, even when the flagged line is not its display label."""
+    if "foreign" in classify(original)["signals"]:
+        return "foreign_recipient"
     role = recipient_hold(original)
     if role:
         return role

@@ -267,7 +267,9 @@ def input_hashes(a):
     # A resumed signature step and its consumers must use the same grouping policy.
     files.extend(ROOT / name for name in ("grant_person_groups.py", "grant_filed_payees.py",
                                            "grant_ai_assist_v1.py", "grant_review_evidence.py",
-                                           "grant_resolver_updates.py"))
+                                           "grant_resolver_updates.py", "monthly_field_rules.py",
+                                           "monthly_grant_fields.py", "grant_field_stage.py",
+                                           "resolve_grant_recipients.py"))
     if getattr(a, "filed_recipient_reviews", None):
         files.append(a.filed_recipient_reviews)
     if getattr(a, "payee_evidence", None):

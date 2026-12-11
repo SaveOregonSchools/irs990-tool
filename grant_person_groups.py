@@ -77,8 +77,14 @@ def rebuild(conn, schema):
         conn.execute(f"CREATE TABLE {new}(grant_id INTEGER PRIMARY KEY, signature_hash BLOB NOT NULL)")
         if "recipient_person_nm" in columns:
             selects = [c if c in columns else f"NULL AS {c}" for c in SOURCE_COLUMNS]
-            rows = conn.execute(f"SELECT {','.join(selects)} FROM main.grants "
+            exclude = ""
+            if conn.execute("SELECT 1 FROM main.sqlite_schema WHERE name='grant_monthly_fields'").fetchone():
+                from grant_field_stage import ORGANIZATION
+                exclude = (f"AND NOT EXISTS (SELECT 1 FROM main.grant_monthly_fields f "
+                           f"WHERE f.id=g.id AND (f.applied & {ORGANIZATION})<>0) ")
+            rows = conn.execute(f"SELECT {','.join(selects)} FROM main.grants g "
                                 "WHERE recipient_person_nm IS NOT NULL AND trim(recipient_person_nm)<>'' "
+                                + exclude +
                                 "ORDER BY id")
             conn.executemany(f"INSERT INTO {new} VALUES(?,?)",
                              ((r["id"], bytes.fromhex(key[4:])) for r in rows

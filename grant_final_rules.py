@@ -12,7 +12,7 @@ from grant_review_stage import check_choice
 from grant_source_screen import screen
 from release_bundle import require
 
-VERSION = "grant-supervised-2.0"
+VERSION = "grant-supervised-2.1"
 EXACT = {"exact", "spacing"}
 
 
@@ -63,6 +63,10 @@ def intake(original, main=None):
     """Route unusable values as missing. Keep the original text for the audit."""
     kind = classify(original, main)
     grants = original["grants"]
+    # Foreign payments are handled per payment by the source-backed field
+    # review. They must not fall through to domestic inference or dispatch.
+    if "foreign" in kind["signals"]:
+        return kind, decision("F", "foreign_recipient")
     ids = [valid_ein(r.get("reported")) for r in grants]
     if any(ids):
         if not all(ids) or len(set(ids)) != 1:

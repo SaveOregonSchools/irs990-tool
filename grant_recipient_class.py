@@ -78,10 +78,11 @@ def _flags(grant, main):
             or any(_values(fields, PERSON_TAGS)) or any(_values(grant, PERSON_TAGS))
             or any(_PERSON.fullmatch(s) for s in statuses)):
         flags.add("person")
-    if any(_values(grant, ("foreign_country_cd", "foreign_address_line1_txt", "foreign_city_nm",
-                           "foreign_province_or_state_nm", "foreign_postal_cd", "ForeignAddress"))) or any(
-            _values(fields, ("ForeignAddress", "RecipientForeignAddress", "ForeignAddressGrp",
-                             "ForeignCountryCd", "ForeignCountry"))):
+    foreign_tags = ("ForeignAddress", "RecipientForeignAddress", "ForeignAddressGrp",
+                    "RecipientForeignAddressGrp", "ForeignCountryCd", "ForeignCountry")
+    if any(_values(grant, ("foreign_country_cd", "foreign_address_line1_txt", "foreign_address_line2_txt",
+                           "foreign_city_nm", "foreign_province_or_state_nm", "foreign_postal_cd",
+                           *foreign_tags))) or any(_values(fields, foreign_tags)):
         flags.add("foreign")
     countries = [*_values(grant, ("country", "CountryCd")), *_values(fields, ("CountryCd",))]
     if any(x not in {"US", "USA", "UNITED STATES"} for x in countries):

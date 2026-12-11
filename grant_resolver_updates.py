@@ -16,6 +16,7 @@ import grant_identity_conflicts as conflicts
 import grant_filing_disclosures as disclosures
 from grant_evidence_rechecks import DiscoveredGrantChecks, apply_evidence
 import resolve_grant_recipients as resolver
+import monthly_field_rules as fields
 
 
 TABLE = "grant_resolver_checkpoint"
@@ -77,6 +78,9 @@ def exclusion_fingerprint(conn, *, include_comparisons=True):
     source_filings = disclosures.snapshot(conn) if include_comparisons else {}
     if source_filings:
         inputs = [inputs, sorted(source_filings.items())]
+    projected = fields.policy_digest(conn)
+    if projected:
+        inputs = [inputs, projected]
     return evidence.digest(inputs)
 
 
@@ -288,6 +292,13 @@ def _update_locked(conn, prior, args, discoveries=None):
     old_grants, new_grants = hashlib.sha256(), hashlib.sha256()
     prior_payees, _ = grant_filed_payees.snapshot(prior)
     current_payees, _ = grant_filed_payees.snapshot(conn)
+    current_fields = {r[0] for r in fields.policy_rows(conn)}
+    if fields.policy_digest(prior) != fields.policy_digest(conn):
+        prior_fields = {r[0]: tuple(r[1:]) for r in fields.policy_rows(prior)}
+        for r in fields.policy_rows(conn):
+            if prior_fields.pop(r[0], None) != tuple(r[1:]):
+                reopened.add(r[0])
+        reopened.update(prior_fields)
     previous_comparisons = {} if transition else conflicts.read_comparisons(prior)
     current_comparisons = conflicts.read_comparisons(conn)
     altered_comparisons = {k for k in previous_comparisons.keys() | current_comparisons.keys()
@@ -359,6 +370,9 @@ def _update_locked(conn, prior, args, discoveries=None):
     def match(row):
         nonlocal index
         reason = current_payees.get(row["grant_id"])
+        if row["grant_id"] in current_fields:
+            corrected = conn.execute("SELECT * FROM grant_monthly_fields WHERE id=?", (row["grant_id"],)).fetchone()
+            return fields.local_result(row, corrected, filed_reason=reason)
         if reason:
             return resolver.resolve_with_options(row, empty_index, args, filed_reason=reason)
         if index is None:

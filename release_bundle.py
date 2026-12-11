@@ -1,4 +1,4 @@
-"""Seal six read-only release files and rehearse selecting them in isolated app processes."""
+"""Seal the read-only release files and rehearse selection in isolated app processes."""
 
 from __future__ import annotations
 
@@ -24,6 +24,7 @@ ENV = {
     "olms": "OLMS_DB_PATH",
     "screening": "IRS_SCREENING_DB_PATH",
 }
+FIELD_ENV = {"grant_review": "IRS_GRANT_REVIEW_DB_PATH", "base_graph": "IRS_BASE_GRAPH_DB_PATH"}
 
 
 def utc():
@@ -79,9 +80,9 @@ def ro(path):
 
 
 def check_paths(paths):
-    require(set(paths) == set(ENV), "Specify all six release databases")
-    identities = [stamp(paths[key])[:2] for key in ENV]
-    require(len(set(map(tuple, identities))) == len(ENV), "Release database paths overlap")
+    require(set(paths) in (set(ENV), set(ENV) | set(FIELD_ENV)), "Incomplete release database set")
+    identities = [stamp(paths[key])[:2] for key in paths]
+    require(len(set(map(tuple, identities))) == len(paths), "Release database paths overlap")
 
 
 def artifacts(spec, cache=None):
@@ -108,8 +109,11 @@ def seal(paths, receipts, inputs, *, cache=None, parent=None, notes=None):
     from queries import _risk_network as graph
 
     files = artifacts(paths, cache)
+    settings = {ENV["graph"]: str(paths["graph"])}
+    if "grant_review" in paths:
+        settings.update({v: str(paths[k]) for k, v in FIELD_ENV.items()})
     require(
-        graph.available(str(paths["main"]), {ENV["graph"]: str(paths["graph"])}),
+        graph.available(str(paths["main"]), settings),
         "Risk network belongs to a different main release",
     )
     evidence = {
@@ -161,6 +165,15 @@ def verify(manifest, *, mapping=None, full=False, receipt_mapping=None):
 
 
 def verify_dashboard_counts(conn):
+    if "grant_review" in {row[1] for row in conn.execute("PRAGMA database_list")}:
+        totals = conn.execute("SELECT grants,linked FROM grant_review.summary").fetchone()
+        visible = dict(conn.execute("""SELECT metric,count FROM app_data_stats
+            WHERE (section='raw_grants' AND metric='total_grants')
+               OR (section='grant_match_summary' AND metric='enhanced_grant_outcomes' AND bucket='enhanced_match')"""))
+        require(totals and visible.get("total_grants") == totals[0]
+                and visible.get("enhanced_grant_outcomes") == totals[1],
+                "Reviewed dashboard counts differ from the verified payment release")
+        return dict(filings=conn.execute("SELECT count(*) FROM returns").fetchone()[0], grants=totals[0])
     raw = dict(
         filings=conn.execute("SELECT count(*) FROM returns").fetchone()[0],
         grants=conn.execute("SELECT count(*) FROM grants").fetchone()[0],
@@ -195,7 +208,8 @@ def probe(grant_ids):
     )
     with (
         closing(common.connect_ro()) as c,
-        closing(ro(configured["graph"])) as g,
+        closing(graph.connect_readonly(configured["graph"]) if os.getenv(FIELD_ENV["grant_review"])
+                else ro(configured["graph"])) as g,
         app.app.test_client() as client,
     ):
         require(common.attach_grant_work_ro(c), "Cannot attach grant workspace")
@@ -261,7 +275,7 @@ def probe(grant_ids):
                     filing=filing,
                     ein=recipient or "",
                     amount=amount,
-                    graph=edges,
+                    graph=[tuple(e) for e in edges],
                     csv_sha256=hashlib.sha256(data).hexdigest(),
                 )
             )
@@ -307,7 +321,10 @@ def isolated_probe(manifest, grant_ids):
 
 def probe_verified_paths(paths, grant_ids):
     env = dict(os.environ, PYTHON_DOTENV_DISABLED="1", PYTHONDONTWRITEBYTECODE="1")
-    env.update({ENV[k]: v["path"] for k, v in paths.items()})
+    for name in FIELD_ENV.values():
+        env.pop(name, None)
+    names = {**ENV, **FIELD_ENV}
+    env.update({names[k]: v["path"] for k, v in paths.items()})
     cmd = [sys.executable, "-B", str(Path(__file__).resolve()), "_probe", *map(str, grant_ids)]
     run = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=900)
     require(not run.returncode, "Application rehearsal failed: " + run.stderr[-1400:])
@@ -340,13 +357,13 @@ if __name__ == "__main__":
         parser = argparse.ArgumentParser(description=__doc__)
         parser.add_argument("manifest", type=Path)
         parser.add_argument(
-            "--paths", type=Path, help="Optional JSON mapping of six keys to paths on a destination host"
+            "--paths", type=Path, help="Optional JSON mapping of every database key to its destination path"
         )
         parser.add_argument(
             "--receipt-paths", type=Path, help="Optional JSON mapping of receipt names to destination paths"
         )
         parser.add_argument(
-            "--show-settings", action="store_true", help="Print the six verified application path settings"
+            "--show-settings", action="store_true", help="Print all verified application path settings"
         )
         parser.add_argument(
             "--full",
@@ -369,7 +386,8 @@ if __name__ == "__main__":
             receipt_mapping=load(args.receipt_paths) if args.receipt_paths else None,
         )
         if args.show_settings:
-            for key, variable in ENV.items():
+            for key in checked:
+                variable = {**ENV, **FIELD_ENV}[key]
                 print(f"{variable}={checked[key]['path']}")
         if args.app_probe:
             require(

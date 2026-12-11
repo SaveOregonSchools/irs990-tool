@@ -1,5 +1,7 @@
 # Automatic updates and grant matching
 
+For staging with corrected recipient fields, follow the [monthly field correction guide](grant-field-review.md#monthly-execution). This mode runs after the XML batch and before matching, keeps AI off and verifies the reviewed payment index and graph together. The legacy release instructions below apply to the original six-file configuration.
+
 The grant stage can update a versioned staging pair using the prior release as a read-only reference. Scheduled discovery checks the IRS indexes, BMF, screening sources, FAC and OLMS and records the result for each provider. The IRS coverage report tracks object IDs across the published database and extracted XML directories. The existing web import keeps its established full-refresh workflow.
 
 ## Source inventory and update boundaries

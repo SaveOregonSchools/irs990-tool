@@ -31,6 +31,8 @@ OLMS_DB_PATH = Path(os.getenv("OLMS_DB_PATH", DEFAULT_OLMS_DB)).expanduser().res
 GRANT_WORK_DB_PATH = Path(
     os.getenv("IRS_GRANT_WORK_DB_PATH") or DB_PATH.parent / "grant_matching_work.db"
 ).expanduser().resolve()
+_review_path = os.getenv("IRS_GRANT_REVIEW_DB_PATH", "").strip()
+GRANT_REVIEW_DB_PATH = Path(_review_path).expanduser().resolve() if _review_path else None
 
 
 def configured_xml_root() -> Optional[Path]:
@@ -55,6 +57,15 @@ def current_olms_db_path():
 def current_grant_work_db_path():
     return str(GRANT_WORK_DB_PATH)
 
+
+def grant_review_cache_key():
+    """Keep page and export caches scoped to the same verified snapshot."""
+    if GRANT_REVIEW_DB_PATH is None:
+        return ""
+    from release_bundle import stamp
+    return f"{stamp(DB_PATH)}|{stamp(GRANT_REVIEW_DB_PATH)}|"
+
+
 def connect_ro():
     if not DB_PATH.exists():
         raise FileNotFoundError(
@@ -64,7 +75,7 @@ def connect_ro():
         )
 
     # Open read-only; immutable avoids file locks and is faster if the file isn't changing.
-    uri = f"file:{DB_PATH.as_posix()}?mode=ro&immutable=1"
+    uri = _readonly_uri(DB_PATH)
     conn = sqlite3.connect(uri, uri=True, check_same_thread=False)
 
     try:
@@ -76,11 +87,18 @@ def connect_ro():
     except Exception:
         pass
 
+    if GRANT_REVIEW_DB_PATH is not None:
+        from grant_app_review import attach_review
+        try:
+            attach_review(conn, DB_PATH, GRANT_REVIEW_DB_PATH)
+        except BaseException:
+            conn.close()
+            raise
     return conn
 
 
 def _readonly_uri(path: Path) -> str:
-    return f"file:{path.as_posix()}?mode=ro&immutable=1"
+    return path.resolve().as_uri() + "?mode=ro&immutable=1"
 
 
 def _configure_read_connection(conn: sqlite3.Connection) -> sqlite3.Connection:

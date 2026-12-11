@@ -132,7 +132,7 @@ def render_fields(form) -> str:
     f = form or {}
     val_eins = f.get("ein_list", "")
     return_all = _checked(f, "return_all")
-    use_resolved = _checked(f, "use_resolved_grants")
+    use_resolved = _checked(f, "use_resolved_grants", review_query.reviewed_default(f))
     state_val = (f.get("state") or "").upper()
     min_year = str(f.get("min_year") or "")
     max_year = str(f.get("max_year") or "")
@@ -156,6 +156,7 @@ def render_fields(form) -> str:
         </div>
       </div>
       <div style="flex:0 1 260px;">
+        {review_query.form_note()}
         <label><input type="checkbox" id="use_resolved_grants" name="use_resolved_grants" {use_resolved}>
           <b>Use enhanced grant-recipient matching</b>
         </label>
@@ -221,7 +222,7 @@ WITH gsrc AS (
     g.cash_amount,
     g.noncash_amount,
     g.purpose
-  FROM grants_compat_v1 g
+  FROM main.grants_compat_v1 g
   {g_where_clause}
 )
 SELECT
@@ -278,6 +279,7 @@ SELECT
   gsrc.recipient_city AS recipient_city,
   gsrc.recipient_state AS recipient_state,
   CASE
+    WHEN NULLIF(TRIM(g.foreign_country_cd),'') IS NOT NULL THEN g.foreign_country_cd
     WHEN COALESCE(NULLIF(TRIM(g.us_state_abbreviation_cd), ''), NULLIF(TRIM(gsrc.recipient_state), '')) IS NOT NULL THEN 'US'
     ELSE g.foreign_country_cd
   END AS recipient_country,
@@ -320,12 +322,13 @@ SELECT
   gsrc.grant_id                  AS grant_id,
   gsrc.recipient_reported_ein    AS reported_recipient_ein,
   gsrc.recipient_reported_name   AS reported_recipient_name,
-  COALESCE(g.us_address_line1_txt, g.foreign_address_line1_txt) AS reported_recipient_address1,
-  g.us_address_line2_txt         AS reported_recipient_address2,
+  {address1} AS reported_recipient_address1,
+  {address2} AS reported_recipient_address2,
   gsrc.recipient_city            AS reported_recipient_city,
   gsrc.recipient_state           AS reported_recipient_state,
   gsrc.recipient_zip             AS reported_recipient_zip,
   CASE
+    WHEN NULLIF(TRIM(g.foreign_country_cd),'') IS NOT NULL THEN g.foreign_country_cd
     WHEN COALESCE(NULLIF(TRIM(g.us_state_abbreviation_cd), ''), NULLIF(TRIM(gsrc.recipient_state), '')) IS NOT NULL THEN 'US'
     ELSE g.foreign_country_cd
   END AS reported_recipient_country,
@@ -346,11 +349,11 @@ SELECT
   gsrc.ai_needs_human_review     AS ai_needs_human_review,
   gsrc.ai_auto_accept            AS ai_auto_accept,
   gsrc.ai_validation_status      AS ai_validation_status,
-  gsrc.ai_validation_error       AS ai_validation_error
+  gsrc.ai_validation_error       AS ai_validation_error{extra}
 FROM gsrc
 JOIN canonical_by_ein_year c ON c.filing_id = gsrc.filing_id
 JOIN returns rf              ON rf.filing_id = c.filing_id
-LEFT JOIN grants g           ON g.id = gsrc.grant_id
+LEFT JOIN main.grants g      ON g.id = gsrc.grant_id
 {c_where_clause}
 ORDER BY recipient_ein, c.tax_year DESC, total_amount DESC, grantor_org_name, grantor_ein
 """
@@ -462,7 +465,7 @@ def _to_int(x) -> Optional[int]:
 def _parse_filters(form) -> Tuple[bool, bool, Optional[str], Optional[int], Optional[int]]:
     f = form or {}
     return_all = f.get("return_all") in (True, "true", "on", "1")
-    use_resolved = _truthy(f, "use_resolved_grants")
+    use_resolved = _truthy(f, "use_resolved_grants", review_query.reviewed_default(f))
     state = (f.get("state") or "").strip().upper()
     if state and state not in US_STATES:
         state = None
@@ -481,7 +484,7 @@ def _parse_filters(form) -> Tuple[bool, bool, Optional[str], Optional[int], Opti
 
 def headers_for_form(form) -> List[str]:
     _, use_resolved, _, _, _ = _parse_filters(form)
-    return BASE_HEADERS + ENHANCED_AUDIT_HEADERS if use_resolved else BASE_HEADERS
+    return review_query.report_headers(BASE_HEADERS, ENHANCED_AUDIT_HEADERS, use_resolved)
 
 
 def export_headers(form) -> List[str]:
@@ -497,6 +500,8 @@ def _object_exists(conn, name: str) -> bool:
 
 
 def _ensure_enhanced_objects(conn) -> None:
+    if review_query.staging():
+        return  # connect_ro verified the release and its projected columns.
     missing = [name for name in ENHANCED_REQUIRED_OBJECTS if not _object_exists(conn, name)]
     if missing:
         raise RuntimeError(
@@ -545,7 +550,7 @@ def _build_enhanced_sql(return_all: bool, eins: List[str], state: Optional[str],
 
     if reviewed:
         cte, params = review_query.received_cte(return_all, eins, state)
-        return cte + _ENHANCED_SELECT.format(c_where_clause=c_where), params + c_params
+        return cte + _ENHANCED_SELECT.format(c_where_clause=c_where, **review_query.report_fields("gsrc")), params + c_params
 
     if return_all:
         rr_clauses = []
@@ -554,12 +559,12 @@ def _build_enhanced_sql(return_all: bool, eins: List[str], state: Optional[str],
             rr_clauses.append("rr.recipient_state = ?")
             rr_params.append(state)
         rr_where = ("WHERE " + " AND ".join(rr_clauses)) if rr_clauses else ""
-        sql = _ENHANCED_ALL_CTE.format(rr_where_clause=rr_where) + _ENHANCED_SELECT.format(c_where_clause=c_where)
+        sql = _ENHANCED_ALL_CTE.format(rr_where_clause=rr_where) + _ENHANCED_SELECT.format(c_where_clause=c_where, **review_query.report_fields("gsrc"))
         return sql, rr_params + c_params
 
     if not eins:
         rr_where = "WHERE 1=0"
-        sql = _ENHANCED_ALL_CTE.format(rr_where_clause=rr_where) + _ENHANCED_SELECT.format(c_where_clause=c_where)
+        sql = _ENHANCED_ALL_CTE.format(rr_where_clause=rr_where) + _ENHANCED_SELECT.format(c_where_clause=c_where, **review_query.report_fields("gsrc"))
         return sql, c_params
 
     placeholders = ",".join("?" for _ in eins)
@@ -580,7 +585,7 @@ def _build_enhanced_sql(return_all: bool, eins: List[str], state: Optional[str],
         applied_rr_extra_where=applied_extra,
         det_rr_extra_where=det_extra,
     )
-    sql = cte + _ENHANCED_SELECT.format(c_where_clause=c_where)
+    sql = cte + _ENHANCED_SELECT.format(c_where_clause=c_where, **review_query.report_fields("gsrc"))
     return sql, params + c_params
 
 

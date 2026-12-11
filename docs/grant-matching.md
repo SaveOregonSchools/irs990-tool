@@ -2,6 +2,9 @@
 
 This guide covers the optional enhanced grant-recipient matching workflow.
 
+For staging corrections, evidence requirements and the recommended monthly sequence, see
+[Correcting grant fields before matching](grant-field-review.md).
+
 For a read-only evaluation against original filings and other donors, see
 [Recipient evidence in staging](deterministic-grant-evidence.md).
 

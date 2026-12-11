@@ -1,6 +1,53 @@
 """Indexed recipient lookups and query columns shared by the NGO grant reports."""
 
-from grant_recipient_source_reviews import TABLE, exists
+import common
+from grant_recipient_source_reviews import TABLE, exists as has_filed_review
+
+
+_CORRECTIONS = (
+    "effective_recipient_name", "effective_input_ein", "effective_recipient_address1",
+    "effective_recipient_address2", "name_routing", "address_routing", "correction_mask",
+    "review_reason", "review_hold", "pending", "reported_person_field",
+)
+
+
+def staging():
+    return common.GRANT_REVIEW_DB_PATH is not None
+
+
+def exists(conn):
+    return staging() or has_filed_review(conn)
+
+
+def reviewed_default(form):
+    # Browsers omit an unchecked box. Keep that explicit choice in downloads.
+    return staging() and not form.get("review_mode_shown")
+
+
+def form_note():
+    if not staging():
+        return ""
+    return ('<input type="hidden" name="review_mode_shown" value="1">'
+            '<p>Enhanced matching uses reviewed grant payments. Uncheck enhanced matching '
+            'to search and export original filed values.</p>')
+
+
+def report_headers(base, audit, resolved):
+    if resolved:
+        return base + audit + (list(_CORRECTIONS) if staging() else [])
+    if staging():
+        return ["reported_" + name if name.startswith("recipient_") else name for name in base]
+    return base
+
+
+def report_fields(alias):
+    if alias not in ("j", "gsrc"):
+        raise ValueError("Unknown grant projection")
+    if staging():
+        return dict(address1=f"{alias}.original_address1", address2=f"{alias}.original_address2",
+                    extra=", " + ", ".join(f"{alias}.{key}" for key in _CORRECTIONS))
+    return dict(address1="COALESCE(g.us_address_line1_txt, g.foreign_address_line1_txt)",
+                address2="g.us_address_line2_txt", extra="")
 
 
 def candidate_ids():
@@ -12,6 +59,14 @@ def candidate_ids():
 def projection(*, reviewed=False, paid=False, targeted=False):
     source = "grant_recipient_resolved_plus_ai_v1" if reviewed else "grant_recipient_resolved"
     joined = "JOIN candidate_grants cg ON cg.grant_id = rr.grant_id" if paid else ""
+    if reviewed and staging():
+        # No stale model evidence from the old production tables. An indexed
+        # payment lookup supplies both new links and explicit withdrawals.
+        return f"""SELECT rr.*,rr.confidence AS deterministic_confidence,
+            NULL ai_model,NULL ai_decision,NULL ai_selected_candidate_id,NULL ai_confidence,
+            NULL ai_reason_codes,NULL ai_explanation,NULL ai_needs_human_review,NULL ai_auto_accept,
+            NULL ai_validation_status,NULL ai_validation_error
+            FROM temp.grant_recipient_resolved_plus_ai_v1 rr {joined}"""
     if targeted:
         source = "eligible CROSS JOIN grant_recipient_resolved_plus_ai_v1"
         joined = "ON rr.grant_id = eligible.grant_id"
@@ -45,7 +100,12 @@ def projection(*, reviewed=False, paid=False, targeted=False):
 
 def received_cte(return_all, eins, state):
     conditions, params = [], []
-    if return_all or not eins:
+    if staging() and not return_all and eins:
+        prefix = "WITH"
+        body = projection(reviewed=True)
+        conditions.append("rr.final_resolved_ein IN (" + ",".join("?" for _ in eins) + ")")
+        params.extend(eins)
+    elif return_all or not eins:
         prefix = "WITH"
         body = projection(reviewed=True)
         if not return_all:

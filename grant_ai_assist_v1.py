@@ -1248,6 +1248,7 @@ def iter_signature_source_rows(conn: sqlite3.Connection, args: argparse.Namespac
     if not table_exists(conn, RESOLVED_TABLE):
         raise RuntimeError(f"Missing {RESOLVED_TABLE}. Run resolve_grant_recipients_v2.py first.")
     where, params = target_where_for_signatures(args)
+    where += " AND rr.match_status IS NOT 'monthly_field_review'"
     if "recipient_person_nm" in _table_columns(conn, "main.grants"):
         # A person-name entry with a reported EIN may have bypassed the first-pass
         # held status. Never attach that payment to a blank-name AI group.
@@ -8153,7 +8154,9 @@ def _create_final_view(conn: sqlite3.Connection) -> None:
     if "match_status" in _table_columns(conn, RESOLVED_TABLE):
         hold_condition = f" AND rr.match_status IS NOT '{grant_filed_payees.STATUS}'"
     if "recipient_person_nm" in _table_columns(conn, "main.grants"):
-        hold_condition += f" AND NOT EXISTS (SELECT 1 FROM main.grants person_payee WHERE person_payee.id=aa.grant_id AND {grant_filed_payees.person_only_sql('person_payee')})"
+        # Persistent views bind unqualified names to their own schema. A hard-coded
+        # main prefix prevents opening this database under a read-only ATTACH alias.
+        hold_condition += f" AND NOT EXISTS (SELECT 1 FROM grants person_payee WHERE person_payee.id=aa.grant_id AND {grant_filed_payees.person_only_sql('person_payee')})"
     references = nonspecific.refresh_catalog(conn)
     if references and not filed_reviews.exists(conn):
         filed_reviews.create_schema(conn)

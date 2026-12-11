@@ -105,7 +105,7 @@ def render_fields(form) -> str:
     f = form or {}
     val_eins = f.get("ein_list", "")
     return_all = "checked" if f.get("return_all") in (True, "true", "on", "1") else ""
-    use_resolved = _checked(f, "use_resolved_grants")
+    use_resolved = _checked(f, "use_resolved_grants", review_query.reviewed_default(f))
 
     # Mode
     mode = (f.get("mode") or "both").lower()
@@ -153,6 +153,7 @@ def render_fields(form) -> str:
       </div>
 
       <div style="flex:0 1 260px;">
+        {review_query.form_note()}
         <label><input type="checkbox" id="use_resolved_grants" name="use_resolved_grants" {use_resolved}>
           <b>Use enhanced grant-recipient matching</b>
         </label>
@@ -233,7 +234,7 @@ def _parse_filters(form):
     mode = (f.get("mode") or "both").lower()
     if mode not in ("paid", "received", "both"):
         mode = "both"
-    use_resolved = _truthy(f, "use_resolved_grants")
+    use_resolved = _truthy(f, "use_resolved_grants", review_query.reviewed_default(f))
 
     filer_state = (f.get("filer_state") or "").strip().upper()
     recipient_state = (f.get("recipient_state") or "").strip().upper()
@@ -258,7 +259,7 @@ def _parse_filters(form):
 
 def headers_for_form(form) -> List[str]:
     _, _, use_resolved, _, _, _, _, _, _ = _parse_filters(form)
-    return BASE_HEADERS + ENHANCED_AUDIT_HEADERS if use_resolved else BASE_HEADERS
+    return review_query.report_headers(BASE_HEADERS, ENHANCED_AUDIT_HEADERS, use_resolved)
 
 def export_headers(form) -> List[str]:
     return headers_for_form(form)
@@ -271,6 +272,8 @@ def _object_exists(conn, name: str) -> bool:
     return bool(row)
 
 def _ensure_enhanced_objects(conn) -> None:
+    if review_query.staging():
+        return  # connect_ro verified the release and its projected columns.
     missing = [name for name in ENHANCED_REQUIRED_OBJECTS if not _object_exists(conn, name)]
     if missing:
         raise RuntimeError(
@@ -291,7 +294,7 @@ WITH candidates AS (
 candidates_with_grants AS (
   SELECT DISTINCT c.*
   FROM candidates c
-  JOIN grants_compat_v1 g ON g.filing_id = c.filing_id
+  JOIN main.grants_compat_v1 g ON g.filing_id = c.filing_id
 ),
 ein_pool AS (
   SELECT DISTINCT rf.ein AS ein
@@ -332,7 +335,7 @@ SELECT
   g.purpose           AS purpose
 FROM candidates_with_grants c
 JOIN returns rf         ON rf.filing_id = c.filing_id
-JOIN grants_compat_v1 g ON g.filing_id = c.filing_id
+JOIN main.grants_compat_v1 g ON g.filing_id = c.filing_id
 JOIN latest_names ln    ON ln.ln_ein    = rf.ein
 ORDER BY rf.ein, c.tax_year DESC, total_amount DESC, g.recipient_name, g.recipient_ein
 """
@@ -349,7 +352,7 @@ WITH gsrc AS (
     g.cash_amount,
     g.noncash_amount,
     g.purpose
-  FROM grants_compat_v1 g
+  FROM main.grants_compat_v1 g
   {g_where_clause}
 ),
 joined AS (
@@ -426,12 +429,13 @@ _ENHANCED_AUDIT_SELECT = """
   {alias}.grant_id                  AS grant_id,
   {alias}.recipient_reported_ein    AS reported_recipient_ein,
   {alias}.recipient_reported_name   AS reported_recipient_name,
-  COALESCE(g.us_address_line1_txt, g.foreign_address_line1_txt) AS reported_recipient_address1,
-  g.us_address_line2_txt            AS reported_recipient_address2,
+  {address1} AS reported_recipient_address1,
+  {address2} AS reported_recipient_address2,
   {alias}.recipient_city            AS reported_recipient_city,
   {alias}.recipient_state           AS reported_recipient_state,
   {alias}.recipient_zip             AS reported_recipient_zip,
   CASE
+    WHEN NULLIF(TRIM(g.foreign_country_cd),'') IS NOT NULL THEN g.foreign_country_cd
     WHEN COALESCE(NULLIF(TRIM(g.us_state_abbreviation_cd), ''), NULLIF(TRIM({alias}.recipient_state), '')) IS NOT NULL THEN 'US'
     ELSE g.foreign_country_cd
   END AS reported_recipient_country,
@@ -452,7 +456,7 @@ _ENHANCED_AUDIT_SELECT = """
   {alias}.ai_needs_human_review     AS ai_needs_human_review,
   {alias}.ai_auto_accept            AS ai_auto_accept,
   {alias}.ai_validation_status      AS ai_validation_status,
-  {alias}.ai_validation_error       AS ai_validation_error
+  {alias}.ai_validation_error       AS ai_validation_error{extra}
 """
 
 _SQL_PAID_ENHANCED = """
@@ -512,6 +516,7 @@ SELECT
   gsrc.recipient_city AS recipient_city,
   gsrc.recipient_state AS recipient_state,
   CASE
+    WHEN NULLIF(TRIM(g.foreign_country_cd),'') IS NOT NULL THEN g.foreign_country_cd
     WHEN COALESCE(NULLIF(TRIM(g.us_state_abbreviation_cd), ''), NULLIF(TRIM(gsrc.recipient_state), '')) IS NOT NULL THEN 'US'
     ELSE g.foreign_country_cd
   END AS recipient_country,
@@ -524,7 +529,7 @@ FROM candidate_grants c
 JOIN returns rf      ON rf.filing_id = c.filing_id
 JOIN latest_names ln ON ln.ln_ein    = rf.ein
 JOIN gsrc            ON gsrc.grant_id = c.grant_id
-LEFT JOIN grants g   ON g.id = gsrc.grant_id
+LEFT JOIN main.grants g ON g.id = gsrc.grant_id
 ORDER BY rf.ein, c.tax_year DESC, total_amount DESC, recipient_name, recipient_ein
 """
 
@@ -666,6 +671,7 @@ SELECT
   j.recipient_city    AS recipient_city,
   j.recipient_state   AS recipient_state,
   CASE
+    WHEN NULLIF(TRIM(g.foreign_country_cd),'') IS NOT NULL THEN g.foreign_country_cd
     WHEN COALESCE(NULLIF(TRIM(g.us_state_abbreviation_cd), ''), NULLIF(TRIM(j.recipient_state), '')) IS NOT NULL THEN 'US'
     ELSE g.foreign_country_cd
   END AS recipient_country,
@@ -677,7 +683,7 @@ SELECT
 FROM joined j
 JOIN returns rf      ON rf.filing_id = j.filing_id
 JOIN latest_names ln ON ln.ln_ein    = rf.ein
-LEFT JOIN grants g   ON g.id = j.grant_id
+LEFT JOIN main.grants g ON g.id = j.grant_id
 ORDER BY rf.ein, j.tax_year DESC, total_amount DESC, recipient_name, recipient_ein
 """
 
@@ -730,7 +736,7 @@ def _build_received_enhanced_sql(return_all: bool, eins: List[str], recipient_st
     if reviewed:
         cte, params = review_query.received_cte(return_all, eins, recipient_state)
         return cte + _SQL_RECEIVED_ENHANCED_SELECT.format(c_where_clause=c_where,
-            audit_select=_ENHANCED_AUDIT_SELECT.format(alias="j")), params + c_params
+            audit_select=_ENHANCED_AUDIT_SELECT.format(alias="j", **review_query.report_fields("j"))), params + c_params
 
     if return_all:
         rr_clauses, rr_params = [], []
@@ -744,7 +750,7 @@ def _build_received_enhanced_sql(return_all: bool, eins: List[str], recipient_st
         )
         sql = cte + _SQL_RECEIVED_ENHANCED_SELECT.format(
             c_where_clause=("\n" + c_where if c_where else ""),
-            audit_select=_ENHANCED_AUDIT_SELECT.format(alias="j"),
+            audit_select=_ENHANCED_AUDIT_SELECT.format(alias="j", **review_query.report_fields("j")),
         )
         return sql, rr_params + c_params
 
@@ -755,7 +761,7 @@ def _build_received_enhanced_sql(return_all: bool, eins: List[str], recipient_st
         )
         sql = cte + _SQL_RECEIVED_ENHANCED_SELECT.format(
             c_where_clause=("\n" + c_where if c_where else ""),
-            audit_select=_ENHANCED_AUDIT_SELECT.format(alias="j"),
+            audit_select=_ENHANCED_AUDIT_SELECT.format(alias="j", **review_query.report_fields("j")),
         )
         return sql, c_params
 
@@ -779,7 +785,7 @@ def _build_received_enhanced_sql(return_all: bool, eins: List[str], recipient_st
     )
     sql = cte + _SQL_RECEIVED_ENHANCED_SELECT.format(
         c_where_clause=("\n" + c_where if c_where else ""),
-        audit_select=_ENHANCED_AUDIT_SELECT.format(alias="j"),
+        audit_select=_ENHANCED_AUDIT_SELECT.format(alias="j", **review_query.report_fields("j")),
     )
     return sql, params + c_params
 
@@ -803,7 +809,7 @@ def _query(return_all: bool, mode: str, eins: List[str],
             sql = _SQL_PAID_ENHANCED.format(
                 where_clause=("\n" + where_clause if where_clause else ""),
                 paid_gsrc_cte_body=review_query.projection(paid=True, reviewed=reviewed),
-                audit_select=_ENHANCED_AUDIT_SELECT.format(alias="gsrc"),
+                audit_select=_ENHANCED_AUDIT_SELECT.format(alias="gsrc", **review_query.report_fields("gsrc")),
             )
         else:
             sql = _SQL_PAID.format(where_clause=("\n" + where_clause if where_clause else ""))

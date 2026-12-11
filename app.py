@@ -10,6 +10,7 @@ import sys
 import zipfile
 from pathlib import Path
 from common import DB_PATH, OLMS_DB_PATH, connect_olms_ro, connect_ro
+import common
 from data_import import ImportManager, ImportOptions, PROJECT_ROOT
 from datetime import datetime
 
@@ -327,7 +328,7 @@ LAYOUT_START = """
 <header class="site-header">
   <div class="title-wrap">
     <a class="home-link" href="{{ url_for('home') }}" aria-label="Home">{{ home_icon | safe }}</a>
-    <h1>IRS 990 &amp; OLMS - Research Console</h1>
+    <h1>IRS 990 &amp; OLMS - Research Console{% if grant_review_preview %} · Reviewed grants{% endif %}</h1>
   </div>
   <div class="header-actions">
     {% if toolbox_home_url %}<a class="toolbox-link" href="{{ toolbox_home_url }}">All tools</a>{% endif %}
@@ -953,6 +954,7 @@ STATS_HTML = LAYOUT_START + """
 
 def _template_context(**extra):
     ctx = {
+        "grant_review_preview": common.GRANT_REVIEW_DB_PATH is not None,
         "css": BASE_CSS,
         "home_icon": HOME_ICON,
         "toolbox_home_url": os.environ.get("TOOLBOX_HOME_URL", "").strip() or None,
@@ -1157,13 +1159,13 @@ def _read_stats_cache():
         stat_table = conn.execute(
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='app_data_stats' LIMIT 1"
         ).fetchone()
-        if not stat_table:
+        if not stat_table and common.GRANT_REVIEW_DB_PATH is None:
             return summary, rows, updated_at, None
 
         meta_table = conn.execute(
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='app_data_stats_meta' LIMIT 1"
         ).fetchone()
-        if meta_table:
+        if meta_table or common.GRANT_REVIEW_DB_PATH is not None:
             meta = conn.execute(
                 "SELECT value FROM app_data_stats_meta WHERE key='refreshed_at'"
             ).fetchone()
@@ -1204,12 +1206,15 @@ def _read_stats_cache():
     total_filings = _row_value(rows, "filings", "total_filings")
     if total_filings:
         summary.append({"label": "Tax Filings", "value": _fmt_int(total_filings.get("count"))})
-    total_grants = _row_value(rows, "raw_grants", "total_grants")
+    total_grants = _row_value(rows, "raw_grants", "total_grants",
+                              "canonical" if common.GRANT_REVIEW_DB_PATH is not None else "")
     if total_grants:
-        summary.append({"label": "Grant Rows", "value": _fmt_int(total_grants.get("count"))})
+        label = "Grant Payments" if common.GRANT_REVIEW_DB_PATH is not None else "Grant Rows"
+        summary.append({"label": label, "value": _fmt_int(total_grants.get("count"))})
     enhanced = _row_value(rows, "grant_match_summary", "enhanced_grant_outcomes", "enhanced_match")
     if enhanced:
-        summary.append({"label": "Enhanced Matches", "value": _fmt_int(enhanced.get("count"))})
+        label = "Linked Payments" if common.GRANT_REVIEW_DB_PATH is not None else "Enhanced Matches"
+        summary.append({"label": label, "value": _fmt_int(enhanced.get("count"))})
 
     olms_conn = None
     if OLMS_DB_PATH.exists():
@@ -1315,6 +1320,12 @@ def _data_import_form(values=None):
 
 @app.route("/data-import", methods=["GET", "POST"])
 def data_import_page():
+    if common.GRANT_REVIEW_DB_PATH is not None:
+        return render_template_string(
+            LAYOUT_START + "<h2>Read-only release</h2><p>Imports are disabled for this release. "
+            "Use the monthly updater to prepare a new release.</p>" + LAYOUT_END,
+            **_template_context(title="Read-only release", qkey=None),
+        ), 403 if request.method == "POST" else 200
     error = None
     posted = request.form.to_dict(flat=True) if request.method == "POST" else None
     if posted is not None:

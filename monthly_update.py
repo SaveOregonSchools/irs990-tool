@@ -52,6 +52,9 @@ def checked_config(path):
     require(Path(cfg["state_dir"]).is_absolute(), "Supply an absolute monthly staging directory")
     if cfg.get("build_root"):
         require(Path(cfg["build_root"]).is_absolute(), "Supply an absolute build volume")
+    if cfg.get("field_review"):
+        require(Path(cfg["field_review"]).is_absolute(), "Supply an absolute field review receipt")
+        require(not cfg["ai_enabled"], "Reviewed monthly builds run offline. Use a separate supervised AI run.")
     return cfg
 
 
@@ -173,9 +176,33 @@ def _opener():
     )
 
 
+def check_review_pair(paths, payment, network):
+    """Reject a stale receipt before a first installation or a resumed graph update."""
+    from monthly_grant_fields import VERSION
+    source = bundle.stamp(paths["main"])
+    index = bundle.stamp(paths["grant_review"])
+    require(payment.get("verified") and payment.get("ai_enabled") is False
+            and payment["version"] == VERSION and payment["source"] == source
+            and payment["stamp"] == index, "Wrong field release")
+    inputs = network["inputs"]
+    require(network.get("verified") and network.get("ai") is False
+            and network["stage"] == bundle.stamp(paths["graph"])
+            and inputs["source_stamp"] == source and inputs["payment_stamp"] == index
+            and inputs["graph_stamp"] == bundle.stamp(paths["base_graph"]),
+            "Mismatched reviewed graph")
+    require(network["verified_grants"] == network["grants"]
+            and network["grants"] + network["unrepresented"] == network["payments"]
+            and [network[key] for key in ("payments", "linked", "dollars", "linked_dollars")]
+            == payment["totals"], "Graph and reviewed grant totals differ")
+
+
 def stage(cfg, parent, todo, directory, observation_path):
     paths = {k: Path(v["path"]) for k, v in parent["files"].items()}
     prior = paths.copy()
+    reviewed = "grant_review" in prior
+    require(not reviewed or cfg.get("field_review"), "Cannot discard the grant field review on refresh")
+    if reviewed or cfg.get("field_review"):
+        require(not cfg["ai_enabled"], "Reviewed monthly staging must run with AI off")
     inputs = parent["inputs"].copy()
     receipts = {"discovery": observation_path}
     reserve = Reserve(directory, cfg["min_free_gib"])
@@ -221,6 +248,20 @@ def stage(cfg, parent, todo, directory, observation_path):
         lambda: filings.acquisition(todo["batches"], prior["main"], cfg, cfg["min_free_gib"], directory),
     )
     todo["holds"].extend(acquired["holds"])
+    if cfg.get("field_review") and not reviewed:
+        seed = load(cfg["field_review"])
+        receipts["field_seed"] = Path(cfg["field_review"])
+        for key in ("projection", "network"):
+            receipt = Path(seed[key])
+            require(digest(receipt) == seed[key + "_sha256"], "Changed field release receipt")
+            receipts["field_" + key] = receipt
+        projection = load(seed["projection"])
+        paths["grant_review"] = Path(projection["path"])
+        paths["base_graph"] = paths["graph"]
+        paths["graph"] = Path(seed["graph"])
+        check_review_pair(paths, projection, load(seed["network"]))
+        prior = paths.copy()
+        reviewed = True
     if acquired["filings"] or "eo_bmf" in groups:
         target("main")
         target("grants")
@@ -231,6 +272,12 @@ def stage(cfg, parent, todo, directory, observation_path):
             ),
         )
         require(appended["filings"] == acquired["filings"], "Incomplete IRS append")
+        if reviewed:
+            import monthly_field_rules
+            prepared = step("field-inputs", lambda: monthly_field_rules.install(
+                paths["main"], prior["main"], prior["grant_review"], inputs["bmf_dir"], directory,
+                cfg["min_free_gib"]))
+            require(prepared.get("verified"), "Unverified grant field corrections")
 
         def grants():
             code = matching.main(filings.grant_args(prior, paths, inputs, cfg, directory))
@@ -243,15 +290,31 @@ def stage(cfg, parent, todo, directory, observation_path):
         step("grant-update", grants)
         receipts["grant_verification"] = directory / "matching" / "run-state.json"
         inputs["prior_review_audit"] = str(directory / "matching" / "reviews.csv")
-        target("graph")
+        if reviewed:
+            import monthly_grant_fields
+            target("grant_review")
+            payment_release = step("field-index", lambda: monthly_grant_fields.advance(
+                paths["main"], prior["main"], prior["grant_review"], paths["grant_review"],
+                inputs["bmf_dir"], cfg["min_free_gib"]))
+            require(payment_release["stamp"] == bundle.stamp(paths["grant_review"])
+                    and payment_release["source"] == bundle.stamp(paths["main"]), "Invalid reviewed payment index")
+        raw_graph = "base_graph" if reviewed else "graph"
+        target(raw_graph)
         step(
             "graph-update",
             lambda: graph.update(
-                prior["main"], paths["main"], prior["graph"], paths["graph"], min_free_gib=cfg["min_free_gib"]
+                prior["main"], paths["main"], prior[raw_graph], paths[raw_graph], min_free_gib=cfg["min_free_gib"]
             ),
         )
-        receipts["graph_verification"] = Path(str(paths["graph"]) + ".receipt.json")
+        receipts["graph_verification"] = Path(str(paths[raw_graph]) + ".receipt.json")
         require(load(receipts["graph_verification"]).get("verified"), "Graph verification failed")
+        if reviewed:
+            from risk_review_network import build_review_network
+            paths["graph"] = directory / "review-network" / "risk_network.db"
+            result = step("reviewed-graph", lambda: build_review_network(
+                paths["main"], paths["base_graph"], paths["grant_review"], paths["graph"],
+                min_free_gib=cfg["min_free_gib"]))
+            check_review_pair(paths, payment_release, result)
     if "screening" in groups:
         target("screening")
         dest = directory / "screening-cache"
@@ -307,17 +370,27 @@ def stage(cfg, parent, todo, directory, observation_path):
     return candidate
 
 
-def space_estimate(directory, parent, todo, min_free_gib):
+def space_estimate(directory, parent, todo, min_free_gib, seed_path=None):
     components = set(todo["groups"]) & {"fac", "olms", "screening"}
     if "eo_bmf" in todo["groups"] or todo["batches"]:
         components.update(("main", "grants", "graph"))
+        if "grant_review" in parent["files"]:
+            components.update(("grant_review","base_graph"))
     if todo["batches"]:
         components.add("olms")
     sizes = {name: parent["files"][name]["size"] for name in sorted(components)}
+    if seed_path and "graph" in sizes and "grant_review" not in sizes:
+        # New IRS data may arrive during the first installation. The parent's
+        # graph is then the base, and both reviewed outputs need space too.
+        seed = load(seed_path)
+        sizes["base_graph"] = sizes["graph"]
+        sizes["graph"] = Path(seed["graph"]).stat().st_size
+        sizes["grant_review"] = Path(load(seed["projection"])["path"]).stat().st_size
     # A resumed run already owns the space used by its private database files.
     remaining = sum(sizes.values())
     for name, size in sizes.items():
-        output = directory / (name + ".db")
+        output = (directory / "review-network" / "risk_network.db"
+                  if name == "graph" and "base_graph" in sizes else directory / (name + ".db"))
         if output.is_file() and not output.is_symlink() and output.stat().st_nlink == 1:
             remaining -= min(size, output.stat().st_size)
     free = shutil.disk_usage(directory).free
@@ -398,10 +471,12 @@ def run(cfg, *, month, resume=False, discover=observations, build=stage):
             write(pending, list(corrections.values()))
             state.update(holds=todo["holds"], batches=todo["batches"], changed_sources=sorted(todo["groups"]))
             write(statefile, state)
-            if todo["groups"] or todo["batches"]:
+            initial_review = cfg.get("field_review") and "grant_review" not in parent["files"]
+            if todo["groups"] or todo["batches"] or initial_review:
                 build_dir = Path(cfg.get("build_root", root)).resolve() / month
                 build_dir.mkdir(parents=True, exist_ok=True)
-                estimate = space_estimate(build_dir, parent, todo, cfg["min_free_gib"])
+                estimate = space_estimate(build_dir, parent, todo, cfg["min_free_gib"],
+                                          cfg.get("field_review") if initial_review else None)
                 state["space_estimate"] = estimate
                 if estimate["shortfall_bytes"]:
                     state.update(status="paused_for_space", last_attempt=utc())

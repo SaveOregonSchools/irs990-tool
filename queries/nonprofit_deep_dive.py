@@ -7,7 +7,7 @@ from contextlib import closing
 from pathlib import Path, PurePosixPath
 from typing import Dict, Iterable, List, Optional, Tuple
 
-from common import configured_xml_root, connect_ro, normalize_eins
+from common import configured_xml_root, connect_ro, grant_review_cache_key, normalize_eins
 from queries import ngo_core_data, ngo_grants_in, ngo_grants_out
 from queries._links import query_url
 
@@ -783,9 +783,7 @@ def _build_report(form) -> Dict:
 
 def _cache_key(form) -> str:
     ein = _clean_ein_text((form or {}).get("ein", "") or (form or {}).get("ein_list", ""))
-    if ein:
-        return ein
-    return "search:" + _org_name_search(form).casefold()
+    return grant_review_cache_key() + (ein or "search:" + _org_name_search(form).casefold())
 
 
 def run(form):

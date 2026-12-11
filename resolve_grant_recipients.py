@@ -870,6 +870,8 @@ def process(conn: sqlite3.Connection, idx: OrgIndex, args: argparse.Namespace, *
     only_unresolved = (not args.full_refresh) and (not args.dry_run)
     bulk_insert_mode = (not args.dry_run) and args.full_refresh and not revisit
     held, _ = grant_filed_payees.snapshot(conn)
+    import monthly_field_rules as fields
+    controlled = {r[0] for r in fields.policy_rows(conn)}
     has_class = any(r[1] == "ircsection_desc" for r in conn.execute("PRAGMA table_info(grants)"))
     sql, params = grant_sql(only_unresolved, args.min_grant_id, args.max_grant_id, filed_context=has_class)
     cur = conn.execute(sql, params)
@@ -890,7 +892,11 @@ def process(conn: sqlite3.Connection, idx: OrgIndex, args: argparse.Namespace, *
     started = time.time()
     try:
         for row in cur:
-            result = resolve_with_options(row, idx, args, filed_reason=held.get(row["grant_id"], ""))
+            if row["grant_id"] in controlled:
+                corrected = conn.execute("SELECT * FROM grant_monthly_fields WHERE id=?", (row["grant_id"],)).fetchone()
+                result = fields.local_result(row, corrected, filed_reason=held.get(row["grant_id"], ""))
+            else:
+                result = resolve_with_options(row, idx, args, filed_reason=held.get(row["grant_id"], ""))
             if discoveries is not None:
                 discoveries.observe(row, result, idx)
             counts["processed"] += 1
