@@ -130,6 +130,25 @@ def test_estimated_disk_shortfall_pauses_before_acquisition_then_resumes(tmp_pat
     assert done["status"] == "verified" and len(opened) == 1
 
 
+def test_first_review_when_new_filings_arrive_accounts_for_both_graphs(tmp_path, monkeypatch):
+    _, parent = sealed(tmp_path, monkeypatch)
+    review = tmp_path / "review.db"
+    overlay = tmp_path / "overlay.db"
+    review.write_bytes(b"12345678")
+    overlay.write_bytes(b"1234")
+    record, seed = tmp_path / "record.json", tmp_path / "seed.json"
+    bundle.write(record, dict(path=str(review)))
+    bundle.write(seed, dict(graph=str(overlay),projection=str(record)))
+    plan = dict(groups={},batches=["new"])
+    directory = tmp_path / "build"
+    directory.mkdir()
+    estimate = monthly.space_estimate(directory,parent,plan,200,seed)
+    assert estimate["components"]["grant_review"] == 8
+    assert estimate["components"]["graph"] == 4
+    assert estimate["components"]["base_graph"] == parent["files"]["graph"]["size"]
+    assert estimate["remaining_database_bytes"] == sum(estimate["components"].values())
+
+
 def test_review_keeps_stale_source_out_of_the_apply_plan():
     s = inputs()
     s["irs_xml_2026"]["detail"]["change"] = {"changed": 1}

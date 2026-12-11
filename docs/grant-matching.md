@@ -2,6 +2,12 @@
 
 This guide covers the optional enhanced grant-recipient matching workflow.
 
+For staging corrections, evidence requirements and the recommended monthly sequence, see
+[Correcting grant fields before matching](grant-field-review.md).
+
+For a read-only evaluation against original filings and other donors, see
+[Recipient evidence in staging](deterministic-grant-evidence.md).
+
 The goal is to match raw IRS grant rows to recipient EINs as accurately as possible while keeping decisions explainable, reviewable, and reversible.
 
 Back up the database before running real write steps.
@@ -12,7 +18,8 @@ Back up the database before running real write steps.
 |---|---|
 | `resolve_grant_recipients.py` | Deterministic first-pass grant-recipient matching. |
 | `grant_ai_assist_v1.py` | Identity building, recipient signatures, candidate generation, rule decisions, optional Ollama adjudication, imports, and applied views. |
-| `grant_ai_batch_worker.py` | Linux/Ollama worker for externally adjudicating exported packet batches. |
+| `grant_ai_batch_worker.py` | Resumable packet worker for local Ollama or opt-in Codex CLI review. |
+| `grant_codex.py` | Restricted GPT-6 Luna requests, case validation and estimated credit accounting. |
 | `refresh_data_stats.py` | Refreshes cached web-app database statistics after grant matching changes. |
 | `batch_enhanced_grant_matches.bat` | Windows launcher for the full enhanced matching rebuild workflow. |
 | `batch_enhanced_grant_matches.ps1` | PowerShell implementation used by the launcher. |
@@ -395,7 +402,16 @@ py grant_ai_assist_v1.py apply-decisions --full-refresh
 
 ## External Batch AI Adjudication
 
-For larger runs, export adjudication packets on Windows, process them with `grant_ai_batch_worker.py` on a Linux/Ollama server, then import the decision files back into the Windows database workflow.
+For larger runs, export adjudication packets and process them with `grant_ai_batch_worker.py`. Ollama remains the default. The examples below use the existing Linux/Ollama workflow. [Optional grant adjudication](automatic-updates.md#optional-grant-adjudication) covers staged Codex review, limits and the monthly switch.
+
+To review an existing packet directory separately with a signed-in native Codex CLI, run the worker from the repository on a trusted machine. Keep the output directory separate from Ollama. This example sends grant evidence to OpenAI and writes local results for review.
+
+```powershell
+py grant_ai_batch_worker.py --provider codex --input-dir exports\ai_packets --output-dir exports\luna_review --groups-per-request 5 --parallel-workers 2 --credit-budget 25
+py grant_ai_assist_v1.py import-adjudication-decision-dir --in-dir exports\luna_review --dry-run --fail-on-invalid --require-input-fingerprint --audit-dir exports\luna_review_audits
+```
+
+For either provider, fresh AI selections now need independent identity evidence, a confidence of at least 0.90 and no review request. Check `review_hold` in the audit's `model_options_json` for any additional restriction on a selected candidate. For Codex, the same field also includes a `request_id` that links to the usage ledger. Preserve the original packets, usage ledger, manifest and decisions together to resume an interrupted run.
 
 ### Export Packets
 
@@ -444,6 +460,18 @@ The worker writes shared run settings once to `worker_run_manifest.json` in the
 decision output directory. Individual `decisions_*.jsonl` rows keep only
 per-record details such as `processed_at`, retry attempt, and candidate-id retry
 count.
+
+### Switch local Ollama models
+
+Choose the local model with `--model`. Use a new decision directory for each model and the same input directory for paired reviews. The following example runs a review with a locally installed Nemotron model. Replace the URL with the native chat endpoint of the server that holds both models.
+
+```powershell
+py grant_ai_batch_worker.py --input-dir exports\ai_packets --output-dir exports\nemotron_review --ollama-url http://127.0.0.1:11434/api/chat --model nemotron-3.5-bolt:e4b --unload-ollama-model grant-ai-adjudicator:gemma4-12b --parallel-workers 4
+```
+
+The optional `--unload-ollama-model` flag takes one model name. Repeat it to release other known residents. Before the first pending packet, the worker verifies that the target is installed, checks [Ollama's resident model list](https://docs.ollama.com/api/ps), sends [a zero keep-alive request](https://docs.ollama.com/faq#how-do-i-keep-a-model-loaded-in-memory-or-make-it-unload-immediately) for each named resident and waits for it to leave memory. A failed check stops the run before inference. Installed files stay on the server. With no flag or no pending work, the worker skips the switch.
+
+On a shared server, coordinate with other users before releasing a model. A resident model may still be serving requests. Other clients can reload a released model. The worker never restarts the server or evicts unlisted models. The same option is available on `stage_grant_update.py` with `--ai --ai-provider ollama --ai-mode review`. The monthly job does not request model unloading.
 
 ### Test A Single Packet File
 

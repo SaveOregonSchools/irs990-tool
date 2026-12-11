@@ -22,6 +22,38 @@ whether it is eligible for scoring, filing/tax year, and hub-suppression state.
 Name-only Schedule R records and untrusted grant matches remain available as
 unscored evidence. Unrelated taxable partnerships are intentionally unscored.
 
+## Reviewed grant overlay in staging
+
+When field review is enabled, finish the ordinary graph update against the
+current main database and seal the corrected payment index. Then call
+`risk_review_network.build_review_network(main, base_graph, grant_review, target)`
+in a fresh staging directory. The result is a compact graph overlay. Keep the
+base graph for the next incremental update and each subsequent read.
+
+Select the main file with `IRS_DB_PATH`, the unchanged non-grant source with
+`IRS_BASE_GRAPH_DB_PATH`, the payment index with `IRS_GRANT_REVIEW_DB_PATH`,
+and the new overlay with `IRS_RISK_NETWORK_DB_PATH`. Read via
+`queries._risk_network.connect_readonly` so the temporary views are installed.
+Opening the small overlay alone in a SQLite editor omits the relationship views.
+The unreviewed workflow continues to use a single graph file.
+
+- Source, recipient and filing searches use the payment indexes. The view
+  excludes every inherited grant edge, including revoked links. A change to the
+  payment index, main file or base graph requires a new verified overlay.
+- Eligible reviewed links have a valid recipient distinct from the grantor
+  and no pending dispute. When present, numeric confidence must meet the
+  graph minimum. An approved documentary link can have null confidence.
+  It keeps its actual decision method instead of receiving a synthetic score.
+- Unlinked organizations with usable names can appear only as unscored
+  evidence. Nameless payments, identified individuals and aggregate
+  statements without a specific organization remain in payment totals.
+- Organization degrees combine current grants and Schedule R EIN relationships.
+  The cache stores only those Schedule R keys. People, addresses, contractors,
+  shared connections and their hub rules come from the verified base graph.
+- Verification reconciles payment counts and amounts, recipient links, scores
+  and canonical filing ownership. The overlay is local to the bound files.
+  Recreate it and the payment index after moving to another physical host.
+
 ## Safe workflow
 
 Plan a bounded build first; this is read-only:

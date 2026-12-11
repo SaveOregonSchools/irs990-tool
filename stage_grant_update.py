@@ -18,8 +18,10 @@ import common
 from audit_grant_review_archive import archives
 from data_import import GUIDED_CANDIDATE_RULES
 import grant_ai_assist_v1 as ai
+import grant_ai_batch_worker as batch_worker
 import grant_recipient_source_reviews as filed_reviews
 import grant_nonspecific_recipients as nonspecific
+import grant_person_groups as person_groups
 from plan_grant_update import file_digest
 
 
@@ -39,12 +41,21 @@ def arguments(argv):
     p.add_argument("--filed-recipient-reviews", type=Path, default=argparse.SUPPRESS, help="Grant-level documentary review records in JSONL format")
     p.add_argument("--filed-review-xml-root", type=Path, default=argparse.SUPPRESS, help="Original XML directory for documentary reviews (default: IRS_XML_ROOT)")
     p.add_argument("--bootstrap", action="store_true", help="Certify a first release using complete resolver and candidate passes")
-    p.add_argument("--ai", action="store_true", help="Run Ollama on the eligible undecided queue after deterministic application")
+    p.add_argument("--ai", action="store_true", help="Run the chosen provider on undecided groups after deterministic matching")
+    p.add_argument("--ai-provider", choices=("ollama", "codex"), default=argparse.SUPPRESS)
+    p.add_argument("--ai-mode", choices=("review", "apply"), default=argparse.SUPPRESS,
+                   help="Review writes an audit only. Codex defaults to review. Ollama retains its apply default.")
+    p.add_argument("--ai-groups-per-request", type=int, default=argparse.SUPPRESS)
+    p.add_argument("--ai-workers", type=int, default=argparse.SUPPRESS)
+    p.add_argument("--ai-credit-budget", type=float, default=argparse.SUPPRESS)
+    p.add_argument("--ai-reasoning-effort", choices=("low", "medium", "high"), default=argparse.SUPPRESS)
     p.add_argument("--ai-include-backlog", action="store_true", default=argparse.SUPPRESS,
                    help="With --ai, include unchanged groups deferred in earlier releases")
     p.add_argument("--ai-min-total-amount", type=float, default=0, help="Inclusive total dollars across grants sharing a recipient signature")
     p.add_argument("--model", default=os.getenv("IRS_GRANT_AI_MODEL") or ai.DEFAULT_MODEL)
     p.add_argument("--ollama-url", default=os.getenv("IRS_GRANT_AI_OLLAMA_URL") or ai.DEFAULT_OLLAMA_URL)
+    p.add_argument("--unload-ollama-model", action="append", default=argparse.SUPPRESS, metavar="NAME",
+                   help="Explicitly release a resident Ollama model before the first review. Repeat for others.")
     p.add_argument("--omit-system-message", action="store_true", help="Use a grant model with the system prompt embedded in its Modelfile")
     p.add_argument("--min-free-gib", type=float, default=200)
     p.add_argument("--execute", action="store_true", help="Write to the staging pair and run directory. Default prints the plan.")
@@ -52,6 +63,19 @@ def arguments(argv):
     args = p.parse_args(argv)
     if getattr(args, "ai_include_backlog", False) and not args.ai:
         p.error("--ai-include-backlog requires --ai.")
+    provider = getattr(args, "ai_provider", "ollama")
+    if hasattr(args, "unload_ollama_model") and (not args.ai or provider != "ollama"):
+        p.error("--unload-ollama-model requires --ai with the Ollama provider.")
+    codex_fields = ("ai_groups_per_request", "ai_workers", "ai_credit_budget", "ai_reasoning_effort")
+    if provider == "codex":
+        import grant_codex
+        if not args.ai or args.omit_system_message:
+            p.error("Codex requires --ai and the complete adjudication instructions.")
+        grant_codex.options(getattr(args, "ai_groups_per_request", 5),
+                            getattr(args, "ai_workers", 2), getattr(args, "ai_credit_budget", None))
+        args.model = grant_codex.MODEL
+    elif any(hasattr(args, key) for key in codex_fields):
+        p.error("Request size, parallelism, reasoning and credit limits here apply only to --ai-provider codex.")
     for key in ("db", "work_db", "prior_db", "prior_work_db", "run_dir", "bmf_dir", "archive_root"):
         setattr(args, key, getattr(args, key).expanduser().resolve())
     if args.prior_review_audit:
@@ -153,17 +177,68 @@ def commands(a):
         scope = [] if a.bootstrap or getattr(a, "ai_include_backlog", False) else ["--changed-since", a.prior_db, a.prior_work_db]
         yield "export_ai", enhancement("export-adjudication-batches", "--out-dir", packets, "--batch-size", "250",
                                        "--min-total-amount", a.ai_min_total_amount, "--review-holds-csv", archive_report, *scope, "--overwrite")
+        codex = getattr(a, "ai_provider", "ollama") == "codex"
         worker = [sys.executable, str(ROOT / "grant_ai_batch_worker.py"), "--input-dir", str(packets),
-                  "--output-dir", str(decisions), "--model", a.model, "--ollama-url", a.ollama_url, "--stop-on-error"]
-        yield "ai", worker + (["--omit-system-message"] if a.omit_system_message else [])
-        yield "import_ai", enhancement("import-adjudication-decision-dir", "--in-dir", decisions,
-                                       "--audit-dir", a.run_dir / "import-audits", "--require-input-fingerprint", "--fail-on-invalid")
-        yield "apply_ai", reconcile_command(a)
-        if review_command:
-            # Check the bindings again after applying new decisions for mixed recipient groups.
-            yield "recheck_filed_recipients", review_command
+                  "--output-dir", str(decisions), "--model", a.model, "--stop-on-error"]
+        if codex:
+            worker.extend(["--provider", "codex", "--credit-budget", str(a.ai_credit_budget),
+                           "--reasoning-effort", getattr(a, "ai_reasoning_effort", "low"),
+                           "--groups-per-request", str(getattr(a, "ai_groups_per_request", 5)),
+                           "--parallel-workers", str(getattr(a, "ai_workers", 2))])
+        else:
+            worker.extend(["--ollama-url", a.ollama_url])
+            for name in getattr(a, "unload_ollama_model", []):
+                worker.extend(["--unload-ollama-model", name])
+            if a.omit_system_message:
+                worker.append("--omit-system-message")
+        yield "ai", worker
+        validate = enhancement("import-adjudication-decision-dir", "--in-dir", decisions,
+                               "--require-input-fingerprint", "--fail-on-invalid")
+        yield "validate_ai", validate + ["--dry-run", "--audit-dir", str(a.run_dir / "review-audits")]
+        if getattr(a, "ai_mode", "review" if codex else "apply") == "apply":
+            yield "import_ai", validate + ["--audit-dir", str(a.run_dir / "import-audits")]
+            yield "apply_ai", reconcile_command(a)
+            if review_command:
+                yield "recheck_filed_recipients", review_command
     yield "statistics", [sys.executable, str(ROOT / "refresh_data_stats.py"), *db_args,
                           "--grant-stats-csv", str(a.run_dir / "grant-match-stats.csv")]
+
+
+def check_ai_outputs(run_dir, expected_count, provider):
+    """Verify complete one-to-one responses before either validation or real import."""
+    packets = run_dir / "packets"
+    decisions = run_dir / "decisions"
+    files = sorted(packets.glob("adjudication_packets_*.jsonl"))
+    expected = {batch_worker.decision_output_path(p, decisions, "decisions"): p for p in files}
+    if not expected or len(expected) != len(files) or set(decisions.glob("decisions_*.jsonl")) != set(expected):
+        raise ValueError("Incomplete or unexpected AI decision files")
+    manifest = ai.load_external_decision_manifest(decisions)
+    if not manifest or manifest["settings"].get("provider", "ollama") != provider:
+        raise ValueError("Incorrect AI provider for these grant decisions")
+    seen = set()
+    if provider == "codex":
+        import grant_codex
+        if manifest["settings"].get("model") != grant_codex.MODEL or manifest.get("packet_sha256") != {
+                p.name: file_digest(p) for p in files}:
+            raise ValueError("Unexpected Codex model or changed packet files")
+    for path, source in expected.items():
+        pending = {}
+        for packet in batch_worker.read_jsonl(source):
+            sig = batch_worker.packet_signature(packet)
+            if not sig or sig in seen:
+                raise ValueError("Missing or duplicate AI recipient signature")
+            seen.add(sig)
+            pending[sig] = batch_worker.packet_input_sha256(packet["input"])
+        for record in batch_worker.read_jsonl(path):
+            sig = record.get("signature_hash")
+            if record.get("worker", {}).get("provider", "ollama") != provider:
+                raise ValueError("Mixed grant AI providers")
+            if sig not in pending or record.get("input_sha256") != pending.pop(sig):
+                raise ValueError("Duplicate, foreign or outdated AI grant decision")
+        if pending:
+            raise ValueError("Incomplete AI grant decisions")
+    if len(seen) != expected_count:
+        raise ValueError("Adjudication coverage differs from export")
 
 
 def check_space(paths, reserve):
@@ -189,6 +264,12 @@ def sqlite_stamp(path):
 
 def input_hashes(a):
     files = [a.bmf_dir / n for n in ai.BMF_FILES] + archives(a.archive_root)
+    # A resumed signature step and its consumers must use the same grouping policy.
+    files.extend(ROOT / name for name in ("grant_person_groups.py", "grant_filed_payees.py",
+                                           "grant_ai_assist_v1.py", "grant_review_evidence.py",
+                                           "grant_resolver_updates.py", "monthly_field_rules.py",
+                                           "monthly_grant_fields.py", "grant_field_stage.py",
+                                           "resolve_grant_recipients.py"))
     if getattr(a, "filed_recipient_reviews", None):
         files.append(a.filed_recipient_reviews)
     if getattr(a, "payee_evidence", None):
@@ -255,6 +336,11 @@ def verify_stage(a):
         fast, balanced = ai._require_candidate_generation_run_chain(conn)
         ai._require_candidate_generation_consistency(conn, fast, balanced)
         ai._require_signature_grant_coverage(conn)
+        if conn.execute(f"SELECT 1 FROM {ai.GRANT_WORK_SCHEMA}.{person_groups.PENDING} LIMIT 1").fetchone():
+            raise RuntimeError("Incomplete legacy person-group repair.")
+        if conn.execute(f"""SELECT 1 FROM {ai.GRANT_WORK_SCHEMA}.{person_groups.MEMBERS} p
+                JOIN {ai.SIG_GRANT_TABLE} m ON m.grant_id=p.grant_id LIMIT 1""").fetchone():
+            raise RuntimeError("A filed person-field payment is still in an organizational AI group.")
         ai._require_adjudicated_decision_integrity(conn, True)
         ai._check_filed_grant_exclusions(conn)
         conn.execute(f"SELECT * FROM {ai.FINAL_VIEW} LIMIT 1").fetchone()
@@ -565,8 +651,10 @@ def main(argv=None):
         for name, command in plan:
             if name in state["completed_seconds"]:
                 continue
-            if name in ("ai", "import_ai", "apply_ai") and state.get("eligible_packets") == 0:
+            if name in ("ai", "validate_ai", "import_ai", "apply_ai", "recheck_filed_recipients") and state.get("eligible_packets") == 0:
                 continue
+            if name in ("validate_ai", "import_ai"):
+                check_ai_outputs(a.run_dir, state["eligible_packets"], getattr(a, "ai_provider", "ollama"))
             check_space(paths, a.min_free_gib)
             if [sqlite_stamp(a.prior_db), sqlite_stamp(a.prior_work_db)] != sources:
                 raise ValueError("The prior release changed while staging.")

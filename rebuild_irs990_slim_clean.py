@@ -645,6 +645,8 @@ CREATE TABLE IF NOT EXISTS grants (
   us_state_abbreviation_cd TEXT,
   us_zip_cd TEXT,
   foreign_address_line1_txt TEXT,
+  foreign_address_line2_txt TEXT,
+  recipient_foundation_status TEXT,
   foreign_city_nm TEXT,
   foreign_province_or_state_nm TEXT,
   foreign_postal_cd TEXT,
@@ -1557,6 +1559,8 @@ _PAID_GRANT_TAGS = {
     'us_state_abbreviation_cd': ('StateAbbreviationCd',),
     'us_zip_cd': ('ZIPCd',),
     'foreign_address_line1_txt': ('ForeignAddressLine1Txt',),
+    'foreign_address_line2_txt': ('ForeignAddressLine2Txt',),
+    'recipient_foundation_status': ('RecipientFoundationStatusTxt','RecipientFoundationStatusCd'),
     'foreign_city_nm': ('ForeignCityNm',),
     'foreign_province_or_state_nm': ('ProvinceOrStateNm',),
     'foreign_postal_cd': ('ForeignPostalCd',),
@@ -1571,6 +1575,14 @@ _PAID_GRANT_TAGS = {
 }
 _PAID_GRANT_FIELD = {tag.lower(): field for field, tags in _PAID_GRANT_TAGS.items() for tag in tags}
 
+# AddressLine1Txt, AddressLine2Txt and CityNm occur in both address types.
+# Resolve the container before processing the shared leaf tags.
+_FOREIGN_PAID_FIELDS = {
+    'addressline1txt': 'foreign_address_line1_txt',
+    'addressline2txt': 'foreign_address_line2_txt',
+    'citynm': 'foreign_city_nm',
+}
+
 
 def extract_paid_grants(groups: Sequence[ET.Element], hdr: Mapping[str, Any]) -> List[Dict[str, Any]]:
     grants = []
@@ -1583,8 +1595,15 @@ def extract_paid_grants(groups: Sequence[ET.Element], hdr: Mapping[str, Any]) ->
         }
         # Aliases share a field. As in the original filings, the first nonblank
         # occurrence in document order wins, including names nested in BusinessName.
+        foreign_nodes = set()
         for node in g.iter():
-            field = _PAID_GRANT_FIELD.get(local(node.tag).lower())
+            tag = local(node.tag).lower()
+            if tag.endswith(('foreignaddress', 'foreignaddressgrp')):
+                foreign_nodes.update(node.iter())
+                continue
+            field = _FOREIGN_PAID_FIELDS.get(tag) if node in foreign_nodes else None
+            if field is None:
+                field = _PAID_GRANT_FIELD.get(tag)
             if field is not None and row[field] is None:
                 row[field] = norm_text(node.text)
         row['cash_grant_amt'] = first_present(norm_num(row['cash_grant_amt']), norm_num(row.pop('amount_fallback')))
@@ -1841,7 +1860,8 @@ def build_schema(conn: sqlite3.Connection) -> None:
 
 
 SCHEMA_MIGRATIONS = {
-    'grants': grant_filed_payees.SCHEMA,
+    'grants': [*grant_filed_payees.SCHEMA, ('foreign_address_line2_txt', 'TEXT'),
+               ('recipient_foundation_status', 'TEXT')],
     'irs990_pf_root': [
         ('website_address_txt', 'TEXT'),
         ('legislative_political_acty_ind', 'TEXT'),
@@ -2475,7 +2495,8 @@ def load_data(
     grant_columns = (
         'filing_id', 'filer_ein', 'filer_name', 'recipient_ein', 'business_name_line1_txt', 'business_name_line2_txt',
         'us_address_line1_txt', 'us_address_line2_txt', 'us_city_nm', 'us_state_abbreviation_cd', 'us_zip_cd',
-        'foreign_address_line1_txt', 'foreign_city_nm', 'foreign_province_or_state_nm', 'foreign_postal_cd',
+        'foreign_address_line1_txt', 'foreign_address_line2_txt', 'recipient_foundation_status', 'foreign_city_nm',
+        'foreign_province_or_state_nm', 'foreign_postal_cd',
         'foreign_country_cd', 'ircsection_desc', 'cash_grant_amt', 'non_cash_assistance_amt', 'non_cash_assistance_desc',
         'valuation_method_used_desc', 'purpose_of_grant_txt', *grant_filed_payees.COLUMNS,
     )

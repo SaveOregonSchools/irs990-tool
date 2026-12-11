@@ -241,6 +241,16 @@ def grant_args(prior, paths, inputs, config, directory):
     ]
     if config.get("ai_enabled") is True:
         args.extend(["--ai", "--ai-min-total-amount", config["ai_min_total_amount"]])
+        provider = config.get("ai_provider", "ollama")
+        if provider not in ("ollama", "codex"):
+            raise ValueError("Unknown grant AI provider")
+        if provider == "codex":
+            args.extend(["--ai-provider", provider, "--ai-credit-budget", config["ai_credit_budget"],
+                         "--ai-reasoning-effort", config.get("ai_reasoning_effort", "low"),
+                         "--ai-groups-per-request", config.get("ai_groups_per_request", 5),
+                         "--ai-workers", config.get("ai_workers", 2)])
+        if "ai_mode" in config:
+            args.extend(["--ai-mode", config["ai_mode"]])
     if (directory / "matching" / "run-state.json").exists():
         args.append("--resume")
     return list(map(str, args))

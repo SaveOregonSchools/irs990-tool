@@ -240,7 +240,25 @@ def chunked(rows, size=300):
         yield batch
 
 
-def reuse_candidates(target, previous, changes, signatures, mode):
+def filed_candidate_missing(previous, prior, limit):
+    """Only a full ranked list can have displaced an identity at the cutoff."""
+    reported = prior["reported_ein"]
+    if not reported:
+        return False
+    if not enhanced.usable_reported_ein(reported):
+        return True
+    if prior["candidate_count"] < limit:
+        return False
+    return bool(previous.execute(
+        """SELECT 1 WHERE NOT EXISTS (
+               SELECT 1 FROM grant_work.grant_recipient_ai_candidate
+               WHERE signature_hash=? AND ein=? AND reported_ein_match=1)
+           AND EXISTS (SELECT 1 FROM grant_work.org_identity WHERE ein=?)""",
+        (prior["signature_hash"], reported, reported),
+    ).fetchone())
+
+
+def reuse_candidates(target, previous, changes, signatures, mode, *, limit):
     """Yield (signature, count) for proven reuse, or (signature, None) to score."""
     for batch in chunked(signatures):
         hashes = [row["signature_hash"] for row in batch]
@@ -252,6 +270,8 @@ def reuse_candidates(target, previous, changes, signatures, mode):
             key = sig["signature_hash"]
             prior = old.get(key)
             if prior is None or any(prior[k] != sig[k] for k in enhanced.CANDIDATE_SIGNATURE_FINGERPRINT_COLUMNS):
+                continue
+            if filed_candidate_missing(previous, prior, limit):
                 continue
             if mode == "fast":
                 if not changes.exact_signature_hit(sig):

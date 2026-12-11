@@ -10,7 +10,7 @@ from collections import defaultdict
 from datetime import date
 from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 
-from common import attach_grant_work_ro, connect_ro, normalize_eins
+from common import attach_grant_work_ro, connect_ro, grant_review_cache_key, normalize_eins
 from queries._links import query_url
 from queries import _grant_review_query as review_query
 from queries._risk_external import fetch_external_checks
@@ -109,7 +109,10 @@ def _object_exists(conn, name: str) -> bool:
 
 
 def _object_ref(conn, name: str) -> Optional[str]:
-    """Return a safely qualified known object in main or grant_work."""
+    """Choose the verified staging projection before any underlying grant tables."""
+    if review_query.staging() and name in {
+            "grants_compat_v1", "grant_recipient_resolved", "grant_recipient_resolved_plus_ai_v1"}:
+        return f"temp.{name}"
     for schema in ("main", "grant_work"):
         try:
             row = conn.execute(
@@ -128,7 +131,7 @@ def _object_columns(conn, object_ref: Optional[str]) -> Set[str]:
     if not object_ref or "." not in object_ref:
         return set()
     schema, name = object_ref.split(".", 1)
-    if schema not in {"main", "grant_work"} or not re.fullmatch(r"[A-Za-z0-9_]+", name):
+    if schema not in {"main", "grant_work", "temp"} or not re.fullmatch(r"[A-Za-z0-9_]+", name):
         return set()
     try:
         return {row[1] for row in conn.execute(f"PRAGMA {schema}.table_info({name})")}
@@ -1552,6 +1555,10 @@ def _trusted_grant_identity_sql(
 ) -> str:
     """SQL predicate for identities safe enough to drive scored network signals."""
     prefix = f"{alias}." if alias else ""
+    if review_query.staging():
+        return (f"{prefix}{ein_col}<>'' AND {prefix}{ein_col}<>{prefix}grantor_ein "
+                f"AND {prefix}pending=0 AND "
+                f"({prefix}{confidence_col} IS NULL OR {prefix}{confidence_col}>=0.85)")
     status_clause = f"COALESCE({prefix}match_status,'') NOT IN ('unresolved','conflicting_ein_match')"
     if match_source_col:
         status_clause = (
@@ -1572,6 +1579,11 @@ def _indexed_incoming_grant_rows_sql(conn, recipient_ein: str) -> Optional[Tuple
     outer `final_resolved_ein = ?` can scan the entire resolution corpus. Split
     applied and deterministic identities into their indexed branches instead.
     """
+    if review_query.staging():
+        trusted = _trusted_grant_identity_sql(ein_col="final_resolved_ein", confidence_col="final_confidence")
+        return f"""SELECT grantor_ein,grantor_name,tax_year,total_amount
+                   FROM temp.grant_recipient_resolved_plus_ai_v1
+                   WHERE final_resolved_ein=? AND total_amount>0 AND {trusted}""", [recipient_ein]
     resolved = _object_ref(conn, "grant_recipient_resolved")
     if not resolved:
         return None
@@ -3019,15 +3031,16 @@ def _build_report(form) -> Dict:
 
 
 def _cache_key(form) -> str:
+    release = grant_review_cache_key()
     external_mode = "live" if (form or {}).get("external_mode") == "live" else "local"
     action = _text((form or {}).get("_action")).strip() or "analyze"
     name = _org_name_search(form).casefold()
     ein = "".join(ch for ch in ((form or {}).get("ein", "") or (form or {}).get("ein_list", "")) if ch.isdigit())
     if action == "search_org":
-        return f"action:search|name:{name}|ein:{ein}|external:{external_mode}"
+        return release + f"action:search|name:{name}|ein:{ein}|external:{external_mode}"
     if ein:
-        return f"action:analyze|ein:{ein}|external:{external_mode}"
-    return f"action:search|name:{name}|external:{external_mode}"
+        return release + f"action:analyze|ein:{ein}|external:{external_mode}"
+    return release + f"action:search|name:{name}|external:{external_mode}"
 
 
 def run(form):
@@ -3671,11 +3684,12 @@ def _network_panel(network: Dict, org_name: str, subject_ein: str) -> str:
                     counterpart = edge.get("target_name") or edge.get("target_ein") or edge.get("target_key")
                     counterpart_ein = edge.get("target_ein")
                 shared = edge.get("shared_target_name") if direction == "Shared identity" else ""
+                score = "—" if edge.get("confidence") is None else round(_num(edge["confidence"]), 3)
                 indexed_rows.append(
                     f"<tr><td>{_h(direction)}</td><td>{_h(counterpart)}<div class=\"muted\">{_h(counterpart_ein)}</div></td>"
                     f"<td>{_h(edge.get('edge_type'))}{(f'<div class=\"muted\">via {_h(shared)}</div>' if shared else '')}</td>"
                     f"<td>{_h(edge.get('tax_year'))}</td><td>{_money(edge.get('amount'))}</td>"
-                    f"<td>{_h(round(_num(edge.get('confidence')), 3))}</td>"
+                    f"<td>{_h(score)}</td>"
                     f"<td>{_h(edge.get('provenance_table'))}<div class=\"muted\">{_h(edge.get('provenance_row_id'))}</div></td></tr>"
                 )
         source_count = sum(1 for source in indexed.get("sources") or [] if int(source.get("available") or 0))

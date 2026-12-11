@@ -30,6 +30,7 @@ try:
 except ImportError:
     load_dotenv = None
 
+import common
 from common import connect_ro
 
 def _app_root() -> Path:
@@ -182,7 +183,12 @@ def _load_schema_guide() -> str:
     path = _schema_path()
     if not path.exists():
         raise FileNotFoundError(f"Schema guide not found: {path}")
-    return path.read_text(encoding="utf-8")
+    guide = path.read_text(encoding="utf-8")
+    if common.GRANT_REVIEW_DB_PATH is not None:
+        guide += ("\nIn this staged release, grants_compat_v1 contains canonical paid grants "
+                  "after field corrections. recipient_ein is the reviewed matching result. "
+                  "An empty value means unlinked. Never infer an EIN from the recipient name.\n")
+    return guide
 
 
 DEFAULT_COMPLEXITY_OPTIONS = {
@@ -961,6 +967,7 @@ def _cache_key(form) -> tuple:
     sql_mode = f.get("sql_mode", "generate")
 
     return (
+        common.grant_review_cache_key(),
         sql_mode,
         (f.get("question", "") or "").strip(),
         (f.get("manual_sql", "") or "").strip(),

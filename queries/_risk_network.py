@@ -161,14 +161,22 @@ def _validate_source_freshness(meta: Mapping[str, str], source_path: Path) -> No
     _validate_source_auxiliaries_clear(source_path)
 
 
-def connect_readonly(path: Path) -> sqlite3.Connection:
+def connect_readonly(path: Path, *, environ: Optional[Mapping[str, str]] = None) -> sqlite3.Connection:
     _validate_sidecar_auxiliaries_clear(path)
     uri = "file:" + quote(path.resolve().as_posix(), safe="/:") + "?mode=ro"
     conn = sqlite3.connect(uri, uri=True)
     conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA query_only=ON")
-    conn.execute("PRAGMA trusted_schema=OFF")
-    return conn
+    try:
+        conn.execute("PRAGMA trusted_schema=OFF")
+        env = os.environ if environ is None else environ
+        from risk_review_reader import bind
+        bind(conn, str(env.get("IRS_GRANT_REVIEW_DB_PATH") or "").strip(),
+             str(env.get("IRS_BASE_GRAPH_DB_PATH") or "").strip())
+        conn.execute("PRAGMA query_only=ON")
+        return conn
+    except BaseException:
+        conn.close()
+        raise
 
 
 def available(main_db_path: Optional[str] = None,
@@ -178,7 +186,7 @@ def available(main_db_path: Optional[str] = None,
     if not path.is_file():
         return False
     try:
-        with closing(connect_readonly(path)) as conn:
+        with closing(connect_readonly(path, environ=environ)) as conn:
             meta = {
                 row["key"]: row["value"]
                 for row in conn.execute(
@@ -247,7 +255,7 @@ def build_metadata(
 ) -> Dict[str, Any]:
     """Return sidecar build and source-coverage metadata without opening it RW."""
     source_path = _main_database_path(main_db_path, environ)
-    with closing(connect_readonly(path)) as conn:
+    with closing(connect_readonly(path, environ=environ)) as conn:
         meta = {
             row["key"]: row["value"]
             for row in conn.execute("SELECT key,value FROM risk_network_build_meta ORDER BY key")
@@ -315,7 +323,7 @@ def network_for_ein(
     scored_sql = "" if include_unscored else " AND is_scored=1"
     source_path = _main_database_path(main_db_path, environ)
 
-    with closing(connect_readonly(path)) as conn:
+    with closing(connect_readonly(path, environ=environ)) as conn:
         meta = {
             row["key"]: row["value"]
             for row in conn.execute("SELECT key,value FROM risk_network_build_meta ORDER BY key")
@@ -393,6 +401,10 @@ def network_for_ein(
             neighbor_filters.append("e.tax_year<=?")
             focal_params.append(int(max_tax_year))
         focal_params.append(shared_edge_cap)
+        # People, addresses and contractors are never grant targets. Avoid
+        # materializing the full grant projection for this shared-node lookup.
+        shared_edges = ("raw_graph.risk_network_edge" if meta.get("review_version")
+                        else "risk_network_edge")
         shared = conn.execute(
             f"""
             WITH focal_ranked AS (
@@ -406,7 +418,7 @@ def network_for_ein(
                        PARTITION BY target_key
                        ORDER BY tax_year DESC,confidence DESC,edge_id
                      ) AS focal_rank
-              FROM risk_network_edge
+              FROM {shared_edges}
               WHERE {' AND '.join(focal_filters)}
             ),
             focal AS (
@@ -425,7 +437,7 @@ def network_for_ein(
                    focal.focal_confidence,
                    focal.hub_degree AS shared_target_degree
             FROM focal
-            JOIN risk_network_edge AS e ON e.target_key=focal.target_key
+            JOIN {shared_edges} AS e ON e.target_key=focal.target_key
             WHERE {' AND '.join(neighbor_filters)}
             ORDER BY e.tax_year DESC,e.source_ein,e.edge_type,e.amount DESC
             LIMIT ?
