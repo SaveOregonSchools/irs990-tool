@@ -9,8 +9,13 @@ TABLE = "grant_recipient_nonspecific_label"
 ATTACHMENT = "filed_attachment_reference"
 GROUP = "filed_recipient_group"
 FIRST_PASS_STATUS = "nonspecific_recipient"
-PREVIOUS_POLICY = "nonfuzzy_v4_source_references"
-POLICY = "nonfuzzy_v5_aggregate_disclosures"
+SOURCE_POLICY = "nonfuzzy_v4_source_references"
+PREVIOUS_POLICY = "nonfuzzy_v5_aggregate_disclosures"
+ATTACHMENT_POLICY = "nonfuzzy_v6_attachment_labels"
+FILED_EIN_POLICY = "nonfuzzy_v7_valid_reported_ein"
+SELF_LINK_POLICY = "nonfuzzy_v8_no_self_links"
+LABEL_POLICIES = (SOURCE_POLICY, PREVIOUS_POLICY, ATTACHMENT_POLICY, FILED_EIN_POLICY, SELF_LINK_POLICY)
+POLICY = "nonfuzzy_v9_preserve_reported_ein"
 
 # Entire labels must describe a document, a list, or an unnamed group. Additional
 # organization names and specific beneficiary descriptions remain available for matching.
@@ -40,6 +45,34 @@ STARTS = ("SEE", "REFER", "PLEASE", "AS ", "PER", "ATTACH", "ENCLOS", "DETAIL", 
           "VARIOUS", "MULTIPLE", "NUMEROUS", "SEVERAL", "INDIVIDUAL", "PATIENT", "STUDENT", "NEEDY", "ELIGIBLE", "SCHOLARSHIP")
 
 
+# Filing software sometimes joins "Name" to the schedule title or leaves
+# its election, attachment number or e-file instruction in the payee field.
+# Only complete headings count. Bare "Attached" and "Exhibit 3000" are
+# real organizations. Never apply these expressions to a grant's purpose.
+_REFERENCE_START = ("NAME", "ATTACHMENT", "STATEMENT", "SCHEDULE", "ADDENDUM",
+                    "SEE ", "PLEASE ", "REFER ", "ELECTRONIC", "EFILE", "E-FILE")
+_NUMBER = r"(?:NO |NUMBER )?(?:[A-Z]?[0-9]{1,4}[A-Z]?|[A-Z])"
+_ELECTRONIC = r"(?:E ?FILE|E ?FILED|ELECTRONIC|ELECTRONICALLY (?:FILED|SUBMITTED))"
+_REFERENCE = re.compile(
+    rf"(?:NAMES? ?(?:SCHEDULE|LIST) ATTACHED|NAMES? SEE ATTACHED (?:SCHEDULE|LIST)(?: {_NUMBER})?|"
+    rf"(?:ATTACHMENT|STATEMENT|SCHEDULE|ADDENDUM) {_NUMBER}(?: ATTACHED| AVAILABLE UPON REQUEST)?|"
+    rf"(?:PLEASE )?(?:SEE|REFER TO) (?:THE )?(?:[0-9]+ ?[A-Z] (?:ELECTION |SUPPLEMENTAL )?STATEMENT|"
+    rf"ELECTION STATEMENT|"
+    rf"(?:SUPPLEMENTAL |{_ELECTRONIC} )?(?:ATTACHMENT|STATEMENT|SCHEDULE|EXHIBIT|ADDENDUM)|"
+    rf"ATTACHED ADDENDUM)(?: {_NUMBER})?|"
+    rf"{_ELECTRONIC} (?:ATTACHMENT|STATEMENT|SCHEDULE|ADDENDUM)(?: {_NUMBER})?|"
+    rf"(?:PLEASE )?SEE (?:THE )?ADDENDUM FOR (?:ADD L INFO(?:RMATION)?|ADDITIONAL INFORMATION|"
+    rf"(?:LIST OF )?(?:RECIPIENTS|GRANTS))|ADDENDUM ATTACHED|ATTACHMENT FILED ELECTRONICALLY|"
+    rf"ELECTRONICALLY PRESENTED)"
+)
+
+
+def _attachment_reference(raw):
+    if not raw.startswith(_REFERENCE_START):
+        return False
+    return bool(_REFERENCE.fullmatch(" ".join(re.findall(r"[A-Z0-9]+", raw))))
+
+
 def _previous_reason(raw, donor_name):
     if not raw.startswith(STARTS):
         return ""
@@ -65,15 +98,20 @@ def _previous_reason(raw, donor_name):
 
 
 @lru_cache(maxsize=32768)
-def reason(label, donor_name="", *, new_only=False):
+def reason(label, donor_name="", *, new_only=False, since=None):
+    """Filter migrations by their certified starting policy. new_only means since v4."""
     raw = (label or "").strip().upper()
     previous = _previous_reason(raw, donor_name)
     if previous:
-        return "" if new_only else previous
+        return "" if new_only or since in LABEL_POLICIES else previous
     category = disclosures.decisive_category(raw, donor_name)
+    if category and since == PREVIOUS_POLICY:
+        return ""
     if category in ("schedule_reference", "annual_grant_list"):
         return ATTACHMENT
-    return GROUP if category else ""
+    if category:
+        return GROUP
+    return ATTACHMENT if _attachment_reference(raw) else ""
 
 
 def supplied_ein(reported, donor):
@@ -87,8 +125,8 @@ def exists(conn):
     return conn.execute("SELECT 1 FROM main.sqlite_schema WHERE type='table' AND name=?", (TABLE,)).fetchone() is not None
 
 
-def labels(conn, *, new_only=False):
-    classify = partial(reason, new_only=True) if new_only else reason
+def labels(conn, *, new_only=False, since=None):
+    classify = partial(reason, new_only=new_only, since=since) if new_only or since else reason
     for label, in conn.execute("SELECT DISTINCT recipient_reported_name FROM main.grant_recipient_resolved ORDER BY recipient_reported_name"):
         finding = classify(label)
         if finding:
@@ -102,9 +140,9 @@ def labels(conn, *, new_only=False):
                     yield label, donor, finding
 
 
-def reviewed_ids(conn, *, new_only=False):
+def reviewed_ids(conn, *, new_only=False, since=None):
     """Use the recipient-name index to revisit older outputs when upgrading the resolver policy."""
-    for label, donor, _ in labels(conn, new_only=new_only):
+    for label, donor, _ in labels(conn, new_only=new_only, since=since):
         yield from (r[0] for r in conn.execute("SELECT grant_id FROM main.grant_recipient_resolved WHERE recipient_reported_name=? AND (?='' OR grantor_name=?)", (label, donor, donor)))
 
 

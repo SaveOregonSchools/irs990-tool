@@ -51,6 +51,7 @@ from __future__ import annotations
 
 import argparse
 import grant_filed_payees
+from grant_reported_ein import valid_ein
 import grant_nonspecific_recipients as nonspecific
 import csv
 import os
@@ -455,7 +456,9 @@ def resolve_one(row: sqlite3.Row, idx: OrgIndex, enable_fuzzy: bool, fuzzy_thres
                 address_unique_min_name_score: float, address_name_threshold: float,
                 address_name_margin: float, *, filed_reason: str = "") -> MatchResult:
     grant_id = int(row["grant_id"])
-    reported_ein = digits9(row["recipient_ein"])
+    # Keep the raw field on grants. An unusable identifier must behave like a blank
+    # throughout first-pass matching, grouping and subsequent candidate scoring.
+    reported_ein = valid_ein(row["recipient_ein"])
     recipient_name = join_name(row["business_name_line1_txt"], row["business_name_line2_txt"])
     if filed_reason and (recipient_name or clean_text(row["recipient_ein"])):
         raise ValueError(f"Filed payee hold contradicts the recipient fields for grant {grant_id}.")
@@ -619,6 +622,15 @@ def resolve_one(row: sqlite3.Row, idx: OrgIndex, enable_fuzzy: bool, fuzzy_thres
     comparison = None
     if reported_ein and not filed_reason and not source_reason and (reported_ein_cand is not None or idx.comparisons):
         comparison = filed_conflicts.choose_competing(idx, reported_ein, cand, row, name_norm, addr_norm, city, state, z5)
+    if reported_ein and not source_reason and reported_ein == valid_ein(row["grantor_ein"]):
+        # Do not infer a recipient from the grantmaker's own EIN.
+        comparison = (None, filed_conflicts.HOLD, {cand.ein} if cand and cand.ein != reported_ein else set())
+        warnings.append("filed_self_link")
+    elif (not comparison and reported_ein and not reported_ein_cand and cand
+          and method in {"name_address_zip_exact", "name_address_city_state_exact"}):
+        # A real local alternative is a conflict, not permission to overwrite
+        # a source-only identifier merely because the filer index lacks it.
+        comparison = (None, filed_conflicts.HOLD, {cand.ein})
     if comparison:
         cand, method, rivals = comparison
         if cand is None:
@@ -628,22 +640,39 @@ def resolve_one(row: sqlite3.Row, idx: OrgIndex, enable_fuzzy: bool, fuzzy_thres
             status = "ein_exact" if cand.ein == reported_ein else "name_address_high_confidence"
             confidence, nscore, ascore = 0.99, ratio(name_norm, cand.name_norm), ratio(addr_norm, cand.address_norm)
             warnings = [f"compared_filed_ein={ein}" for ein in sorted(rivals)]
-    elif cand is not None and reported_ein and cand.ein != reported_ein:
-        status = "reported_ein_not_found_name_matched"
     elif cand is None and reported_ein_cand is not None and not filed_reason:
         cand = filed_conflicts.known_filed_recipient(idx, reported_ein, row, name_norm, addr_norm, city, state, z5)
         if cand is not None:
             method, status, confidence = "reported_ein_filed_name_and_address", "ein_exact", 0.99
             nscore, ascore, warnings = ratio(name_norm, cand.name_norm), ratio(addr_norm, cand.address_norm), []
         else:
+            rivals = set()
             cand, needs_donor = filed_conflicts.corroborated_reported_recipient(
-                idx, reported_ein, row, name_norm, addr_norm, city, state, z5)
+                idx, reported_ein, row, name_norm, addr_norm, city, state, z5, rivals=rivals)
             if cand is not None:
                 method, status, confidence = filed_conflicts.DOCUMENTED_REPORTED, "ein_exact", 0.99
                 nscore, ascore, warnings = ratio(name_norm, cand.name_norm), ratio(addr_norm, cand.address_norm), []
+            elif rivals:
+                method = filed_conflicts.HOLD
+                warnings.extend([filed_conflicts.HOLD, *(f"competing_ein={ein}" for ein in sorted(rivals))])
             elif needs_donor:
                 method = filed_conflicts.DONOR_PENDING
                 warnings.append(filed_conflicts.CHECK_DONOR)
+
+    # Keep the grantor's usable identifier when the indexes supply no concrete
+    # contradictory identity. A weaker inferred candidate may never replace it.
+    as_filed = (reported_ein and reported_ein != valid_ein(row["grantor_ein"])
+                and not filed_reason and not source_reason and not comparison
+                and method != filed_conflicts.HOLD and (cand is None or cand.ein != reported_ein))
+    if as_filed:
+        cand = None
+
+    # A blank or malformed filed EIN can still produce the donor itself
+    # through name/address matching. Never promote a runner-up by elimination.
+    if cand and cand.ein and cand.ein == digits9(row["grantor_ein"]):
+        cand = None
+        method = "self_link"
+        warnings.append("inferred_self_link")
 
     if cand is None:
         method = filed_reason or source_reason or method or "none"
@@ -660,6 +689,13 @@ def resolve_one(row: sqlite3.Row, idx: OrgIndex, enable_fuzzy: bool, fuzzy_thres
         candidate_count = candidate_count or len(idx.by_name.get(name_norm, [])) if name_norm else 0
 
     resolved_ein, resolved_name, resolved_city, resolved_state, resolved_zip, resolved_filing_id = candidate_to_fields(cand)
+    if as_filed:
+        resolved_ein = reported_ein
+        # Leave independently resolved profile fields empty. The raw name,
+        # address, and the EIN supplied on the grant remain separately visible.
+        status = "as_filed"
+        if method != filed_conflicts.DONOR_PENDING:
+            method = "grantor_reported_ein"
     cash = row["cash_grant_amt"]
     noncash = row["non_cash_assistance_amt"]
     total = float(cash or 0) + float(noncash or 0)

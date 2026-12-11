@@ -27,6 +27,35 @@ def test_complete_filed_label(name,expected):
     assert labels.reason(name) == expected
 
 
+@pytest.mark.parametrize("name", [
+    "NAMESCHEDULE ATTACHED", "SEE 642(c) ELECTION STATEMENT", "STATEMENT 30A",
+    "STATEMENT 29A", "STATEMENT 28", "ATTACHMENT 21", "Name see attached schedule #1",
+    "See 642(c) Statement", "See 642c Election Statement", "See 642(c) Supplemental Statement",
+    "NAMES SCHEDULE ATTACHED", "Statement No. 1", "See E-File Attachment",
+    "SEE EFILE ATTACHMENT", "SEE ELECTRONIC ATTACHMENT", "Electronically presented",
+    "Attachment filed electronically", "See supplemental statement", "See Exhibit 3000",
+    "See Addendum", "See addendum for add'l information", "ADDENDUM A", "Addendum attached",
+])
+def test_complete_document_label_in_both_core_and_review(name):
+    from grant_review_intake import group_label
+    assert labels.reason(name) == labels.ATTACHMENT
+    assert labels.reason(name, since=labels.PREVIOUS_POLICY) == labels.ATTACHMENT
+    assert group_label(name) == "attachment"
+
+
+@pytest.mark.parametrize("name", [
+    "EXHIBIT 3000", "Attached", "ATTACHED TRACK CLUB", "Attachment and Trauma Network",
+    "Statement Arts Inc", "ELECTRONIC FRONTIER FOUNDATION", "ADDENDUM185 ORG",
+    "BOISE STATE UNIVERSITY - SEE ADDENDUM FOR ADD'L INFORMATION",
+    "Name Schedule Attached Foundation", "Statement 28 Boise State University",
+    "See E-file Attachment - Hope Foundation", "ECO-ADDENDUM", "40 SCHOOLS", "1000 CHURCHES",
+])
+def test_real_payee_survives_document_detection(name):
+    from grant_review_intake import group_label
+    assert not labels.reason(name)
+    assert not group_label(name)
+
+
 def test_named_attachment_only_applies_to_the_donor_it_describes():
     name = "See attached information for Feinstein Foundation"
     assert labels.reason(name,"Feinstein Foundation Inc") == labels.ATTACHMENT
@@ -41,12 +70,13 @@ def test_named_attachment_only_applies_to_the_donor_it_describes():
         assert pairs[1] == labels.ATTACHMENT and pairs[2] != labels.ATTACHMENT
 
 
-def test_existing_applied_and_first_pass_rows_display_only_source_supported_eins(monkeypatch):
+@pytest.mark.parametrize("label", ["See Attached", "Statement 30A"])
+def test_existing_applied_and_first_pass_rows_display_only_source_supported_eins(monkeypatch, label):
     from grant_recipient_source_reviews import TABLE
     other = "362167757"
     with closing(build_fixture_db()) as c:
         c.row_factory = sqlite3.Row
-        c.execute("UPDATE grant_recipient_resolved SET recipient_reported_name='See Attached', recipient_reported_ein='',resolved_ein=? WHERE grant_id=1",(other,))
+        c.execute("UPDATE grant_recipient_resolved SET recipient_reported_name=?, recipient_reported_ein='',resolved_ein=? WHERE grant_id=1",(label,other))
         c.execute("UPDATE grant_recipient_resolved SET recipient_reported_name='Various Needy Patients',recipient_reported_ein='',resolved_ein=? WHERE grant_id=2",(other,))
         original = [tuple(r) for r in c.execute(f"SELECT * FROM {ai.APPLIED_TABLE} ORDER BY grant_id")]
         c.execute(f"DROP VIEW {ai.FINAL_VIEW}")

@@ -6,6 +6,7 @@ import time
 from pathlib import Path
 
 import grant_evidence_keys as keys
+import grant_reported_ein
 from release_bundle import require, utc
 
 SCHEMA = """
@@ -146,7 +147,7 @@ def build(db, root, reserve):
 
     require(checkpoint(db, "payments")[1], "Payments incomplete")
     db.executescript(SCHEMA)
-    version(db, "index", modules_hash(keys, sys.modules[__name__]))
+    version(db, "index", modules_hash(keys, grant_reported_ein, sys.modules[__name__]))
     register(db)
     last = checkpoint(db, "payments")[0]
     bounds = db.execute("SELECT coalesce(max(rowid),0) FROM source.returns").fetchone()[0]

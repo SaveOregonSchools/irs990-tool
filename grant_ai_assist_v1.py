@@ -77,6 +77,10 @@ Deterministic candidate-rule passes:
   candidate. apply-decisions now defaults to no additional minimum-confidence
   filter. Use query-module audit fields to identify and spot-check AI-adjudicated
   matches later.
+- The current importer supersedes the v1.28 policy for new AI selections.
+  Require an explicit candidate, confidence and identity corroboration, and
+  honor review flags and filing evidence. Preserve legacy decisions when
+  their original evidence and acceptance state still pass migration checks.
 
 
 This script is intended to run AFTER resolve_grant_recipients_v2_1_fast.py has
@@ -85,10 +89,10 @@ script is grant_recipient_resolved_plus_ai_v1.
 
 Design principle
 ----------------
-Ollama is an adjudicator, not a database search engine. Database/Python logic
+Both AI providers adjudicate supplied evidence. Database/Python logic
 creates candidates first. The model may choose only among candidates it was
 given, or return NO_MATCH / AMBIGUOUS / HUMAN_REVIEW. Most high-confidence work
-should be handled by deterministic rules before any local model call.
+should be handled by deterministic rules before either provider runs.
 
 Expected project layout
 -----------------------
@@ -154,6 +158,7 @@ import json
 import math
 import os
 import re
+from contextlib import closing
 import sqlite3
 import sys
 import time
@@ -172,6 +177,7 @@ from grant_ai_batch_worker import packet_input_sha256
 import grant_review_evidence as review_evidence
 import grant_recipient_source_reviews as filed_reviews
 import grant_filed_payees
+from grant_reported_ein import PLACEHOLDER_EINS, reported_ein_validity_reason, valid_ein as usable_reported_ein
 import grant_identity_conflicts as filed_identity
 import grant_nonspecific_recipients as nonspecific
 from grant_filer_names import org_input_sql
@@ -448,42 +454,7 @@ def digits9(value: Optional[str]) -> str:
     return d if len(d) == 9 else ""
 
 
-# Values commonly seen in filings as placeholders, not usable EINs.  The exact
-# 9-digit shape alone is not enough: 000000000 and 999999999 should never be
-# kept as a recipient EIN merely because they have nine digits.
-PLACEHOLDER_EINS = {
-    "000000000", "111111111", "222222222", "333333333", "444444444",
-    "555555555", "666666666", "777777777", "888888888", "999999999",
-    "123456789", "987654321",
-}
 
-
-def reported_ein_validity_reason(value: Optional[str]) -> str:
-    """Return 'ok' or a reason explaining why a reported EIN is unusable.
-
-    This is intentionally stricter than digits9(). It is used only for source
-    filing recipient EIN triage, where accepting placeholder values would create
-    false matches and wasted AI adjudication.
-    """
-    d = raw_digits(value)
-    if not d:
-        return "reported_ein_blank"
-    if len(d) != 9:
-        return f"reported_ein_invalid_length_{len(d)}"
-    if d in PLACEHOLDER_EINS:
-        return "reported_ein_placeholder_value"
-    if len(set(d)) == 1:
-        return "reported_ein_repeated_digit_placeholder"
-    # The first two digits are the EIN prefix.  A 00 prefix is not assigned and
-    # is almost always a placeholder/data-entry artifact.
-    if d[:2] == "00":
-        return "reported_ein_invalid_00_prefix"
-    return "ok"
-
-
-def usable_reported_ein(value: Optional[str]) -> str:
-    """Return a trusted 9-digit reported EIN, or '' if malformed/placeholder."""
-    return digits9(value) if reported_ein_validity_reason(value) == "ok" else ""
 
 
 def zip5(value: Optional[str]) -> str:
@@ -1272,10 +1243,22 @@ def target_where_for_signatures(args: argparse.Namespace) -> Tuple[str, List[Any
     return "WHERE " + " AND ".join(clauses), params
 
 
-def iter_signature_source_rows(conn: sqlite3.Connection, args: argparse.Namespace) -> Iterator[sqlite3.Row]:
+def iter_signature_source_rows(conn: sqlite3.Connection, args: argparse.Namespace, *, skip_existing=False,
+                               pending=None, repair=False) -> Iterator[sqlite3.Row]:
     if not table_exists(conn, RESOLVED_TABLE):
         raise RuntimeError(f"Missing {RESOLVED_TABLE}. Run resolve_grant_recipients_v2.py first.")
     where, params = target_where_for_signatures(args)
+    if "recipient_person_nm" in _table_columns(conn, "main.grants"):
+        # A person-name entry with a reported EIN may have bypassed the first-pass
+        # held status. Never attach that payment to a blank-name AI group.
+        where += " AND NOT " + grant_filed_payees.person_only_sql("g")
+    source = f"{RESOLVED_TABLE} rr"
+    if pending and repair:
+        source = f"{pending} p CROSS JOIN {source} ON rr.grant_id=p.grant_id"
+    elif pending:
+        where += f" AND NOT EXISTS (SELECT 1 FROM {pending} p WHERE p.grant_id=rr.grant_id)"
+    if skip_existing:
+        where += f" AND NOT EXISTS (SELECT 1 FROM {SIG_GRANT_TABLE} m WHERE m.grant_id=rr.grant_id)"
     limit = ""
     if args.limit:
         limit = f"LIMIT {int(args.limit)}"
@@ -1288,7 +1271,7 @@ def iter_signature_source_rows(conn: sqlite3.Connection, args: argparse.Namespac
       COALESCE(g.us_address_line1_txt, g.foreign_address_line1_txt) AS recipient_street,
       CASE WHEN g.us_state_abbreviation_cd IS NOT NULL AND TRIM(g.us_state_abbreviation_cd) <> '' THEN 'US'
            ELSE COALESCE(g.foreign_country_cd, '') END AS recipient_country
-    FROM {RESOLVED_TABLE} rr
+    FROM {source}
     LEFT JOIN grants g ON g.id = rr.grant_id
     {where}
     ORDER BY rr.grant_id
@@ -1382,14 +1365,31 @@ def insert_signature_batch(conn: sqlite3.Connection, sigs: Sequence[SigAgg], map
 
 
 def cmd_build_signatures(args: argparse.Namespace) -> None:
-    conn = connect(args.db, readonly=False, exclusive=True)
+    with closing(connect(args.db, readonly=False, exclusive=True)) as conn:
+        _build_signatures(conn, args)
+
+
+def _build_signatures(conn, args):
+    from itertools import chain
+    from grant_person_groups import rebuild
+    pending = rebuild(conn, _split_qualified_name(SIG_TABLE)[0] or "main")
+    has_repair = conn.execute(f"SELECT 1 FROM {pending} LIMIT 1").fetchone()
     create_signature_schema(conn, full_refresh=args.full_refresh, create_indexes=not args.full_refresh)
     sigs: Dict[str, SigAgg] = {}
     mappings: List[Tuple[str, int]] = []
     processed = 0
     started = time.time()
-    for r in iter_signature_source_rows(conn, args):
-        reported_ein = digits9(r["recipient_reported_ein"])
+    streams = [iter_signature_source_rows(conn, args, skip_existing=not args.full_refresh,
+                                          pending=pending if has_repair else None)]
+    if has_repair:
+        # Changed legacy groups can have older members outside this run's ID or dollar scope.
+        repair_args = argparse.Namespace(**vars(args))
+        for option in ("min_grant_id", "max_grant_id", "min_total_amount", "state", "limit"):
+            setattr(repair_args, option, None)
+        streams.append(iter_signature_source_rows(conn, repair_args, pending=pending, repair=True,
+                                                 skip_existing=not args.full_refresh))
+    for r in chain.from_iterable(streams):
+        reported_ein = usable_reported_ein(r["recipient_reported_ein"])
         recipient_name = clean_text(r["recipient_reported_name"])
         name_norm = normalize_name(recipient_name)
         street = clean_text(r["recipient_street"])
@@ -1448,6 +1448,9 @@ def cmd_build_signatures(args: argparse.Namespace) -> None:
     if args.full_refresh:
         print("Bulk signature build complete; creating signature indexes after load...", flush=True)
         create_signature_indexes(conn)
+    if has_repair:
+        conn.execute(f"DELETE FROM {pending}")
+        conn.commit()
     elapsed = max(1.0, time.time() - started)
     sig_count = conn.execute(f"SELECT COUNT(*) FROM {SIG_TABLE}").fetchone()[0]
     map_count = conn.execute(f"SELECT COUNT(*) FROM {SIG_GRANT_TABLE}").fetchone()[0]
@@ -1937,7 +1940,7 @@ def get_candidate_identity_rows(
       - `broad` mode can also use FTS, but only as a later fallback.
     """
     rows: Dict[int, sqlite3.Row] = {}
-    reported_ein = digits9(sig["reported_ein"])
+    reported_ein = usable_reported_ein(sig["reported_ein"])
     name_norm = clean_text(sig["recipient_name_norm"])
     street_norm = clean_text(sig["street_norm"])
     city = clean_text(sig["city"])
@@ -2084,7 +2087,7 @@ class CandidateChoice:
 
 
 def score_identity(sig: sqlite3.Row, row: sqlite3.Row) -> CandidateChoice:
-    reported_ein = digits9(sig["reported_ein"])
+    reported_ein = usable_reported_ein(sig["reported_ein"])
     name_norm = clean_text(sig["recipient_name_norm"])
     street_norm = clean_text(sig["street_norm"])
     city = clean_text(sig["city"])
@@ -2169,6 +2172,8 @@ def score_identity(sig: sqlite3.Row, row: sqlite3.Row) -> CandidateChoice:
 
 
 def best_candidates_by_ein(sig: sqlite3.Row, identity_rows: Sequence[sqlite3.Row], max_candidates: int, min_score: float) -> List[CandidateChoice]:
+    if max_candidates < 1:
+        raise ValueError("Candidate limit must be positive.")
     best: Dict[str, CandidateChoice] = {}
     for row in identity_rows:
         c = score_identity(sig, row)
@@ -2180,7 +2185,15 @@ def best_candidates_by_ein(sig: sqlite3.Row, identity_rows: Sequence[sqlite3.Row
         old = best.get(c.ein)
         if old is None or (c.candidate_score, -c.source_rank) > (old.candidate_score, -old.source_rank):
             best[c.ein] = c
-    return sorted(best.values(), key=lambda c: (c.candidate_score, c.name_score, c.address_score), reverse=True)[:max_candidates]
+    ranked = sorted(best.values(), key=lambda c: (c.candidate_score, c.name_score, c.address_score), reverse=True)
+    kept = ranked[:max_candidates]
+    # Reserve the last slot only when needed. Never inflate scores, re-rank
+    # an existing ballot, or invent an org_identity row for an unknown EIN.
+    if kept and len(kept) < len(ranked):
+        filed = best.get(usable_reported_ein(sig["reported_ein"]))
+        if filed and filed not in kept:
+            kept[-1] = filed
+    return kept
 
 
 def insert_candidate_rows(
@@ -2463,7 +2476,7 @@ def cmd_generate_candidates(args: argparse.Namespace) -> None:
         if previous is None:
             jobs = ((sig, None) for sig in signatures)
         else:
-            jobs = reuse.reuse_candidates(conn, previous, changes, signatures, mode)
+            jobs = reuse.reuse_candidates(conn, previous, changes, signatures, mode, limit=args.max_candidates)
         for sig, cand_count in jobs:
             if cand_count is None:
                 identity_rows = get_candidate_identity_rows(
@@ -2699,6 +2712,10 @@ def changed_adjudication_evidence_sql():
 def iter_signatures_for_adjudication(conn: sqlite3.Connection, args: argparse.Namespace, *, prioritize: bool = True) -> Iterator[sqlite3.Row]:
     clauses = [f"EXISTS (SELECT 1 FROM {CAND_TABLE} c WHERE c.signature_hash = s.signature_hash)"]
     params: List[Any] = []
+    if "recipient_person_nm" in _table_columns(conn, "main.grants"):
+        clauses.append(f"""NOT EXISTS (SELECT 1 FROM {SIG_GRANT_TABLE} m
+            CROSS JOIN main.grants person_payee ON person_payee.id=m.grant_id
+            WHERE m.signature_hash=s.signature_hash AND {grant_filed_payees.person_only_sql('person_payee')})""")
     if not args.regenerate:
         clauses.append(f"NOT EXISTS (SELECT 1 FROM {DECISION_TABLE} d WHERE d.signature_hash = s.signature_hash)")
     if filed_reviews.exists(conn):
@@ -2745,10 +2762,23 @@ def iter_signatures_for_adjudication(conn: sqlite3.Connection, args: argparse.Na
 
 
 def candidates_for_signature(conn: sqlite3.Connection, signature_hash: str, max_candidates: int) -> List[sqlite3.Row]:
-    return list(conn.execute(
+    if max_candidates < 1:
+        raise ValueError("Candidate limit must be positive.")
+    rows = list(conn.execute(
         f"SELECT * FROM {CAND_TABLE} WHERE signature_hash=? ORDER BY candidate_rank LIMIT ?",
         (signature_hash, max_candidates),
     ))
+    # An export may have a smaller limit than the generator. Keep the recorded
+    # candidate ID even when it is outside the first N rows.
+    if (rows and len(rows) == max_candidates and "reported_ein_match" in rows[0].keys()
+            and not any(r["reported_ein_match"] for r in rows)):
+        filed = conn.execute(
+            f"SELECT * FROM {CAND_TABLE} WHERE signature_hash=? AND reported_ein_match=1 "
+            "ORDER BY candidate_rank LIMIT 1", (signature_hash,),
+        ).fetchone()
+        if filed and usable_reported_ein(filed["ein"]):
+            rows[-1] = filed
+    return rows
 
 
 def build_ai_input(sig: sqlite3.Row, candidates: Sequence[sqlite3.Row]) -> Dict[str, Any]:
@@ -2770,7 +2800,7 @@ def build_ai_input(sig: sqlite3.Row, candidates: Sequence[sqlite3.Row]) -> Dict[
             "state_match": bool(c["state_match"]),
             "exact_name": bool(c["exact_name"]),
             "exact_address": bool(c["exact_address"]),
-            "reported_ein_match": bool(c["reported_ein_match"]),
+            "reported_ein_match": bool(c["reported_ein_match"] and usable_reported_ein(sig["reported_ein"]) == c["ein"]),
             "candidate_score": c["candidate_score"],
             "candidate_reason": clean_text(c["candidate_reason"]),
         })
@@ -2792,7 +2822,7 @@ def build_ai_input(sig: sqlite3.Row, candidates: Sequence[sqlite3.Row]) -> Dict[
         ],
         "grant_recipient_signature": {
             "signature_hash": sig["signature_hash"],
-            "reported_ein": clean_text(sig["reported_ein"]),
+            "reported_ein": usable_reported_ein(sig["reported_ein"]),
             "name": clean_text(sig["recipient_name"]),
             "name_norm": clean_text(sig["recipient_name_norm"]),
             "street": clean_text(sig["street"]),
@@ -3074,6 +3104,41 @@ def needs_filed_identity_evidence(row):
     return "filed_identity_conflict" in clean_text(flags).lower().split(";")
 
 
+def filed_site_rivals(conn, table, reported, name, street, city, state, zipcode):
+    """Look up distinct legal or trade names at the full payment street and locality."""
+    if not (conn is not None and name and street and (zipcode or (city and state))):
+        return []
+    if table not in (ORG_IDENTITY_TABLE, "org_identity"):
+        raise ValueError("Unexpected identity table")
+    where, values = ("zip5=?", (zipcode,)) if zipcode else ("city=? AND state=?", (city, state))
+    site = f"""name_norm=? AND street_norm=? AND {where}
+        AND source IN ('bmf_name','bmf_sort_name','returns_org_name','returns_dba_name')"""
+    args = (name, street, *values)
+    if conn.execute(f"SELECT 1 FROM {table} WHERE {site} AND ein=? LIMIT 1", (*args, reported)).fetchone():
+        return []
+    # A shared national office can have hundreds of branch EINs. Preserve a
+    # bounded list of review leads. The presence of any lead triggers review.
+    leads = []
+    for row in conn.execute(f"SELECT DISTINCT ein FROM {table} WHERE {site} ORDER BY ein", args):
+        if usable_reported_ein(row[0]):
+            leads.append(row[0])
+            if len(leads) == 12:
+                break
+    return leads
+
+
+def _as_filed_signature(sig):
+    statuses = sig["first_pass_statuses_json"] if "first_pass_statuses_json" in sig.keys() else "{}"
+    return _json_counter_has_any(statuses, ["as_filed"])
+
+
+def _as_filed_rivals(conn, sig, reported):
+    if conn is None or not _as_filed_signature(sig) or not table_exists(conn, ORG_IDENTITY_TABLE):
+        return []
+    return filed_site_rivals(conn, ORG_IDENTITY_TABLE, reported, sig["recipient_name_norm"],
+                            sig["street_norm"], sig["city"], sig["state"], sig["zip5"])
+
+
 def reported_ein_shortcut_decision_row(
     conn: sqlite3.Connection,
     sig: sqlite3.Row,
@@ -3082,6 +3147,7 @@ def reported_ein_shortcut_decision_row(
     min_name_score: float = 0.35,
     allow_contradictions: bool = False,
     model_label: str = "rule:reported_ein_identity_lookup",
+    registry_checked: bool = False,
 ) -> Tuple[Optional[Tuple[Any, ...]], str]:
     """Return a DECISION_TABLE row when reported EIN can be resolved without Ollama.
 
@@ -3097,6 +3163,8 @@ def reported_ein_shortcut_decision_row(
     reported_ein = usable_reported_ein(reported_ein_raw)
     if not reported_ein:
         return None, validity
+    if not registry_checked and _as_filed_rivals(conn, sig, reported_ein):
+        return None, "reported_ein_conflict_review"
     identity = best_identity_for_ein(conn, reported_ein)
     if identity is None:
         return None, "reported_ein_not_in_org_identity"
@@ -3471,9 +3539,34 @@ def reported_ein_triage_decision_row(
             extra_input={"shortcut_reason": reported_validity, "reported_ein_raw": reported_raw},
         ), reported_validity + ("_no_match_no_ai" if decision == "NO_MATCH" else "_human_review_no_ai")
 
-    has_contradiction = signature_has_reported_ein_contradiction(sig)
+    has_contradiction = signature_has_reported_ein_contradiction(sig) or needs_filed_identity_evidence(sig)
     if has_contradiction and not allow_contradictions:
+        # A source-only identifier cannot be a selectable org_identity row.
+        # Keep both sides of the conflict in local review, even with no hits.
+        if matching_candidate_for_ein(candidates, reported_ein) is None:
+            return reported_ein_rule_decision_row(
+                sig, candidates, decision="HUMAN_REVIEW", selected_ein=reported_ein,
+                selected_name=recip_name, confidence=0, confidence_label="none",
+                reason_codes=["reported_ein_conflict", "missing_filed_candidate"],
+                explanation="The filed EIN is missing from the ranked identities. Review the original and alternatives together.",
+                needs_human_review=True, auto_accept=False, model_label="rule:reported_ein_no_ai_review",
+                extra_input={"review_candidates": [
+                    {"ein": reported_ein, "source": "as_filed"},
+                    *({"ein": c["ein"], "source": c["source"]} for c in candidates),
+                ]},
+            ), "reported_ein_conflict_review"
         return None, "reported_ein_contradiction_flagged"
+
+    rivals = _as_filed_rivals(conn, sig, reported_ein)
+    if rivals:
+        return reported_ein_rule_decision_row(
+            sig, candidates, decision="HUMAN_REVIEW", selected_ein="", selected_name="", confidence=0,
+            confidence_label="none", reason_codes=["reported_ein_conflict", "competing_name_and_site"],
+            explanation="A different EIN has the filed recipient name and full payment site in the identity index.",
+            needs_human_review=True, auto_accept=False, model_label="rule:reported_ein_no_ai_review",
+            extra_input={"review_candidates": [{"ein": reported_ein, "source": "as_filed"},
+                *({"ein": e, "source": "name_and_site"} for e in rivals)]},
+        ), "reported_ein_conflict_review"
 
     # First use the already-tested org_identity shortcut when possible.
     shortcut_row, shortcut_reason = reported_ein_shortcut_decision_row(
@@ -3482,10 +3575,21 @@ def reported_ein_triage_decision_row(
         candidates,
         min_name_score=min_name_score,
         allow_contradictions=allow_contradictions,
+        registry_checked=True,
     )
     if shortcut_row is not None:
         return shortcut_row, shortcut_reason
 
+    if _as_filed_signature(sig) and not has_contradiction and unverified_action == "keep" and unsafe_action == "human_review":
+        return reported_ein_rule_decision_row(
+            sig, candidates, decision="KEEP_REPORTED_EIN", selected_ein=reported_ein,
+            selected_name=recip_name, confidence=unverified_confidence,
+            confidence_label="high" if unverified_confidence >= 0.92 else "medium",
+            reason_codes=["reported_ein_valid", "as_filed", "reported_ein_from_filing_unverified"],
+            explanation="The grantmaker reported this EIN and no specific competing identity was found.",
+            needs_human_review=False, auto_accept=True, model_label="rule:reported_ein_from_filing_unverified",
+            extra_input={"shortcut_reason": shortcut_reason},
+        ), "reported_ein_kept_as_filed"
     identity = best_identity_for_ein(conn, reported_ein)
 
     # If org_identity knows the EIN but the filing recipient name strongly disagrees,
@@ -3708,7 +3812,45 @@ def create_best_identity_name_temp(conn: sqlite3.Connection) -> int:
     row = conn.execute("SELECT COUNT(*) AS n FROM tmp_best_identity_name").fetchone()
     return int(row["n"] if row else 0)
 
-def validate_ai_output(output: Dict[str, Any], candidates: Sequence[sqlite3.Row], sig: sqlite3.Row, auto_accept_threshold: float) -> Dict[str, Any]:
+def new_selection_hold(output, selected, candidates, sig, confidence, threshold):
+    """Gate fresh AI selections only. The independent evidence and history paths stay intact."""
+    # For a shared signature, apply the guard per payment below. A single
+    # grant has no other legitimate member that could use the same decision.
+    if (_record_value(sig, "grant_count") == 1
+            and digits9(_record_value(sig, "sample_grantor_ein")) == selected["ein"]):
+        return "self_link"
+    if output.get("needs_human_review") is not False:
+        return "review_requested"
+    if not math.isfinite(threshold) or not 0 <= threshold <= 1:
+        raise ValueError("Auto-accept threshold must be between 0 and 1")
+    if confidence < max(0.90, threshold) or output.get("confidence_label") in ("low", "none"):
+        return "low_confidence"
+    # A chapter or affiliate may use the parent institution's name and address.
+    # A BMF sort name by itself does not establish the legal payee.
+    if _record_value(selected, "source") == "bmf_sort_name":
+        return "bmf_sort_name_requires_review"
+    reported = usable_reported_ein(_record_value(sig, "reported_ein"))
+    flags = clean_text(_record_value(sig, "first_pass_warning_flags"))
+    if (reported and (reported != selected["ein"] or signature_has_reported_ein_contradiction(sig))) or any(
+        flag in flags for flag in ("filed_identity_conflict", "filed_recipient_ein_hold", "reported_ein_name_disagrees",
+                                   "reported_ein_and_name_match_different_known_eins")
+    ):
+        return "conflicting_filing_evidence"
+
+    def corroborated(row):
+        name = float(_record_value(row, "name_score") or 0)
+        return (name >= 0.90 and bool(_record_value(row, "zip_match"))
+                and (bool(_record_value(row, "exact_address")) or (reported and reported == row["ein"])))
+
+    if not corroborated(selected):
+        return "insufficient_independent_evidence"
+    if any(c["ein"] != selected["ein"] and corroborated(c) for c in candidates):
+        return "competing_supported_eins"
+    return ""
+
+
+def validate_ai_output(output: Dict[str, Any], candidates: Sequence[sqlite3.Row], sig: sqlite3.Row,
+                       auto_accept_threshold: float, *, historical=False, deterministic=False) -> Dict[str, Any]:
     candidate_by_id = {clean_text(c["candidate_id"]): c for c in candidates}
     decision = clean_text(output.get("decision"))
     candidate_id = clean_text(output.get("candidate_id"))
@@ -3728,19 +3870,16 @@ def validate_ai_output(output: Dict[str, Any], candidates: Sequence[sqlite3.Row]
     if 1 < confidence_f <= 100:
         confidence_f = confidence_f / 100.0
 
-    if confidence_f < 0 or confidence_f > 1:
+    if not math.isfinite(confidence_f) or isinstance(confidence, bool) or confidence_f < 0 or confidence_f > 1:
         errors.append("confidence_out_of_range")
+        confidence_f = 0.0
 
     if decision not in {"SELECT_CANDIDATE", "KEEP_REPORTED_EIN", "NO_MATCH", "AMBIGUOUS", "HUMAN_REVIEW"}:
         errors.append("invalid_decision")
 
     if decision == "SELECT_CANDIDATE":
-        # If the model clearly says SELECT_CANDIDATE but omits candidate_id,
-        # recover only when unambiguous: exactly one provided candidate is
-        # mentioned by ID in the explanation/output, or there is only one
-        # candidate in the list. This keeps safety while avoiding needless
-        # invalidation for small schema slips.
-        if candidate_id not in candidate_by_id:
+        # Reproduce the legacy parse only when verifying an already recorded review.
+        if historical and candidate_id not in candidate_by_id:
             haystack = " ".join([
                 clean_text(output.get("candidate_id")),
                 clean_text(output.get("explanation")),
@@ -3757,7 +3896,7 @@ def validate_ai_output(output: Dict[str, Any], candidates: Sequence[sqlite3.Row]
             elif len(candidate_by_id) == 1 and not candidate_id:
                 candidate_id = next(iter(candidate_by_id))
 
-        if candidate_id not in candidate_by_id:
+        if not candidate_id or candidate_id not in candidate_by_id:
             errors.append("candidate_id_not_in_candidate_list")
         else:
             selected = candidate_by_id[candidate_id]
@@ -3772,6 +3911,8 @@ def validate_ai_output(output: Dict[str, Any], candidates: Sequence[sqlite3.Row]
                 break
         if not reported_ein:
             errors.append("keep_reported_ein_but_invalid_reported_ein:" + reported_ein_validity_reason(reported_raw))
+        elif selected is None and not (historical or deterministic):
+            errors.append("reported_ein_not_in_candidate_list")
     else:
         candidate_id = ""
 
@@ -3787,19 +3928,14 @@ def validate_ai_output(output: Dict[str, Any], candidates: Sequence[sqlite3.Row]
             errors.append("selected_grantor_for_placeholder_recipient")
 
     validation_status = "ok" if not errors else "invalid"
-    needs_review = bool(output.get("needs_human_review", True))
+    hold = ""
     auto_accept = 0
     if validation_status == "ok" and selected is not None and decision in {"SELECT_CANDIDATE", "KEEP_REPORTED_EIN"}:
-        # v1.28: user-selected policy change.
-        #
-        # A valid AI SELECT_CANDIDATE decision now means: apply the selected
-        # candidate. We still require the candidate_id to exist in the supplied
-        # candidate list and retain the placeholder/grantor safety guardrail
-        # above, but we no longer require an additional deterministic strong
-        # signal before setting auto_accept=1. Query-module audit columns should
-        # be used downstream to identify AI-adjudicated matches for spot checks.
-        auto_accept = 1
+        if not historical and not deterministic:
+            hold = new_selection_hold(output, selected, candidates, sig, confidence_f, auto_accept_threshold)
+        auto_accept = int(not hold)
     return {
+        "review_hold": hold,
         "validation_status": validation_status,
         "validation_error": ";".join(errors),
         "selected_candidate_id": candidate_id,
@@ -3826,6 +3962,11 @@ def decision_row_tuple(sig_hash: str, input_obj: Dict[str, Any], candidates: Seq
     top_p = getattr(args, "top_p", None)
     if top_p is not None:
         model_options["top_p"] = top_p
+    if getattr(args, "provider", None):
+        model_options["provider"] = args.provider
+        model_options.update(getattr(args, "provider_options", {}))
+    if validation.get("review_hold"):
+        model_options["review_hold"] = validation["review_hold"]
     return (
         sig_hash,
         clean_text(output.get("decision")),
@@ -3836,7 +3977,7 @@ def decision_row_tuple(sig_hash: str, input_obj: Dict[str, Any], candidates: Seq
         clean_text(output.get("confidence_label")),
         json.dumps(output.get("reason_codes") or [], ensure_ascii=False, sort_keys=True),
         clean_text(output.get("explanation")),
-        1 if output.get("needs_human_review", True) else 0,
+        1 if output.get("needs_human_review", True) or validation.get("review_hold") else 0,
         validation["auto_accept"],
         validation["validation_status"],
         validation["validation_error"],
@@ -3884,6 +4025,7 @@ def cmd_adjudicate(args: argparse.Namespace) -> None:
     if not table_exists(conn, CAND_TABLE):
         raise RuntimeError(f"Missing {CAND_TABLE}. Run generate-candidates first.")
     create_decision_schema(conn, full_refresh=args.full_refresh)
+    filed_holds = selection_conflicts(conn)
     out_fh = None
     writer = None
     if args.dry_run:
@@ -4008,6 +4150,7 @@ def cmd_adjudicate(args: argparse.Namespace) -> None:
             else:
                 consecutive_call_failures = 0
             validation = validate_ai_output(output, cands, sig, args.auto_accept_threshold)
+            hold_filed_conflict(validation, sig["signature_hash"], filed_holds)
             if had_call_error:
                 validation["validation_status"] = "ollama_error"
                 validation["validation_error"] = clean_text(output.get("explanation"))[:1000]
@@ -4118,11 +4261,12 @@ def external_output_from_record(record: Dict[str, Any]) -> Tuple[str, Dict[str, 
             "confidence_label": clean_text(record.get("confidence_label")),
             "reason_codes": _reason_codes_from_any(record.get("reason_codes") or record.get("reason_codes_json")),
             "explanation": clean_text(record.get("explanation")),
-            "needs_human_review": _bool_from_any(record.get("needs_human_review"), default=True),
+            "needs_human_review": record.get("needs_human_review"),
         }
     # Normalize reason_codes/needs_human_review even for dict output.
     output["reason_codes"] = _reason_codes_from_any(output.get("reason_codes"))
-    output["needs_human_review"] = _bool_from_any(output.get("needs_human_review"), default=True)
+    review = output.get("needs_human_review")
+    output["needs_human_review"] = not (review is False or clean_text(review).lower() in {"false", "0", "no"})
     if "candidate_id" not in output and "selected_candidate_id" in output:
         output["candidate_id"] = clean_text(output.get("selected_candidate_id"))
     return sig_hash, output
@@ -4189,6 +4333,9 @@ def external_import_row_args(args: argparse.Namespace, manifest: Dict[str, Any])
         source_model = "external"
     return argparse.Namespace(
         model=source_model,
+        provider=settings.get("provider") or ("ollama" if manifest.get("worker") == "grant_ai_batch_worker.py" else ""),
+        provider_options={k: settings[k] for k in ("system_sha256", "schema_sha256", "speed",
+                          "reasoning_effort", "groups_per_request") if k in settings},
         num_ctx=int(settings.get("num_ctx") or 0),
         num_predict=int(settings.get("num_predict") or 0),
         temperature=float(settings.get("temperature") or 0),
@@ -4196,6 +4343,22 @@ def external_import_row_args(args: argparse.Namespace, manifest: Dict[str, Any])
         think=_bool_from_any(settings.get("think"), default=False),
         format_mode=clean_text(settings.get("format_mode")),
     )
+
+
+def decision_provenance(row_args, record):
+    """Keep the CLI request ID with each audit and link it back to the usage ledger."""
+    worker = record.get("worker")
+    worker = worker if isinstance(worker, dict) else {}
+    if row_args.provider != "codex" and worker.get("provider") != "codex":
+        return row_args
+    import grant_codex
+    request_id = worker.get("request_id")
+    if (row_args.provider != "codex" or worker.get("provider") != "codex"
+            or row_args.model != grant_codex.MODEL or not isinstance(request_id, str)
+            or not re.fullmatch(r"[0-9a-f]{32}", request_id)):
+        raise ValueError("Codex decisions require their original model, request ID and worker manifest")
+    options = dict(row_args.provider_options, request_id=request_id)
+    return argparse.Namespace(**{**vars(row_args), "provider_options": options})
 
 
 def export_packet_for_signature(sig: sqlite3.Row, candidates: Sequence[sqlite3.Row], include_schema: bool = False) -> Dict[str, Any]:
@@ -4577,14 +4740,39 @@ def cmd_import_adjudication_decision_dir(args: argparse.Namespace) -> None:
     elapsed = max(1.0, time.time() - started)
     print(f"Directory import complete: processed {processed:,} files in {elapsed:,.1f}s", flush=True)
 
+def selection_conflicts(conn):
+    """Role-specific filing determinations and exclusions take priority over fresh AI."""
+    protected = {}
+    if filed_reviews.exists(conn):
+        for sig, state, disposition, ein in conn.execute(
+            f"SELECT signature_hash,state,disposition,selected_ein FROM main.{filed_reviews.TABLE}"
+        ):
+            protected.setdefault(sig, set()).add(ein if state == "current" and disposition == "confirmed" else None)
+    excluded = set()
+    if review_evidence.exists(conn, review_evidence.EXCLUSIONS):
+        excluded.update((r[0], r[1]) for r in conn.execute(
+            f"SELECT signature_hash,ein FROM main.{review_evidence.EXCLUSIONS}"))
+    return protected, excluded
+
+
+def hold_filed_conflict(validation, sig, conflicts):
+    protected, excluded = conflicts
+    ein = validation["selected_ein"]
+    if ein and ((sig, ein) in excluded or (sig in protected and protected[sig] != {ein})):
+        validation.update(auto_accept=0, review_hold="filed_recipient_conflict")
+
+
 def cmd_import_adjudication_decisions(args: argparse.Namespace) -> None:
     """Import externally adjudicated decisions, validate them, and optionally store them."""
-    conn = connect(args.db, readonly=False)
+    conn = connect(args.db, readonly=args.dry_run)
     if not table_exists(conn, CAND_TABLE):
         raise RuntimeError(f"Missing {CAND_TABLE}. Run generate-candidates first.")
     if not table_exists(conn, SIG_TABLE):
         raise RuntimeError(f"Missing {SIG_TABLE}. Run build-signatures first.")
-    create_decision_schema(conn, full_refresh=False)
+    if not args.dry_run:
+        create_decision_schema(conn, full_refresh=False)
+    has_decisions = table_exists(conn, DECISION_TABLE)
+    filed_holds = selection_conflicts(conn)
 
     in_path = Path(args.in_file)
     if not in_path.exists():
@@ -4605,11 +4793,12 @@ def cmd_import_adjudication_decisions(args: argparse.Namespace) -> None:
             "source_model", "model_options_json",
         ])
 
-    row_args = external_import_row_args(args, manifest)
+    run_args = external_import_row_args(args, manifest)
     processed = inserted = skipped_existing = invalid_missing = 0
     started = time.time()
     try:
         for record in iter_external_decision_records(in_path):
+            row_args = decision_provenance(run_args, record)
             # The evidence check and the decision write share a snapshot. An
             # updater cannot rerank a candidate between validation and insert.
             if not conn.in_transaction:
@@ -4627,12 +4816,12 @@ def cmd_import_adjudication_decisions(args: argparse.Namespace) -> None:
                 if audit_writer:
                     audit_writer.writerow([sig_hash, output.get("decision"), output.get("candidate_id"), "", "", output.get("confidence"), 0, "invalid", "signature_not_found", output.get("needs_human_review"), output.get("explanation"), row_args.model, ""])
                 continue
-            if not args.regenerate and conn.execute(f"SELECT 1 FROM {DECISION_TABLE} WHERE signature_hash=? LIMIT 1", (sig_hash,)).fetchone():
+            if has_decisions and not args.regenerate and conn.execute(f"SELECT 1 FROM {DECISION_TABLE} WHERE signature_hash=? LIMIT 1", (sig_hash,)).fetchone():
                 skipped_existing += 1
                 continue
             cands = candidates_for_signature(conn, sig_hash, args.max_candidates)
             input_obj = build_ai_input(sig, cands)
-            if "input_sha256" in record or getattr(args, "require_input_fingerprint", False):
+            if "input_sha256" in record or getattr(args, "require_input_fingerprint", False) or row_args.provider == "codex":
                 if record.get("input_sha256") != packet_input_sha256(input_obj):
                     invalid_missing += 1
                     reason = "packet_input_changed" if "input_sha256" in record else "missing_packet_fingerprint"
@@ -4641,6 +4830,7 @@ def cmd_import_adjudication_decisions(args: argparse.Namespace) -> None:
                                                "", "", "", 0, "skipped", reason, True, "", row_args.model, ""])
                     continue
             validation = validate_ai_output(output, cands, sig, args.auto_accept_threshold)
+            hold_filed_conflict(validation, sig_hash, filed_holds)
             row = decision_row_tuple(sig_hash, input_obj, cands, output, validation, row_args)
             if audit_writer:
                 audit_writer.writerow([
@@ -5489,16 +5679,24 @@ def _fetch_migration_batch_context(
             list(signature_hashes),
         )
     }
+    # Older review workspaces predate the reported-EIN flag. Reproduce
+    # their original top-N ballots without manufacturing source evidence.
+    filed_clause = " OR reported_ein_match=1" if "reported_ein_match" in _table_columns(conn, CAND_TABLE) else ""
     candidate_rows = conn.execute(
         f"SELECT * FROM ("
         f"  SELECT c.*, ROW_NUMBER() OVER (PARTITION BY signature_hash ORDER BY candidate_rank) AS migration_rank "
         f"  FROM {CAND_TABLE} c WHERE signature_hash IN ({placeholders})"
-        f") WHERE migration_rank <= ? ORDER BY signature_hash, candidate_rank",
+        f") WHERE migration_rank <= ?{filed_clause} ORDER BY signature_hash, candidate_rank",
         [*signature_hashes, max_candidates],
     )
     candidates: Dict[str, List[sqlite3.Row]] = defaultdict(list)
     for row in candidate_rows:
-        candidates[row["signature_hash"]].append(row)
+        ballot = candidates[row["signature_hash"]]
+        if row["migration_rank"] <= max_candidates:
+            ballot.append(row)
+        elif usable_reported_ein(row["ein"]) and not any(c["reported_ein_match"] for c in ballot):
+            # Reconstruct exactly the same capped ballot as candidates_for_signature.
+            ballot[-1] = row
     existing: Dict[str, sqlite3.Row] = {}
     if decision_table_exists:
         existing = {
@@ -5939,7 +6137,7 @@ def cmd_migrate_reviewed_decisions(args: argparse.Namespace) -> None:
                 if signature is not None and output is not None:
                     if clean_text(output.get("decision")) != decision:
                         reasons.append("source_output_decision_mismatch")
-                    validation = validate_ai_output(output, current_candidates, signature, 0.0)
+                    validation = validate_ai_output(output, current_candidates, signature, 0.0, historical=True)
                     if validation["validation_status"] != "ok":
                         reasons.append("current_validation_failed:" + clean_text(validation["validation_error"]))
 
@@ -7898,7 +8096,7 @@ def cmd_candidate_rule_decisions(args: argparse.Namespace) -> None:
             continue
         cands = candidates_for_signature(conn, row["signature_hash"], args.max_candidates)
         output = candidate_rule_output(row, bucket, confidence)
-        validation = validate_ai_output(output, cands, row, args.auto_accept_threshold)
+        validation = validate_ai_output(output, cands, row, args.auto_accept_threshold, deterministic=True)
         if validation["validation_status"] != "ok" or validation["auto_accept"] != 1:
             invalid += 1; skip_counts["validation_not_auto_accept:" + validation.get("validation_error", "")] += 1
             if writer: writer.writerow(candidate_rule_audit_row(row, "validation_skip", bucket, "validation_not_auto_accept", output, validation))
@@ -7954,11 +8152,16 @@ def _create_final_view(conn: sqlite3.Connection) -> None:
     hold_condition = ""
     if "match_status" in _table_columns(conn, RESOLVED_TABLE):
         hold_condition = f" AND rr.match_status IS NOT '{grant_filed_payees.STATUS}'"
+    if "recipient_person_nm" in _table_columns(conn, "main.grants"):
+        hold_condition += f" AND NOT EXISTS (SELECT 1 FROM main.grants person_payee WHERE person_payee.id=aa.grant_id AND {grant_filed_payees.person_only_sql('person_payee')})"
     references = nonspecific.refresh_catalog(conn)
     if references and not filed_reviews.exists(conn):
         filed_reviews.create_schema(conn)
     reviewed = filed_reviews.exists(conn)
-    final = filed_reviews.final_values_sql("rr", "aa", reviewed, references=references)
+    final = filed_reviews.final_values_sql(
+        "rr", "aa", reviewed, references=references,
+        guard_self="grantor_ein" in _table_columns(conn, RESOLVED_TABLE),
+        has_status="match_status" in _table_columns(conn, RESOLVED_TABLE))
     review_join = filed_reviews.review_join("rr") if reviewed else ""
     if references:
         review_join += nonspecific.join("rr")
@@ -8354,6 +8557,14 @@ def remove_superseded_reported_shortcuts(conn: sqlite3.Connection) -> int:
 def _applied_source_sql(min_confidence: Optional[float], *, conn=None) -> Tuple[str, List[Any]]:
     where = "WHERE d.auto_accept=1 AND d.validation_status='ok' AND d.selected_ein IS NOT NULL AND d.selected_ein <> ''"
     columns = _table_columns(conn, RESOLVED_TABLE) if conn is not None else set()
+    if conn is not None and "recipient_person_nm" in _table_columns(conn, "main.grants"):
+        where += f" AND NOT EXISTS (SELECT 1 FROM main.grants person_payee WHERE person_payee.id=sg.grant_id AND {grant_filed_payees.person_only_sql('person_payee')})"
+    # A reviewed signature can span many grantmakers. Reject only this
+    # donor's payment, leaving the decision and every other member intact.
+    if "grantor_ein" in columns:
+        where += f""" AND NOT EXISTS (
+            SELECT 1 FROM main.{RESOLVED_TABLE} donor
+            WHERE donor.grant_id=sg.grant_id AND donor.grantor_ein=d.selected_ein)"""
     if "match_method" in columns:
         blocked = "r.match_method='filed_identity_conflict'"
         if _FILED_CORRECTION_COLUMNS.issubset(columns):
@@ -8453,6 +8664,8 @@ def _install_staged_applied_layer(
 
 
 def reported_grant_signature(example):
+    if example.get("person_group"):
+        return example["person_group"]
     return signature_from_parts(example["reported_ein"], normalize_name(example["name"]),
         normalize_address(example["street"]), example["city"], example["state"], example["zip5"], example["country"])
 
@@ -9243,7 +9456,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--min-total-amount", type=float, default=None)
     p.add_argument("--limit", type=int, default=100)
     p.add_argument("--max-candidates", type=int, default=20)
-    p.add_argument("--auto-accept-threshold", type=float, default=0.0, help="Deprecated for AI SELECT_CANDIDATE in v1.28; valid SELECT_CANDIDATE rows auto-accept regardless of confidence. Kept for compatibility.")
+    p.add_argument("--auto-accept-threshold", type=float, default=0.0, help="Fresh AI minimum confidence (0.90 floor). Human review or missing corroboration blocks acceptance.")
     p.add_argument("--dry-run", action="store_true")
     p.add_argument("--csv-out", default="ai_grant_decisions.csv")
     p.add_argument("--commit-every", type=int, default=50)
@@ -9410,7 +9623,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--dry-run", action="store_true", help="Validate import and write audit CSV, but do not insert decisions")
     p.add_argument("--audit-csv", default="external_decision_import_audit.csv")
     p.add_argument("--max-candidates", type=int, default=20)
-    p.add_argument("--auto-accept-threshold", type=float, default=0.0, help="Deprecated for AI SELECT_CANDIDATE in v1.28; valid SELECT_CANDIDATE rows auto-accept regardless of confidence. Kept for compatibility.")
+    p.add_argument("--auto-accept-threshold", type=float, default=0.0, help="Fresh AI minimum confidence (0.90 floor). Human review or missing corroboration blocks acceptance.")
     p.add_argument("--commit-every", type=int, default=5000)
     p.add_argument("--progress-every", type=int, default=10000)
     p.set_defaults(func=cmd_import_adjudication_decisions)
@@ -9430,7 +9643,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--audit-dir", default="imports/ai_decision_audits", help="Directory for per-file audit CSVs")
     p.add_argument("--audit-csv", default="external_decision_import_audit.csv", help="Fallback audit CSV if --audit-dir is blank")
     p.add_argument("--max-candidates", type=int, default=20)
-    p.add_argument("--auto-accept-threshold", type=float, default=0.0, help="Deprecated for AI SELECT_CANDIDATE in v1.28; valid SELECT_CANDIDATE rows auto-accept regardless of confidence. Kept for compatibility.")
+    p.add_argument("--auto-accept-threshold", type=float, default=0.0, help="Fresh AI minimum confidence (0.90 floor). Human review or missing corroboration blocks acceptance.")
     p.add_argument("--commit-every", type=int, default=5000)
     p.add_argument("--progress-every", type=int, default=10000)
     p.set_defaults(func=cmd_import_adjudication_decision_dir)
@@ -9602,7 +9815,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--include-reported-ein", action="store_true", help="Include signatures with valid reported EINs; default excludes them")
     p.add_argument("--include-contradictions", action="store_true", help="Include strong reported-EIN conflict/possible-bad-EIN cases")
     p.add_argument("--include-nonadjudicable-placeholders", action="store_true")
-    p.add_argument("--auto-accept-threshold", type=float, default=0.0, help="Deprecated for AI SELECT_CANDIDATE in v1.28; valid SELECT_CANDIDATE rows auto-accept regardless of confidence. Kept for compatibility.")
+    p.add_argument("--auto-accept-threshold", type=float, default=0.0, help="Compatibility option. Deterministic rules have their own evidence thresholds.")
     p.add_argument("--dry-run", action="store_true")
     p.add_argument("--csv-out", default="candidate_rule_decisions.csv")
     p.add_argument("--include-skipped", action="store_true")

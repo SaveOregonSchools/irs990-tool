@@ -3,10 +3,10 @@
 import re
 from functools import lru_cache
 
-from grant_ai_assist_v1 import PLACEHOLDER_EINS, US_STATES, USPS_STREET
+from grant_ai_assist_v1 import US_STATES, USPS_STREET
+from grant_reported_ein import valid_ein
 
 WORDS = re.compile(r"[A-Z0-9]+")
-EIN = re.compile(r"[0-9]{9}")
 ZIP = re.compile(r"([0-9]{5})(?:[- ]?[0-9]{4})?")
 SUFFIX = {"INC", "INCORPORATED", "CORPORATION", "CORP"}
 # Do not remove words like foundation, school, friends, fund, or chapter.
@@ -69,16 +69,6 @@ DELIVERY = re.compile(
     r"(?:^|\s)(?:C/O|C O|CARE OF|ATTN|ATTENTION|DBA|D/B/A|FBO|FISCAL (?:AGENT|SPONSOR))(?:\s|:|$)"
 )
 BOX = re.compile(r"^(?:P[. ]*O[. ]*|POST OFFICE )BOX[ #]*", re.I)
-
-
-@lru_cache(maxsize=131072)
-def valid_ein(raw):
-    text = str(raw or "").strip()
-    if re.fullmatch(r"\d\d-\d{7}", text):
-        text = text.replace("-", "")
-    if not EIN.fullmatch(text) or text.startswith("00") or text in PLACEHOLDER_EINS:
-        return ""
-    return text
 
 
 @lru_cache(maxsize=131072)

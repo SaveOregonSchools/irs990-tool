@@ -1,5 +1,6 @@
 """Certify first-pass matches and selectively refresh them in a staged main database."""
 
+from array import array
 from contextlib import closing
 import hashlib
 import json
@@ -112,6 +113,48 @@ def paired_rows(old_conn, new_conn, sql, key, old_digest, new_digest, *, new_sql
             old, new = next(old_rows, None), next(new_rows, None)
 
 
+def policy_upgrades(prior_version):
+    filed = prior_version != nonspecific.POLICY
+    self_links = filed and prior_version != nonspecific.SELF_LINK_POLICY
+    invalid_eins = self_links and prior_version != nonspecific.FILED_EIN_POLICY
+    names = invalid_eins and prior_version != nonspecific.ATTACHMENT_POLICY
+    return filed, self_links, invalid_eins, names
+
+
+def recheck_filed_result(row, *, self_links):
+    if self_links and row["grantor_ein"] and row["grantor_ein"] == row["resolved_ein"]:
+        return True
+    return (bool(row["recipient_reported_ein"]) and row["recipient_reported_ein"] != row["grantor_ein"]
+            and row["match_status"] in {"unresolved", "reported_ein_not_found_name_matched",
+                                        "conflicting_ein_match", "possible_bad_ein_corrected"})
+
+
+def filed_policy_ids(conn, *, self_links):
+    """Stream the same policy candidates used by the certified output-fingerprint pass."""
+    cols = "grant_id,grantor_ein,resolved_ein,recipient_reported_ein,match_status"
+    for row in conn.execute(f"SELECT {cols} FROM main.{resolver.RESOLVED_TABLE} ORDER BY grant_id"):
+        if recheck_filed_result(row, self_links=self_links):
+            yield row["grant_id"]
+
+
+def filed_conflict_ids(conn):
+    """Only revisit formerly unlisted EINs with an exact competing name and site."""
+    for gid, in conn.execute(f"""SELECT grant_id FROM {resolver.RESOLVED_TABLE}
+            WHERE match_status='reported_ein_not_found_name_matched'
+              AND match_method IN ('name_address_zip_exact','name_address_city_state_exact')"""):
+        yield gid
+
+
+def filed_policy_changed(row):
+    raw = row["recipient_ein"]
+    if not raw:
+        return False
+    filed = resolver.valid_ein(raw)
+    if not filed:
+        return bool(resolver.digits9(raw))
+    return filed == resolver.valid_ein(row["grantor_ein"])
+
+
 def grant_hits(changes, row):
     return changes.exact_hit(
         resolver.digits9(row["recipient_ein"]),
@@ -130,6 +173,7 @@ def excluded_pairs(conn):
 
 def enforce_first_pass_exclusions(conn):
     """Archive and withdraw an excluded EIN wherever the first pass supplied it."""
+    from grant_person_groups import person_signature_from_grant
     by_ein = {}
     for key, ein in excluded_pairs(conn):
         by_ein.setdefault(ein, set()).add(key)
@@ -137,10 +181,11 @@ def enforce_first_pass_exclusions(conn):
     for ein, keys in by_ein.items():
         # Read the indexed EIN range before updating it. Only the typically small
         # subset that actually matches an excluded recipient needs to be retained.
-        for row in conn.execute(f"""SELECT r.*, coalesce(g.us_address_line1_txt,g.foreign_address_line1_txt) AS street,
+        for row in conn.execute(f"""SELECT r.*, g.*, coalesce(g.us_address_line1_txt,g.foreign_address_line1_txt) AS street,
                 CASE WHEN trim(coalesce(g.us_state_abbreviation_cd,''))<>'' THEN 'US' ELSE coalesce(g.foreign_country_cd,'') END AS country
                 FROM {resolver.RESOLVED_TABLE} r CROSS JOIN grants g ON g.id=r.grant_id WHERE r.resolved_ein=?""", (ein,)):
-            key = enhanced.signature_from_parts(enhanced.digits9(row["recipient_reported_ein"]),
+            person_key = person_signature_from_grant(row) if "recipient_person_nm" in row.keys() else None
+            key = person_key or enhanced.signature_from_parts(enhanced.digits9(row["recipient_reported_ein"]),
                 enhanced.normalize_name(row["recipient_reported_name"]), enhanced.normalize_address(row["street"]),
                 enhanced.norm_upper(row["recipient_city"]), enhanced.norm_upper(row["recipient_state"]),
                 enhanced.zip5(row["recipient_zip"]), enhanced.norm_upper(row["country"]))
@@ -183,18 +228,31 @@ def _update_locked(conn, prior, args, discoveries=None):
         raise ValueError("Prior release needs a completed --full-refresh --track-updates baseline.")
     checkpoint = prior.execute(f"SELECT * FROM {TABLE} WHERE id=1").fetchone()
     old_policies = (policy(args, legacy_names=True), policy(args, version="nonfuzzy_v2_filed_names"))
-    prior_labels = policy(args, version=nonspecific.PREVIOUS_POLICY)
-    if checkpoint is None or checkpoint["policy"] not in (*old_policies, policy(args, version="nonfuzzy_v3_filed_conflicts"), prior_labels, policy(args)):
+    prior_labels = tuple(policy(args, version=v) for v in nonspecific.LABEL_POLICIES)
+    if checkpoint is None or checkpoint["policy"] not in (*old_policies, policy(args, version="nonfuzzy_v3_filed_conflicts"), *prior_labels, policy(args)):
         raise ValueError("Prior resolution policy or checkpoint differs from this run.")
     transition = checkpoint["policy"] in old_policies
-    upgrade_names = checkpoint["policy"] != policy(args)
-    new_only = checkpoint["policy"] == prior_labels
+    prior_version = json.loads(checkpoint["policy"])[0]
+    upgrade_filed, upgrade_self, upgrade_eins, upgrade_names = policy_upgrades(prior_version)
     if certified_exclusions(checkpoint) != exclusion_fingerprint(prior, include_comparisons=not transition):
         raise ValueError("Prior recipient EIN exclusions or competing identities have changed since certification.")
     old_sql = identities_sql(prior, legacy_names=checkpoint["policy"] == policy(args, legacy_names=True), with_facts=not transition)
     current_sql = identities_sql(conn)
     previous_grants, current_grants = grant_inputs(prior, with_facts=not transition), grant_inputs(conn)
-    output_hash = fingerprint(conn, OUTPUT)
+    # Capture legacy deterministic self-links during the required output
+    # fingerprint. No second pass over all grants or full re-resolution.
+    reopened = set()
+    # Millions of former first-pass holds can retain a grantor-supplied EIN.
+    # Store ordered IDs compactly and merge them during the normal grant scan.
+    filed_ids = array("Q")
+    if upgrade_filed:
+        digest = hashlib.sha256()
+        for row in digest_rows(conn, OUTPUT, digest):
+            if recheck_filed_result(row, self_links=upgrade_self):
+                filed_ids.append(row["grant_id"])
+        output_hash = digest.hexdigest()
+    else:
+        output_hash = fingerprint(conn, OUTPUT)
     if output_hash != checkpoint["resolved"]:
         # A crash can follow the database commit but precede the runner's
         # progress marker. Only accept an independently certified current stage.
@@ -215,7 +273,7 @@ def _update_locked(conn, prior, args, discoveries=None):
         new_values = tuple(new) if new is not None else None
         if transition and old_values is not None:
             old_values += (None, None)
-        lost_alias = upgrade_names and old is not None and nonspecific.reason(old["dba_name"], old["org_name"], new_only=new_only)
+        lost_alias = upgrade_names and old is not None and nonspecific.reason(old["dba_name"], old["org_name"], since=prior_version)
         if old_values == new_values and not lost_alias:
             continue
         # A tax-class or source-certification change is consulted only by the two-EIN conflict rule.
@@ -239,13 +297,14 @@ def _update_locked(conn, prior, args, discoveries=None):
     new_disclosures = disclosures.snapshot(conn)
     changed_donors = {fid for fid in old_disclosures.keys() | new_disclosures.keys()
                       if old_disclosures.get(fid) != new_disclosures.get(fid)}
-    reopened = {gid for gid in prior_payees.keys() | current_payees.keys() if prior_payees.get(gid) != current_payees.get(gid)}
+    reopened.update(gid for gid in prior_payees.keys() | current_payees.keys()
+                    if prior_payees.get(gid) != current_payees.get(gid))
     fact_sensitive = set()
     affected_eins = changes.eins | fact_changes.eins
     if fact_changes.eins:
         # Historical unresolved rows can now acquire dated evidence for their own reported EIN.
         for gid, ein in prior.execute(f"""SELECT grant_id,recipient_reported_ein FROM {resolver.RESOLVED_TABLE}
-                WHERE match_status='unresolved' AND recipient_reported_ein<>''"""):
+                WHERE match_status IN ('unresolved','as_filed') AND recipient_reported_ein<>''"""):
             if ein in fact_changes.eins:
                 reopened.add(gid)
     if (affected_eins or changed_donors) and not transition:
@@ -271,8 +330,10 @@ def _update_locked(conn, prior, args, discoveries=None):
                         for street, city, state, zipcode in places for lookup in (changes, fact_changes))
                 if address_changes[reported]:
                     reopened.add(gid)
+    if upgrade_eins:
+        reopened.update(filed_conflict_ids(prior))
     if upgrade_names:
-        reopened.update(nonspecific.reviewed_ids(prior, new_only=new_only))
+        reopened.update(nonspecific.reviewed_ids(prior, since=prior_version))
     if transition:
         conn.execute(resolver.FILED_CONFLICT_INDEX)
         reopened.update(r[0] for r in prior.execute(f"SELECT grant_id FROM {resolver.RESOLVED_TABLE} WHERE match_status IN (?,?)",
@@ -309,11 +370,18 @@ def _update_locked(conn, prior, args, discoveries=None):
 
     batch = []
     kept = rescored = removed = 0
+    filed_iterator = iter(filed_ids)
+    next_filed = next(filed_iterator, None)
     for old, new in paired_rows(prior, conn, previous_grants, "grant_id", old_grants, new_grants, new_sql=current_grants):
+        gid = (new if new is not None else old)["grant_id"]
+        recheck_filed = gid == next_filed
+        if recheck_filed:
+            next_filed = next(filed_iterator, None)
         if new is None:
             conn.execute(f"DELETE FROM {resolver.RESOLVED_TABLE} WHERE grant_id=?", (old["grant_id"],))
             removed += 1
         elif (old is None or (tuple(new)[:len(old)] if transition else tuple(new)) != tuple(old) or new["grant_id"] in reopened
+              or recheck_filed or (upgrade_eins and filed_policy_changed(new))
               or (changes.eins and grant_hits(changes, new))
               or (comparison_eins and resolver.digits9(new["recipient_ein"]) in comparison_eins
                   and resolver.comparison_key(new) in altered_comparisons)

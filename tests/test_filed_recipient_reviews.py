@@ -166,6 +166,15 @@ def test_review_survives_replay_and_withdraws_when_identity_changes(tmp_path):
         current=original.measure(record)
         assert reviews.can_rebind(record,saved,current,original,original)
         assert not reviews.can_rebind(record,saved,("new",("999999999","ein_exact","","")),original,original)
+        # A newly surfaced assertion can never defeat the previous source
+        # review. Documentary checks and independent candidate decisions still apply.
+        correction = dict(record, selected_ein="555124111")
+        baseline = Mock(wraps=original)
+        baseline.conn = original.conn
+        baseline.measure.side_effect = lambda r, **kw: original.measure(record, **kw)
+        assert reviews.can_rebind(correction, saved, ("new", (TARGET_EIN, "as_filed", "", "")), baseline, baseline)
+        assert not reviews.can_rebind(correction, saved, ("new", (TARGET_EIN, "ein_exact", "", "")), baseline, baseline)
+        assert not reviews.can_rebind(correction, saved, ("new", (TARGET_EIN, "as_filed", "123456781", "other")), baseline, baseline)
         altered=Mock()
         altered.measure.return_value=("different organization filings",current[1])
         assert not reviews.can_rebind(record,saved,current,altered,original)

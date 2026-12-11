@@ -203,12 +203,14 @@ def choose_competing(index, reported, candidate, row, name, address, city, state
     rivals = set(previous)
     if candidate and candidate.ein != reported:
         # A nationwide name fallback can surface an institution at another address years after this grant.
-        # It must still compete when it has contemporaneous local evidence or is the only competing lead.
+        # A competing local identity or a previously documented dispute merits review.
         new_ein = candidate.ein
         year = row["filed_tax_year"] if "filed_tax_year" in row.keys() else row["tax_year"]
         local = chain(index.by_name_zip.get((name, zipcode), ()), index.by_name_city_state.get((name, city, state), ()),
                       index.by_addr_zip.get((address, zipcode), ()), index.by_addr_city_state.get((address, city, state), ()))
-        if not rivals or any(p.ein == new_ein and (not p.tax_year or not year or p.tax_year <= year) for p in local):
+        named_without_location = not (address or zipcode or city or state) and candidate.name_norm == name
+        if named_without_location or any(p.ein == new_ein and (not p.tax_year or not year or p.tax_year <= year)
+                                         for p in local):
             rivals.add(new_ein)
     if not rivals:
         return None
@@ -270,7 +272,7 @@ def corroborating_street(filed, paid):
     return bool(building and re.search(r"\b" + building[1] + r" HAL(?:L)?$", filed))
 
 
-def corroborated_reported_recipient(index, reported, row, name, address, city, state, zipcode):
+def corroborated_reported_recipient(index, reported, row, name, address, city, state, zipcode, *, rivals=None):
     """A separately named payee or an explicit DBA annotation can substantiate a shorter grant label."""
     year = row["filed_tax_year"] if "filed_tax_year" in row.keys() else row["tax_year"]
     if not all((year, name, address, city, state, zipcode)) or len(name.split()) < 2 or row["grantor_ein"] == reported:
@@ -291,13 +293,19 @@ def corroborated_reported_recipient(index, reported, row, name, address, city, s
     declared = index.disclosure_names(row["filing_id"]) if "filing_id" in row.keys() else {}
     payees = {ein for ein, labels in declared.items() if labels & accepted_labels}
     if payees and payees != {reported}:
+        if rivals is not None:
+            rivals.update(payees - {reported})
         return None, False
     supported = []
     for p in own:
         nearby = chain(index.by_addr_zip.get((p.address_norm, zipcode), ()), index.by_addr_zip.get((address, zipcode), ()))
         occupants = [q for q in nearby if q.ein != reported
                      and q.tax_year is not None and 0 <= year-q.tax_year <= 5]
-        if any(plausible(q) for q in occupants) or any(q.ein != reported and plausible(q) for q in index.by_name_zip.get((name, zipcode), ())):
+        others = {q.ein for q in chain(occupants, index.by_name_zip.get((name, zipcode), ()))
+                  if q.ein != reported and plausible(q)}
+        if others:
+            if rivals is not None:
+                rivals.update(others)
             return None, False
         if payees == {reported} or (not occupants and given and p.subsection == given
                                    and annotated_legal_name(p.org_name, p.dba_name) == name):

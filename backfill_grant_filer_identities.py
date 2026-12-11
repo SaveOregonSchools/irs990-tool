@@ -24,7 +24,7 @@ def conflict_query(conn):
         WHERE match_status IN ('conflicting_ein_match','possible_bad_ein_corrected')"""
     if conn.execute("SELECT 1 FROM sqlite_schema WHERE name='grant_resolver_checkpoint'").fetchone():
         prior = conn.execute("SELECT policy FROM grant_resolver_checkpoint WHERE id=1").fetchone()
-        if prior and json.loads(prior[0])[0] in ("nonfuzzy_v3_filed_conflicts", nonspecific.PREVIOUS_POLICY, nonspecific.POLICY):
+        if prior and json.loads(prior[0])[0] in ("nonfuzzy_v3_filed_conflicts", *nonspecific.LABEL_POLICIES, nonspecific.POLICY):
             sql += f""" UNION ALL SELECT grant_id,recipient_reported_ein,resolved_ein,warning_flags FROM grant_recipient_resolved
                 WHERE match_method IN {conflicts.FILED_METHODS_SQL}"""
     return sql

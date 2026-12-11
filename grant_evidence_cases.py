@@ -7,6 +7,7 @@ from collections import Counter
 from pathlib import Path
 
 import grant_evidence_match as matching
+from grant_reported_ein import valid_ein
 from grant_evidence_index import INDEXES, modules_hash, register, version
 from release_bundle import require, utc, write
 from stage_grant_evidence import advance, checkpoint, space
@@ -46,7 +47,7 @@ def preexisting(db, row):
     gid = row["id"]
     if (
         row["live"]
-        or row["reported"]
+        or valid_ein(row["reported"])
         or row["source"] != "deterministic"
         or row["status"] != "unresolved"
         or row["method"] != "none"

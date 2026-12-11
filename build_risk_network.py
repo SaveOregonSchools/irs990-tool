@@ -646,6 +646,9 @@ def _enhanced_row_artifact_problem(row: sqlite3.Row) -> str:
             if not re.fullmatch(r"[0-9]{9}", expected_ein or "") or not _clean(expected_name):
                 return "invalid_filed_recipient_review"
             expected_confidence, expected_source = 1.0, filed_reviews.CONFIRMED
+    if (expected_ein and "__base_grantor_ein" in row.keys()
+            and row["__base_grantor_ein"] == expected_ein):
+        expected_ein, expected_name, expected_confidence, expected_source = "", "", 0.0, filed_reviews.SELF_LINK
     if not _artifact_value_matches(row["__enhanced_final_resolved_ein"], expected_ein):
         return "final_resolved_ein_mismatch"
     if not _artifact_value_matches(row["__enhanced_final_resolved_org_name"], expected_name):
@@ -657,7 +660,8 @@ def _enhanced_row_artifact_problem(row: sqlite3.Row) -> str:
     return ""
 
 
-def _enhanced_artifact_projection(enhanced_alias: str = "enhanced", *, reviewed: bool = False, references: bool = False) -> str:
+def _enhanced_artifact_projection(enhanced_alias: str = "enhanced", *, reviewed: bool = False,
+                                  references: bool = False, guard_self: bool = False) -> str:
     base_columns = (
         "grant_id", "filing_id", "recipient_reported_ein", "recipient_reported_name",
         "cash_amount", "noncash_amount", "total_amount", "purpose", "match_status",
@@ -691,7 +695,9 @@ def _enhanced_artifact_projection(enhanced_alias: str = "enhanced", *, reviewed:
             "grant_id", "state", "disposition", "selected_ein", "selected_name", "reported_ein",
             "base_ein", "base_status", "applied_ein", "applied_model"))
     if references:
-        pieces.extend(("recipient_label.reason AS __label_reason", "base.grantor_ein AS __base_grantor_ein", "base.grantor_name AS __base_grantor_name"))
+        pieces.extend(("recipient_label.reason AS __label_reason", "base.grantor_name AS __base_grantor_name"))
+    if references or guard_self:
+        pieces.append("base.grantor_ein AS __base_grantor_ein")
     pieces.append(f"{enhanced_alias}.*")
     return ", ".join(pieces)
 
@@ -966,7 +972,10 @@ def validate_full_source(
     references = nonspecific.exists(conn)
     if references:
         nonspecific.verify_catalog(conn)
-    final = filed_reviews.final_values_sql("base", "applied", reviewed, references=references)
+    final = filed_reviews.final_values_sql(
+        "base", "applied", reviewed, references=references,
+        guard_self="grantor_ein" in _columns(conn, DETERMINISTIC_GRANT_TABLE),
+        has_status="match_status" in _columns(conn, DETERMINISTIC_GRANT_TABLE))
     review_join = filed_reviews.review_join("base") if reviewed else ""
     if references:
         review_join += nonspecific.join("base")
@@ -1394,6 +1403,7 @@ class NetworkBuilder:
         enhanced = _object_exists(self.source, ENHANCED_GRANT_VIEW)
         reviewed = enhanced and filed_reviews.exists(self.source)
         references = enhanced and nonspecific.exists(self.source)
+        guard_self = enhanced and "grantor_ein" in _columns(self.source, DETERMINISTIC_GRANT_TABLE)
         review_join = filed_reviews.review_join("base") if reviewed else ""
         if references:
             review_join += nonspecific.join("base")
@@ -1461,7 +1471,7 @@ class NetworkBuilder:
                 # production. Drive through the indexed raw-grant table, then use
                 # its row ID to reach the resolver row; this keeps one-EIN and
                 # incremental builds from scanning ~24 million resolution rows.
-                projection = _enhanced_artifact_projection("rr", reviewed=reviewed, references=references) if enhanced else "rr.*"
+                projection = _enhanced_artifact_projection("rr", reviewed=reviewed, references=references, guard_self=guard_self) if enhanced else "rr.*"
                 artifact_joins = (
                     f"LEFT JOIN {DETERMINISTIC_GRANT_TABLE} AS base ON base.grant_id=rr.grant_id "
                     f"LEFT JOIN {APPLIED_GRANT_TABLE} AS applied ON applied.grant_id=base.grant_id"
@@ -1480,7 +1490,7 @@ class NetworkBuilder:
                 placeholders = ",".join("?" for _ in ids)
                 if enhanced:
                     sql = f"""
-                      SELECT {_enhanced_artifact_projection('rr', reviewed=reviewed, references=references)}
+                      SELECT {_enhanced_artifact_projection('rr', reviewed=reviewed, references=references, guard_self=guard_self)}
                       FROM {table} AS rr
                       LEFT JOIN {DETERMINISTIC_GRANT_TABLE} AS base
                         ON base.grant_id=rr.grant_id
@@ -1514,6 +1524,11 @@ class NetworkBuilder:
                     target_name = _clean(row["resolved_org_name"] or row["recipient_reported_name"])
                     confidence = _number(row["confidence"]) or 0.0
                     match_source = _clean(row["match_method"]).lower()
+                # Even a legacy resolver without grantor_ein cannot create
+                # a scored loop. Keep reported payee text for provenance.
+                if target_ein and target_ein == filing.ein:
+                    target_ein, confidence, match_source = "", 0.0, filed_reviews.SELF_LINK
+                    target_name = _clean(row["recipient_reported_name"])
                 name_norm = normalize_text(target_name)
                 if target_ein:
                     target_key, target_type = "ein:" + target_ein, "organization"
