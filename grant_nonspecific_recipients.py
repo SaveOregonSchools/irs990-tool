@@ -11,8 +11,11 @@ GROUP = "filed_recipient_group"
 FIRST_PASS_STATUS = "nonspecific_recipient"
 SOURCE_POLICY = "nonfuzzy_v4_source_references"
 PREVIOUS_POLICY = "nonfuzzy_v5_aggregate_disclosures"
-LABEL_POLICIES = (SOURCE_POLICY, PREVIOUS_POLICY)
-POLICY = "nonfuzzy_v6_attachment_labels"
+ATTACHMENT_POLICY = "nonfuzzy_v6_attachment_labels"
+FILED_EIN_POLICY = "nonfuzzy_v7_valid_reported_ein"
+SELF_LINK_POLICY = "nonfuzzy_v8_no_self_links"
+LABEL_POLICIES = (SOURCE_POLICY, PREVIOUS_POLICY, ATTACHMENT_POLICY, FILED_EIN_POLICY, SELF_LINK_POLICY)
+POLICY = "nonfuzzy_v9_preserve_reported_ein"
 
 # Entire labels must describe a document, a list, or an unnamed group. Additional
 # organization names and specific beneficiary descriptions remain available for matching.

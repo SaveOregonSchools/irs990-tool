@@ -47,7 +47,8 @@ def test_no_lookup_or_model_for_public_body_and_skip_when_unchanged(tmp_path):
     ({}, "as_filed"),
     ({"name2": "via Fiscal Agent"}, "intermediary_review"),
     ({"donor_name": "West Creek School District"}, "same_grantor_name"),
-    ({"flags": ["fiscal_or_pass_through"]}, "fiscal_or_pass_through"),
+    ({"flags": ["fiscal_or_pass_through"]}, "as_filed"),
+    ({"flags": ["delivery_site_varies"]}, "as_filed"),
     ({"cash": None}, "incomplete_amount"),
 ])
 def test_filed_is_preserved_without_bypassing_source_holds(extra, reason):

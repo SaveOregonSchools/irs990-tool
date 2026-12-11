@@ -19,7 +19,10 @@ import grant_review_evidence as evidence
 import grant_nonspecific_recipients as nonspecific
 import rebuild_irs990_slim_clean as loader
 import resolve_grant_recipients as resolver
-from grant_resolver_updates import TABLE as RESOLVER_CHECKPOINT, grant_hits
+from grant_resolver_updates import (
+    TABLE as RESOLVER_CHECKPOINT, grant_hits, filed_policy_changed, filed_conflict_ids,
+    policy_upgrades, filed_policy_ids,
+)
 
 
 def file_digest(path):
@@ -190,10 +193,16 @@ def plan(conn, xml_dirs=(), bmf_before=None, bmf_after=None, *, staged_filings_d
     # identity can destroy uniqueness. The guided first pass has fuzzy disabled.
     tables = {r[0] for r in conn.execute("SELECT name FROM main.sqlite_schema WHERE type='table'")}
     policy_grants = set()
+    upgrade_eins = False
     if RESOLVER_CHECKPOINT in tables and resolver.RESOLVED_TABLE in tables:
         checkpoint = conn.execute(f"SELECT policy FROM main.{RESOLVER_CHECKPOINT} WHERE id=1").fetchone()
-        if checkpoint and json.loads(checkpoint[0])[0] != nonspecific.POLICY:
-            prior_version = json.loads(checkpoint[0])[0]
+        prior_version = json.loads(checkpoint[0])[0] if checkpoint else nonspecific.POLICY
+        upgrade_filed, upgrade_self, upgrade_eins, upgrade_names = policy_upgrades(prior_version)
+        if upgrade_filed:
+            policy_grants.update(filed_policy_ids(conn, self_links=upgrade_self))
+        if upgrade_eins:
+            policy_grants.update(filed_conflict_ids(conn))
+        if upgrade_names:
             policy_grants.update(nonspecific.reviewed_ids(conn, since=prior_version))
             # Removing a documentary pointer from a filer's aliases can affect older grants at its address.
             lookup_sql = resolver.org_input_sql(conn)
@@ -209,10 +218,16 @@ def plan(conn, xml_dirs=(), bmf_before=None, bmf_after=None, *, staged_filings_d
             if evidence.FIRST_PASS_HISTORY in tables:
                 policy_grants.update(r[0] for r in conn.execute(f"SELECT DISTINCT grant_id FROM main.{evidence.FIRST_PASS_HISTORY}"))
     old_grants = len(policy_grants)
-    if first.eins or canonical_filings:
+    if first.eins or canonical_filings or upgrade_eins:
         sql = f"SELECT g.id AS grant_id,g.filing_id,{resolver.RECIPIENT_LOOKUP_COLUMNS} FROM main.grants g"
+        if upgrade_eins:
+            sql = f"""SELECT g.id AS grant_id,g.filing_id,coalesce(g.filer_ein,r.ein) AS grantor_ein,
+                     {resolver.RECIPIENT_LOOKUP_COLUMNS}
+                     FROM main.grants g LEFT JOIN main.returns r ON r.filing_id=g.filing_id"""
         for row in conn.execute(sql):
-            if row["grant_id"] not in policy_grants and (row["filing_id"] in canonical_filings or grant_hits(first, row)):
+            if row["grant_id"] not in policy_grants and (
+                    row["filing_id"] in canonical_filings or (first.eins and grant_hits(first, row))
+                    or (upgrade_eins and filed_policy_changed(row))):
                 old_grants += 1
 
     counts = Counter()

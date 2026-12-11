@@ -28,7 +28,7 @@ def ai_route(row, original, *, enabled=False, minimum=0):
         return "incomplete_or_competing_reports"
     plausible = set()
     for eid, r in facts["candidates"].items():
-        if eid in item["donors"] or check_choice(row, eid) != "source_review":
+        if eid in set(item["donors"]) | set(item["target_donors"]) or check_choice(row, eid) != "source_review":
             continue
         if reports["verified"].get(eid) or any(t["kind"] in ("contact_site", "historical_name_site")
                 for t in context["filings"].get(eid, ())):
@@ -44,8 +44,15 @@ def ai_route(row, original, *, enabled=False, minimum=0):
         return "no_credible_candidate"
     if len(plausible) == 1:
         eid = next(iter(plausible))
-        if not (reports["verified"].get(eid) or any(t["kind"] in ("historical_name_site", "contact_site")
-                for t in context["filings"].get(eid, ()))):
+        entries = facts["candidates"][eid]
+        local_name = any(
+            entry["place"] and "|" in entry["place"] and item["place"]
+            and entry["place"].split("|", 1)[0] == item["place"].split("|", 1)[0]
+            and relationship(item["label"], name_key(entry["name"])) in {"exact", "spacing", "truncated", "abbreviation"}
+            for entry in entries["returns"] + entries["bmf"])
+        if not (local_name or reports["verified"].get(eid)
+                or any(t["kind"] in ("historical_name_site", "contact_site")
+                       for t in context["filings"].get(eid, ()))):
             return "single_weak_candidate"
     return "terra"
 
@@ -60,6 +67,8 @@ def route_all(main, evidence, root, records, originals, checks, headers, *, manu
         kind, result = resolve(main, evidence, root, row, originals[key], gate, headers,
                                manual_hold=key in manual)
         if result["level"] == "D":
+            if gate["route"] == "rules_review" and result.get("proof", {}).get("challenge_reasons"):
+                gate.update(route="terra", lead="")
             route = ai_route(row, originals[key], enabled=enabled, minimum=minimum)
             if route != "terra":
                 result = decision("E", route)

@@ -9,18 +9,20 @@ import time
 from contextlib import closing
 from pathlib import Path
 
+from grant_reported_ein import valid_ein
 from release_bundle import require, stamp, utc, write
 
 GIB = 2**30
 CHUNK = 50000
 FORMAT = 1
 
-# Keep raw and resolved identities separate. Neither prior model output nor the
+# Keep source and resolved identities separate. Raw text stays in source.grants.
+# Neither prior model output nor the
 # resolved EIN is allowed to become evidence for another payment.
 PAYMENTS = """
 INSERT INTO payment
 SELECT v.grant_id,v.filing_id,v.grantor_ein,v.tax_year,v.total_amount,
-       trim(coalesce(g.recipient_ein,'')),coalesce(v.final_resolved_ein,''),
+       valid_ein(g.recipient_ein),coalesce(v.final_resolved_ein,''),
        v.final_match_source,v.match_status,v.match_method,v.warning_flags,
        v.recipient_reported_name,g.us_address_line1_txt,g.us_address_line2_txt,
        g.us_city_nm,g.us_state_abbreviation_cd,g.us_zip_cd,
@@ -87,6 +89,7 @@ def advance(db, key, n, done, elapsed):
 
 
 def collect(db, path, reserve):
+    db.create_function("valid_ein", 1, valid_ein, deterministic=True)
     key = "payments"
     start, done, elapsed = checkpoint(db, key)
     if done:

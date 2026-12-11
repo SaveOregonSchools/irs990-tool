@@ -62,7 +62,7 @@ def inspect_payments(item, original):
         require(t["verified"] and t["ordinal"] and t["filing"] == t["canonical"]
                 and t["filing"] in item["filings"] and t["donor"] in item["target_donors"],
                 "Unverified or superseded filing")
-        if t.get("reported"):
+        if valid_ein(t.get("reported")):
             holds.add("preserve_source")
         if t.get("cash") is None and t.get("noncash") is None:
             holds.add("incomplete_amount")

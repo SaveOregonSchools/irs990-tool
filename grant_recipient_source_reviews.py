@@ -15,6 +15,7 @@ from scan_xml_sources import resolve_relative_path, sha256_file
 TABLE = "grant_recipient_filed_review"
 HISTORY = "grant_recipient_filed_review_history"
 OTHER_CLAIMANTS = "grant_recipient_filed_review_claimants"
+SELF_LINK = "self_link"
 CONFIRMED = "filed_recipient_confirmed"
 UNRESOLVED = "filed_recipient_unresolved"
 PENDING = "filed_recipient_needs_review"
@@ -76,7 +77,7 @@ def effective_sql(ordinary, field, base, applied, alias="filed"):
     return f"CASE WHEN {alias}.grant_id IS NULL THEN ({ordinary}) ELSE {reviewed} END"
 
 
-def final_values_sql(base, applied, reviewed, *, references=False):
+def final_values_sql(base, applied, reviewed, *, references=False, guard_self=False, has_status=False):
     use_applied = f"coalesce({applied}.selected_ein,'')<>''"
     source = f"""CASE WHEN NOT ({use_applied}) THEN 'deterministic'
         WHEN {applied}.model='rule:reported_ein_identity_lookup' THEN 'reported_ein_identity_lookup'
@@ -87,10 +88,22 @@ def final_values_sql(base, applied, reviewed, *, references=False):
     for field, chosen, original in (("ein","selected_ein","resolved_ein"), ("name","selected_name","resolved_org_name"),
                                     ("confidence","ai_confidence","confidence")):
         normal[field] = f"CASE WHEN {use_applied} THEN {applied}.{chosen} ELSE {base}.{original} END"
+    if has_status:
+        # The first pass can surface an as-filed assertion. The enhanced
+        # decision also checks the BMF, prior decisions and recipient exclusions.
+        awaiting = f"{base}.match_status='as_filed' AND NOT ({use_applied})"
+        empty = {"ein": "''", "name": "''", "confidence": "0.0", "source": "'reported_ein_review'"}
+        normal = {k: f"CASE WHEN {awaiting} THEN {empty[k]} ELSE ({v}) END" for k, v in normal.items()}
     if references:
         normal = nonspecific.guard_sql(base, normal)
     if reviewed:
-        return {k: effective_sql(v, k, base, applied) for k, v in normal.items()}
+        normal = {k: effective_sql(v, k, base, applied) for k, v in normal.items()}
+    if guard_self:
+        # Check the effective recipient after documentary overrides. A valid
+        # correction to another EIN must survive a self-EIN on the original.
+        same = f"{base}.grantor_ein<>'' AND {base}.grantor_ein=({normal['ein']})"
+        held = {"source": f"'{SELF_LINK}'", "ein": "''", "name": "''", "confidence": "0.0"}
+        return {k: f"CASE WHEN {same} THEN {held[k]} ELSE ({v}) END" for k, v in normal.items()}
     return normal
 
 
@@ -362,8 +375,12 @@ def can_rebind(record, saved, current, context, prior_context, fresh_proofs=None
     """A resolver transition can change its method without changing any documentary input."""
     if current is None or prior_context is None:
         return False
-    base, _, applied, _ = current[1]
-    if any(ein and ein != record["selected_ein"] for ein in (base, applied)):
+    base, status, applied, _ = current[1]
+    # Surfacing the unchanged original EIN as reported adds no new claim
+    # against a documented correction. Still verify its original proof below.
+    source_only = status == "as_filed" and base == record["reported_ein"]
+    if ((base and base != record["selected_ein"] and not source_only)
+            or (applied and applied != record["selected_ein"])):
         return False
     prior = prior_context.conn.execute(f"SELECT state,review_sha256,context_sha256 FROM {TABLE} WHERE grant_id=?",
                                        (record["grant_id"],)).fetchone()

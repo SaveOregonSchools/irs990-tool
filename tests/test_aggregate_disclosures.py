@@ -100,6 +100,12 @@ def test_upgrade_revisits_only_new_disclosures_and_preserves_filed_eins(tmp_path
     labels.reason.cache_clear()
     with closing(sqlite3.connect(prior)) as c:
         if version == labels.SOURCE_POLICY:
+            # Recreate the certified historical v4 self-link. The current
+            # resolver also filters self-links when constructing the fixture.
+            c.row_factory = sqlite3.Row
+            c.execute(f"UPDATE {resolver.RESOLVED_TABLE} SET resolved_ein=grantor_ein WHERE grant_id=12")
+            c.execute(f"UPDATE {updates.TABLE} SET resolved=? WHERE id=1", (updates.fingerprint(c, updates.OUTPUT),))
+            c.commit()
             assert c.execute(f"SELECT resolved_ein FROM {resolver.RESOLVED_TABLE} WHERE grant_id=12").fetchone()[0] == "222338033"
         assert c.execute(f"SELECT match_status FROM {resolver.RESOLVED_TABLE} WHERE grant_id=15").fetchone()[0] != labels.FIRST_PASS_STATUS
         expected = {11, 12, 13, 14, 15, 16} if version == labels.SOURCE_POLICY else {15, 16}
@@ -116,7 +122,9 @@ def test_upgrade_revisits_only_new_disclosures_and_preserves_filed_eins(tmp_path
         rows = {i: (status, ein, stamp) for i, status, ein, stamp in c.execute(
             f"SELECT grant_id,match_status,resolved_ein,processed_at FROM {resolver.RESOLVED_TABLE}")}
         stamp = "updated" if version == labels.SOURCE_POLICY else "previous"
-        assert rows[11] == rows[12] == rows[14] == (labels.FIRST_PASS_STATUS, "", stamp)
+        assert rows[11] == rows[12] == (labels.FIRST_PASS_STATUS, "", stamp)
+        # v4 and v5 both predate the filed-self correction on grant 14.
+        assert rows[14] == (labels.FIRST_PASS_STATUS, "", "updated")
         assert rows[15] == (labels.FIRST_PASS_STATUS, "", "updated")
         assert rows[16][1:] == ("362167757", "updated")
         assert rows[17][-1] == "previous"

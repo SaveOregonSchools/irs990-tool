@@ -146,7 +146,7 @@ class DiscoveredGrantChecks:
         by_report = f"SELECT grant_id FROM {resolved} WHERE recipient_reported_ein"
         direct = set(_grant_ids(conn, by_report, changed_eins))
         direct.update(_grant_ids(conn, f"SELECT grant_id FROM {resolved} WHERE resolved_ein", changed_eins))
-        nearby = (f"SELECT grant_id FROM {resolved} WHERE (match_status='unresolved' OR match_method IN "
+        nearby = (f"SELECT grant_id FROM {resolved} WHERE (match_status IN ('unresolved','as_filed') OR match_method IN "
                   f"('{conflicts.DOCUMENTED_REPORTED}','{conflicts.DONOR_PENDING}')) AND recipient_reported_ein")
         direct.update(_grant_ids(conn, nearby, neighbors - changed_eins))
         paying = (f"SELECT g.id FROM grants g CROSS JOIN {resolved} r ON r.grant_id=g.id "

@@ -158,8 +158,9 @@ def check_choice(row, selected):
     context = row["facts"].get("corroboration", {})
     if selected in context.get("conflicts", {}):
         return "source_conflict"
-    if selected in context.get("period_gaps", {}) or any(
-            fact["kind"] == "formed_later" for fact in context.get("filings", {}).get(selected, ())):
+    # Gaps in other grantmakers’ reporting are context only. The recipient’s
+    # own formation, filing dates and actual conflicts remain binding.
+    if any(fact["kind"] == "formed_later" for fact in context.get("filings", {}).get(selected, ())):
         return "period_review"
     candidate = row["facts"]["candidates"][selected]
     if not (any(r["kind"] == "bmf_name" for r in candidate["bmf"])

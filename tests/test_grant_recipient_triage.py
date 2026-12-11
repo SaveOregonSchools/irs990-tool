@@ -13,7 +13,8 @@ def payment(name, second=None, status="PC", **extra):
 def test_second_line_corporate_form(suffix):
     case = payment("Orchard Park", "Development " + suffix)
     assert hold(case) == "legal_form_review"
-    assert hold(payment("Orchard " + suffix, reported="123456789")) == "preserve_source"
+    assert hold(payment("Orchard " + suffix, reported="123456781")) == "preserve_source"
+    assert hold(payment("Orchard " + suffix, reported="123456789")) == "legal_form_review"
 
 
 def test_individual_status_anywhere_in_the_group():

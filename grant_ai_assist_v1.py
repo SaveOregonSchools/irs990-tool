@@ -176,6 +176,7 @@ from grant_ai_batch_worker import packet_input_sha256
 import grant_review_evidence as review_evidence
 import grant_recipient_source_reviews as filed_reviews
 import grant_filed_payees
+from grant_reported_ein import PLACEHOLDER_EINS, reported_ein_validity_reason, valid_ein as usable_reported_ein
 import grant_identity_conflicts as filed_identity
 import grant_nonspecific_recipients as nonspecific
 from grant_filer_names import org_input_sql
@@ -452,42 +453,7 @@ def digits9(value: Optional[str]) -> str:
     return d if len(d) == 9 else ""
 
 
-# Values commonly seen in filings as placeholders, not usable EINs.  The exact
-# 9-digit shape alone is not enough: 000000000 and 999999999 should never be
-# kept as a recipient EIN merely because they have nine digits.
-PLACEHOLDER_EINS = {
-    "000000000", "111111111", "222222222", "333333333", "444444444",
-    "555555555", "666666666", "777777777", "888888888", "999999999",
-    "123456789", "987654321",
-}
 
-
-def reported_ein_validity_reason(value: Optional[str]) -> str:
-    """Return 'ok' or a reason explaining why a reported EIN is unusable.
-
-    This is intentionally stricter than digits9(). It is used only for source
-    filing recipient EIN triage, where accepting placeholder values would create
-    false matches and wasted AI adjudication.
-    """
-    d = raw_digits(value)
-    if not d:
-        return "reported_ein_blank"
-    if len(d) != 9:
-        return f"reported_ein_invalid_length_{len(d)}"
-    if d in PLACEHOLDER_EINS:
-        return "reported_ein_placeholder_value"
-    if len(set(d)) == 1:
-        return "reported_ein_repeated_digit_placeholder"
-    # The first two digits are the EIN prefix.  A 00 prefix is not assigned and
-    # is almost always a placeholder/data-entry artifact.
-    if d[:2] == "00":
-        return "reported_ein_invalid_00_prefix"
-    return "ok"
-
-
-def usable_reported_ein(value: Optional[str]) -> str:
-    """Return a trusted 9-digit reported EIN, or '' if malformed/placeholder."""
-    return digits9(value) if reported_ein_validity_reason(value) == "ok" else ""
 
 
 def zip5(value: Optional[str]) -> str:
@@ -1393,7 +1359,7 @@ def cmd_build_signatures(args: argparse.Namespace) -> None:
     processed = 0
     started = time.time()
     for r in iter_signature_source_rows(conn, args):
-        reported_ein = digits9(r["recipient_reported_ein"])
+        reported_ein = usable_reported_ein(r["recipient_reported_ein"])
         recipient_name = clean_text(r["recipient_reported_name"])
         name_norm = normalize_name(recipient_name)
         street = clean_text(r["recipient_street"])
@@ -1941,7 +1907,7 @@ def get_candidate_identity_rows(
       - `broad` mode can also use FTS, but only as a later fallback.
     """
     rows: Dict[int, sqlite3.Row] = {}
-    reported_ein = digits9(sig["reported_ein"])
+    reported_ein = usable_reported_ein(sig["reported_ein"])
     name_norm = clean_text(sig["recipient_name_norm"])
     street_norm = clean_text(sig["street_norm"])
     city = clean_text(sig["city"])
@@ -2088,7 +2054,7 @@ class CandidateChoice:
 
 
 def score_identity(sig: sqlite3.Row, row: sqlite3.Row) -> CandidateChoice:
-    reported_ein = digits9(sig["reported_ein"])
+    reported_ein = usable_reported_ein(sig["reported_ein"])
     name_norm = clean_text(sig["recipient_name_norm"])
     street_norm = clean_text(sig["street_norm"])
     city = clean_text(sig["city"])
@@ -2173,6 +2139,8 @@ def score_identity(sig: sqlite3.Row, row: sqlite3.Row) -> CandidateChoice:
 
 
 def best_candidates_by_ein(sig: sqlite3.Row, identity_rows: Sequence[sqlite3.Row], max_candidates: int, min_score: float) -> List[CandidateChoice]:
+    if max_candidates < 1:
+        raise ValueError("Candidate limit must be positive.")
     best: Dict[str, CandidateChoice] = {}
     for row in identity_rows:
         c = score_identity(sig, row)
@@ -2184,7 +2152,15 @@ def best_candidates_by_ein(sig: sqlite3.Row, identity_rows: Sequence[sqlite3.Row
         old = best.get(c.ein)
         if old is None or (c.candidate_score, -c.source_rank) > (old.candidate_score, -old.source_rank):
             best[c.ein] = c
-    return sorted(best.values(), key=lambda c: (c.candidate_score, c.name_score, c.address_score), reverse=True)[:max_candidates]
+    ranked = sorted(best.values(), key=lambda c: (c.candidate_score, c.name_score, c.address_score), reverse=True)
+    kept = ranked[:max_candidates]
+    # Reserve the last slot only when needed. Never inflate scores, re-rank
+    # an existing ballot, or invent an org_identity row for an unknown EIN.
+    if kept and len(kept) < len(ranked):
+        filed = best.get(usable_reported_ein(sig["reported_ein"]))
+        if filed and filed not in kept:
+            kept[-1] = filed
+    return kept
 
 
 def insert_candidate_rows(
@@ -2467,7 +2443,7 @@ def cmd_generate_candidates(args: argparse.Namespace) -> None:
         if previous is None:
             jobs = ((sig, None) for sig in signatures)
         else:
-            jobs = reuse.reuse_candidates(conn, previous, changes, signatures, mode)
+            jobs = reuse.reuse_candidates(conn, previous, changes, signatures, mode, limit=args.max_candidates)
         for sig, cand_count in jobs:
             if cand_count is None:
                 identity_rows = get_candidate_identity_rows(
@@ -2749,10 +2725,23 @@ def iter_signatures_for_adjudication(conn: sqlite3.Connection, args: argparse.Na
 
 
 def candidates_for_signature(conn: sqlite3.Connection, signature_hash: str, max_candidates: int) -> List[sqlite3.Row]:
-    return list(conn.execute(
+    if max_candidates < 1:
+        raise ValueError("Candidate limit must be positive.")
+    rows = list(conn.execute(
         f"SELECT * FROM {CAND_TABLE} WHERE signature_hash=? ORDER BY candidate_rank LIMIT ?",
         (signature_hash, max_candidates),
     ))
+    # An export may have a smaller limit than the generator. Keep the recorded
+    # candidate ID even when it is outside the first N rows.
+    if (rows and len(rows) == max_candidates and "reported_ein_match" in rows[0].keys()
+            and not any(r["reported_ein_match"] for r in rows)):
+        filed = conn.execute(
+            f"SELECT * FROM {CAND_TABLE} WHERE signature_hash=? AND reported_ein_match=1 "
+            "ORDER BY candidate_rank LIMIT 1", (signature_hash,),
+        ).fetchone()
+        if filed and usable_reported_ein(filed["ein"]):
+            rows[-1] = filed
+    return rows
 
 
 def build_ai_input(sig: sqlite3.Row, candidates: Sequence[sqlite3.Row]) -> Dict[str, Any]:
@@ -2774,7 +2763,7 @@ def build_ai_input(sig: sqlite3.Row, candidates: Sequence[sqlite3.Row]) -> Dict[
             "state_match": bool(c["state_match"]),
             "exact_name": bool(c["exact_name"]),
             "exact_address": bool(c["exact_address"]),
-            "reported_ein_match": bool(c["reported_ein_match"]),
+            "reported_ein_match": bool(c["reported_ein_match"] and usable_reported_ein(sig["reported_ein"]) == c["ein"]),
             "candidate_score": c["candidate_score"],
             "candidate_reason": clean_text(c["candidate_reason"]),
         })
@@ -2796,7 +2785,7 @@ def build_ai_input(sig: sqlite3.Row, candidates: Sequence[sqlite3.Row]) -> Dict[
         ],
         "grant_recipient_signature": {
             "signature_hash": sig["signature_hash"],
-            "reported_ein": clean_text(sig["reported_ein"]),
+            "reported_ein": usable_reported_ein(sig["reported_ein"]),
             "name": clean_text(sig["recipient_name"]),
             "name_norm": clean_text(sig["recipient_name_norm"]),
             "street": clean_text(sig["street"]),
@@ -3078,6 +3067,41 @@ def needs_filed_identity_evidence(row):
     return "filed_identity_conflict" in clean_text(flags).lower().split(";")
 
 
+def filed_site_rivals(conn, table, reported, name, street, city, state, zipcode):
+    """Look up distinct legal or trade names at the full payment street and locality."""
+    if not (conn is not None and name and street and (zipcode or (city and state))):
+        return []
+    if table not in (ORG_IDENTITY_TABLE, "org_identity"):
+        raise ValueError("Unexpected identity table")
+    where, values = ("zip5=?", (zipcode,)) if zipcode else ("city=? AND state=?", (city, state))
+    site = f"""name_norm=? AND street_norm=? AND {where}
+        AND source IN ('bmf_name','bmf_sort_name','returns_org_name','returns_dba_name')"""
+    args = (name, street, *values)
+    if conn.execute(f"SELECT 1 FROM {table} WHERE {site} AND ein=? LIMIT 1", (*args, reported)).fetchone():
+        return []
+    # A shared national office can have hundreds of branch EINs. Preserve a
+    # bounded list of review leads. The presence of any lead triggers review.
+    leads = []
+    for row in conn.execute(f"SELECT DISTINCT ein FROM {table} WHERE {site} ORDER BY ein", args):
+        if usable_reported_ein(row[0]):
+            leads.append(row[0])
+            if len(leads) == 12:
+                break
+    return leads
+
+
+def _as_filed_signature(sig):
+    statuses = sig["first_pass_statuses_json"] if "first_pass_statuses_json" in sig.keys() else "{}"
+    return _json_counter_has_any(statuses, ["as_filed"])
+
+
+def _as_filed_rivals(conn, sig, reported):
+    if conn is None or not _as_filed_signature(sig) or not table_exists(conn, ORG_IDENTITY_TABLE):
+        return []
+    return filed_site_rivals(conn, ORG_IDENTITY_TABLE, reported, sig["recipient_name_norm"],
+                            sig["street_norm"], sig["city"], sig["state"], sig["zip5"])
+
+
 def reported_ein_shortcut_decision_row(
     conn: sqlite3.Connection,
     sig: sqlite3.Row,
@@ -3086,6 +3110,7 @@ def reported_ein_shortcut_decision_row(
     min_name_score: float = 0.35,
     allow_contradictions: bool = False,
     model_label: str = "rule:reported_ein_identity_lookup",
+    registry_checked: bool = False,
 ) -> Tuple[Optional[Tuple[Any, ...]], str]:
     """Return a DECISION_TABLE row when reported EIN can be resolved without Ollama.
 
@@ -3101,6 +3126,8 @@ def reported_ein_shortcut_decision_row(
     reported_ein = usable_reported_ein(reported_ein_raw)
     if not reported_ein:
         return None, validity
+    if not registry_checked and _as_filed_rivals(conn, sig, reported_ein):
+        return None, "reported_ein_conflict_review"
     identity = best_identity_for_ein(conn, reported_ein)
     if identity is None:
         return None, "reported_ein_not_in_org_identity"
@@ -3475,9 +3502,34 @@ def reported_ein_triage_decision_row(
             extra_input={"shortcut_reason": reported_validity, "reported_ein_raw": reported_raw},
         ), reported_validity + ("_no_match_no_ai" if decision == "NO_MATCH" else "_human_review_no_ai")
 
-    has_contradiction = signature_has_reported_ein_contradiction(sig)
+    has_contradiction = signature_has_reported_ein_contradiction(sig) or needs_filed_identity_evidence(sig)
     if has_contradiction and not allow_contradictions:
+        # A source-only identifier cannot be a selectable org_identity row.
+        # Keep both sides of the conflict in local review, even with no hits.
+        if matching_candidate_for_ein(candidates, reported_ein) is None:
+            return reported_ein_rule_decision_row(
+                sig, candidates, decision="HUMAN_REVIEW", selected_ein=reported_ein,
+                selected_name=recip_name, confidence=0, confidence_label="none",
+                reason_codes=["reported_ein_conflict", "missing_filed_candidate"],
+                explanation="The filed EIN is missing from the ranked identities. Review the original and alternatives together.",
+                needs_human_review=True, auto_accept=False, model_label="rule:reported_ein_no_ai_review",
+                extra_input={"review_candidates": [
+                    {"ein": reported_ein, "source": "as_filed"},
+                    *({"ein": c["ein"], "source": c["source"]} for c in candidates),
+                ]},
+            ), "reported_ein_conflict_review"
         return None, "reported_ein_contradiction_flagged"
+
+    rivals = _as_filed_rivals(conn, sig, reported_ein)
+    if rivals:
+        return reported_ein_rule_decision_row(
+            sig, candidates, decision="HUMAN_REVIEW", selected_ein="", selected_name="", confidence=0,
+            confidence_label="none", reason_codes=["reported_ein_conflict", "competing_name_and_site"],
+            explanation="A different EIN has the filed recipient name and full payment site in the identity index.",
+            needs_human_review=True, auto_accept=False, model_label="rule:reported_ein_no_ai_review",
+            extra_input={"review_candidates": [{"ein": reported_ein, "source": "as_filed"},
+                *({"ein": e, "source": "name_and_site"} for e in rivals)]},
+        ), "reported_ein_conflict_review"
 
     # First use the already-tested org_identity shortcut when possible.
     shortcut_row, shortcut_reason = reported_ein_shortcut_decision_row(
@@ -3486,10 +3538,21 @@ def reported_ein_triage_decision_row(
         candidates,
         min_name_score=min_name_score,
         allow_contradictions=allow_contradictions,
+        registry_checked=True,
     )
     if shortcut_row is not None:
         return shortcut_row, shortcut_reason
 
+    if _as_filed_signature(sig) and not has_contradiction and unverified_action == "keep" and unsafe_action == "human_review":
+        return reported_ein_rule_decision_row(
+            sig, candidates, decision="KEEP_REPORTED_EIN", selected_ein=reported_ein,
+            selected_name=recip_name, confidence=unverified_confidence,
+            confidence_label="high" if unverified_confidence >= 0.92 else "medium",
+            reason_codes=["reported_ein_valid", "as_filed", "reported_ein_from_filing_unverified"],
+            explanation="The grantmaker reported this EIN and no specific competing identity was found.",
+            needs_human_review=False, auto_accept=True, model_label="rule:reported_ein_from_filing_unverified",
+            extra_input={"shortcut_reason": shortcut_reason},
+        ), "reported_ein_kept_as_filed"
     identity = best_identity_for_ein(conn, reported_ein)
 
     # If org_identity knows the EIN but the filing recipient name strongly disagrees,
@@ -3714,6 +3777,11 @@ def create_best_identity_name_temp(conn: sqlite3.Connection) -> int:
 
 def new_selection_hold(output, selected, candidates, sig, confidence, threshold):
     """Gate fresh AI selections only. The independent evidence and history paths stay intact."""
+    # For a shared signature, apply the guard per payment below. A single
+    # grant has no other legitimate member that could use the same decision.
+    if (_record_value(sig, "grant_count") == 1
+            and digits9(_record_value(sig, "sample_grantor_ein")) == selected["ein"]):
+        return "self_link"
     if output.get("needs_human_review") is not False:
         return "review_requested"
     if not math.isfinite(threshold) or not 0 <= threshold <= 1:
@@ -3726,7 +3794,7 @@ def new_selection_hold(output, selected, candidates, sig, confidence, threshold)
         return "bmf_sort_name_requires_review"
     reported = usable_reported_ein(_record_value(sig, "reported_ein"))
     flags = clean_text(_record_value(sig, "first_pass_warning_flags"))
-    if (reported and reported != selected["ein"]) or any(
+    if (reported and (reported != selected["ein"] or signature_has_reported_ein_contradiction(sig))) or any(
         flag in flags for flag in ("filed_identity_conflict", "filed_recipient_ein_hold", "reported_ein_name_disagrees",
                                    "reported_ein_and_name_match_different_known_eins")
     ):
@@ -5574,16 +5642,24 @@ def _fetch_migration_batch_context(
             list(signature_hashes),
         )
     }
+    # Older review workspaces predate the reported-EIN flag. Reproduce
+    # their original top-N ballots without manufacturing source evidence.
+    filed_clause = " OR reported_ein_match=1" if "reported_ein_match" in _table_columns(conn, CAND_TABLE) else ""
     candidate_rows = conn.execute(
         f"SELECT * FROM ("
         f"  SELECT c.*, ROW_NUMBER() OVER (PARTITION BY signature_hash ORDER BY candidate_rank) AS migration_rank "
         f"  FROM {CAND_TABLE} c WHERE signature_hash IN ({placeholders})"
-        f") WHERE migration_rank <= ? ORDER BY signature_hash, candidate_rank",
+        f") WHERE migration_rank <= ?{filed_clause} ORDER BY signature_hash, candidate_rank",
         [*signature_hashes, max_candidates],
     )
     candidates: Dict[str, List[sqlite3.Row]] = defaultdict(list)
     for row in candidate_rows:
-        candidates[row["signature_hash"]].append(row)
+        ballot = candidates[row["signature_hash"]]
+        if row["migration_rank"] <= max_candidates:
+            ballot.append(row)
+        elif usable_reported_ein(row["ein"]) and not any(c["reported_ein_match"] for c in ballot):
+            # Reconstruct exactly the same capped ballot as candidates_for_signature.
+            ballot[-1] = row
     existing: Dict[str, sqlite3.Row] = {}
     if decision_table_exists:
         existing = {
@@ -8043,7 +8119,10 @@ def _create_final_view(conn: sqlite3.Connection) -> None:
     if references and not filed_reviews.exists(conn):
         filed_reviews.create_schema(conn)
     reviewed = filed_reviews.exists(conn)
-    final = filed_reviews.final_values_sql("rr", "aa", reviewed, references=references)
+    final = filed_reviews.final_values_sql(
+        "rr", "aa", reviewed, references=references,
+        guard_self="grantor_ein" in _table_columns(conn, RESOLVED_TABLE),
+        has_status="match_status" in _table_columns(conn, RESOLVED_TABLE))
     review_join = filed_reviews.review_join("rr") if reviewed else ""
     if references:
         review_join += nonspecific.join("rr")
@@ -8439,6 +8518,12 @@ def remove_superseded_reported_shortcuts(conn: sqlite3.Connection) -> int:
 def _applied_source_sql(min_confidence: Optional[float], *, conn=None) -> Tuple[str, List[Any]]:
     where = "WHERE d.auto_accept=1 AND d.validation_status='ok' AND d.selected_ein IS NOT NULL AND d.selected_ein <> ''"
     columns = _table_columns(conn, RESOLVED_TABLE) if conn is not None else set()
+    # A reviewed signature can span many grantmakers. Reject only this
+    # donor's payment, leaving the decision and every other member intact.
+    if "grantor_ein" in columns:
+        where += f""" AND NOT EXISTS (
+            SELECT 1 FROM main.{RESOLVED_TABLE} donor
+            WHERE donor.grant_id=sg.grant_id AND donor.grantor_ein=d.selected_ein)"""
     if "match_method" in columns:
         blocked = "r.match_method='filed_identity_conflict'"
         if _FILED_CORRECTION_COLUMNS.issubset(columns):

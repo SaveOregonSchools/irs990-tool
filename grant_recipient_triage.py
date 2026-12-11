@@ -5,6 +5,8 @@ an original disclosure. Keep the grant in the population even if no EIN exists.
 """
 import re
 
+from grant_reported_ein import valid_ein
+
 _LLC = re.compile(r"\b(?:P?L[. ]*L[. ]*[CP]|LIMITED LIABILITY (?:COMPANY|PARTNERSHIP))\b")
 _PERSON = re.compile(r"^(?:I(?: -)? )?(?:INDIVIDUALS?|PERSONS?|INDIVIDUAL RECIPIENT)$|^(?:I|IND)\.?$")
 _PUBLIC = re.compile(r"^(?:GOV(?:T|[’']T|ERNMENT(?:AL)?)?|PUBLIC AGENCY|"
@@ -33,7 +35,7 @@ def cues(original):
         for key in ("RecipientFoundationStatusTxt", "RecipientFoundationStatusCd"):
             values = extra.get(key) or []
             statuses.extend(_clean(v) for v in ([values] if isinstance(values, str) else values))
-        if grant.get("reported"):
+        if valid_ein(grant.get("reported")):
             found.add("preserve_source")
         if any(_PERSON.search(v) for v in statuses) or grant.get("person"):
             found.add("individual_status_review")

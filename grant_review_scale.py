@@ -113,7 +113,7 @@ def _annual(reader, item, original):
     for r in rows:
         if (not r["verified"] or r["filing"] != r["canonical"] or r["filing"] not in item["filings"]
                 or r["donor"] not in item["target_donors"] or r["year"] not in item["years"]
-                or not valid_ein(r["donor"]) or r.get("reported") or type(r["ordinal"]) is not int
+                or not valid_ein(r["donor"]) or valid_ein(r.get("reported")) or type(r["ordinal"]) is not int
                 or r["ordinal"] < 1 or r["group"] not in _PAID):
             return {}
         cash, other = _money(r["cash"]), _money(r["noncash"])

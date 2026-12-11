@@ -252,7 +252,8 @@ def protected(evidence, main, work, item):
         ).fetchone()
         if (
             not row
-            or any(row[n] for n in (0, 1, 4, 6, 7))
+            or any(row[n] for n in (0, 4, 6))
+            or valid_ein(row[1]) or valid_ein(row[7])
             or (row[2], row[3], row[5]) != ("unresolved", "none", "deterministic")
         ):
             return "preserve_source"

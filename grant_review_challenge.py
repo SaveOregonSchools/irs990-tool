@@ -5,6 +5,9 @@ from hashlib import sha256
 import json
 import math
 
+from grant_evidence_keys import name_key, relationship
+from grant_evidence_verify import related_label
+from grant_pilot_evidence import _shared_institution
 from grant_pilot_checks import protected
 from grant_pilot_packets import freeze, present
 from grant_pilot_run import checked_cases, requests, trial
@@ -15,6 +18,7 @@ from release_bundle import digest, load, require, write
 from review_grant_pilot import decisions
 
 POLICY = "challenge-v1"
+_CLOSE = {"exact", "spacing", "abbreviation"}
 
 
 def _binding(votes):
@@ -43,8 +47,58 @@ def risk(case, vote, amount, *, threshold=1_000_000, rank=None):
     return flags
 
 
+def selective_reasons(case, vote, record, *, rank=None):
+    """Decide whether to ask Sol using only Terra and the evidence available to Terra.
+
+    A second vote cannot waive a source hold. Count plausible alternatives,
+    not the size of the search results, the grant amount or routine warnings.
+    """
+    owner = selected(case, vote)
+    if not owner:
+        return []
+    item = record["input"]
+    blocked = set(item["target_donors"]) | set(item.get("donors", ()))
+    if owner in blocked:
+        return []
+    entries = record["facts"]["candidates"]
+    require(owner in entries and {c["ein"] for c in case["candidates"]} == set(entries),
+            "Changed challenge candidates")
+    flags = []
+    if vote["confidence"] != "high" or vote["reason"] != "identity":
+        flags.append("uncertain")
+    if rank and rank.get("lead") and rank["lead"] != owner:
+        flags.append("rank")
+    label, place = item["label"], item["place"]
+    chosen = next(c for c in case["candidates"] if c["ein"] == owner)
+    if not place or relationship(label, name_key(chosen["legal"])) not in _CLOSE:
+        flags.append("identity_variation")
+    years = set(item["years"])
+    def locations(ein):
+        return {r["year"] for r in entries[ein]["returns"]
+                if r["kind"] == "returns_org_name" and r["year"] in years
+                and place and r["place"] == place}
+
+    own_sites = locations(owner)
+    for other in case["candidates"]:
+        ein = other["ein"]
+        if ein == owner or ein in blocked:
+            continue
+        title = name_key(other["legal"])
+        other_sites = locations(ein)
+        local = bool(place and (other["site"] == place or other_sites))
+        if relationship(label, title) in _CLOSE or (
+                local and (related_label(label, title) or _shared_institution(label, title))):
+            flags.append("competing_identity")
+        # A different organization occupies the grant address during the
+        # payment year and the selected recipient has no filing there.
+        if other_sites - own_sites:
+            flags.append("competing_site")
+    return sorted(set(flags))
+
+
 def prepare(folder, primary, main, evidence, work, xml_root, originals, release, *,
-            threshold=1_000_000, ranks=None, all_picks=False):
+            threshold=None, ranks=None, all_picks=False, holds=None, dated_main=None, dated_evidence=None):
+    from grant_review_acceptance import review_selection
     from grant_review_role import context as narrative
     from grant_review_scale import context as scale
 
@@ -68,10 +122,25 @@ def prepare(folder, primary, main, evidence, work, xml_root, originals, release,
                 and original["xml_amount"] == original["amount"]
                 and sorted(item["ids"]) == sorted(g["id"] for g in original["grants"])
                 and "challenge" not in record["facts"], "Protected or unverified challenge")
-        flags = risk(case, vote, original["amount"], threshold=threshold,
-                     rank=ranks[key] if ranks is not None else None)
-        if not flags and not all_picks:
+        rank = ranks[key] if ranks is not None else None
+        if holds is not None and holds[key]:
+            from grant_review_acceptance import PRACTICAL_SITE_NOTES
+            if set(holds[key]) - PRACTICAL_SITE_NOTES:
+                continue
+        if selected(case, vote) in set(item["target_donors"]) | set(item.get("donors", ())):
             continue
+        flags = selective_reasons(case, vote, record, rank=rank)
+        if threshold is not None:  # Explicit legacy broad-screen override.
+            flags = risk(case, vote, original["amount"], threshold=threshold, rank=rank)
+        if threshold is not None and not flags and not all_picks:
+            continue
+        if threshold is None and not all_picks:
+            preflight = review_selection(main, work, evidence, xml_root, record, original, case, vote,
+                                         holds=holds[key] if holds is not None else (), rank=rank,
+                                         dated_main=dated_main, dated_evidence=dated_evidence)
+            if not preflight["needs_second"]:
+                continue
+            flags = preflight.get("challenge_reasons", flags)
         screened[key] = flags
         # Both extractors run for every selected group, with no access to the primary vote.
         record["facts"]["challenge"] = dict(source=narrative(xml_root, record, original),

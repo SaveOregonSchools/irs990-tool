@@ -3,6 +3,7 @@
 from contextlib import closing
 from copy import deepcopy
 from hashlib import sha256
+import os
 import sqlite3
 
 import pytest
@@ -92,6 +93,19 @@ def test_proof_exact_bytes_private_and_read_only(source, large):
     proof["crowded"] = True
     omitted = " ".join(messages(proof, []))
     assert "limit" in omitted and "competing" in omitted and "C7" not in omitted
+
+
+def test_same_size_and_timestamp_cannot_reuse_another_donor_header(source):
+    db, path, record = source
+    db.execute("PRAGMA query_only=ON")
+    row, = candidates(db, record, {})[0][EIN]
+    path.write_bytes(xml(large=True))
+    stamp = path.stat()
+    assert verify(db, path.parent, row)
+    path.write_bytes(xml(large=True, donor=TARGET))
+    os.utime(path, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+    assert (path.stat().st_size, path.stat().st_mtime_ns) == (stamp.st_size, stamp.st_mtime_ns)
+    assert verify(db, path.parent, row) is None
 
 
 @pytest.mark.parametrize("large", [False, True])

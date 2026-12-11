@@ -60,8 +60,14 @@ def test_membership_and_prior_holds(monkeypatch):
     assert route() == "protected"
 
 
+def test_optional_donor_time_gaps_do_not_block_a_choice():
+    record, _, _ = row()
+    record["facts"]["corroboration"]["period_gaps"] = {"A": [2015, 2019]}
+    assert check_choice(record, "A") == "source_review"
+
+
 @pytest.mark.parametrize("issue,expected", [
-    ("conflicts", "source_conflict"), ("period_gaps", "period_review"), ("filings", "period_review")])
+    ("conflicts", "source_conflict"), ("filings", "period_review")])
 def test_source_veto_survives_selection_and_follow_up(monkeypatch, issue, expected):
     record, original, gate = row()
     context = record["facts"]["corroboration"]

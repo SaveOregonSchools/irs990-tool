@@ -129,6 +129,8 @@ def study(tmp_path, monkeypatch):
 
     monkeypatch.setitem(sys.modules, "grant_review_role", SimpleNamespace(context=narrative))
     monkeypatch.setitem(sys.modules, "grant_review_scale", SimpleNamespace(context=scale))
+    import grant_review_acceptance as acceptance
+    monkeypatch.setattr(acceptance, "review_selection", lambda *a, **kw: {"needs_second": True})
     monkeypatch.setattr(challenge, "protected", lambda *_: "")
     monkeypatch.setattr(challenge, "decisions", ballots)
     monkeypatch.setattr(challenge, "trial", fake_trial)
@@ -137,11 +139,21 @@ def study(tmp_path, monkeypatch):
                            votes=votes, bill=bill, originals=originals, calls=calls)
 
 
+def test_dated_name_variant_routes_even_without_initial_risk_flags(study, monkeypatch):
+    import grant_review_acceptance as acceptance
+    monkeypatch.setattr(challenge, "selective_reasons", lambda *args, **kw: [])
+    monkeypatch.setattr(acceptance, "review_selection", lambda *a, **kw: {
+        "needs_second": True, "challenge_reasons": ["dated_name_variant"]})
+    receipt = challenge.prepare(*study.args)
+    assert receipt["reasons"] == {"G7": ["dated_name_variant"]}
+    assert [case["case_id"] for case in challenge.checked_cases(study.dest)] == ["G7"]
+
+
 def test_independent_context_blind_to_primary_rank_and_vote(study):
     s = study
     receipt = challenge.prepare(*s.args, ranks={"G7": {"lead": B}})
     assert s.calls == ["source", "scale"]
-    assert receipt["reasons"] == {"G7": ["competition", "rank"]}
+    assert receipt["reasons"] == {"G7": ["competing_identity", "rank"]}
     assert receipt["votes"] == sha256(json.dumps(s.votes, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
     assert receipt["seal"] == digest(s.dest / "manifest.json")
     blind, = challenge.checked_cases(s.dest)
@@ -211,6 +223,33 @@ def test_replay_rejects_changes_before_any_second_model(study, change):
     with pytest.raises(ValueError):
         challenge.execute(s.dest, s.root, budget=1)
     assert "trial" not in s.calls and not (s.dest / "comparison.json").exists()
+
+
+def test_failed_evidence_self_or_hard_hold_never_spends_on_a_challenge(study, monkeypatch):
+    import grant_review_acceptance as acceptance
+    monkeypatch.setattr(acceptance, "review_selection", lambda *a, **kw: {"needs_second": False})
+    assert challenge.prepare(*study.args) is None
+    assert challenge.prepare(*study.args, holds={"G7": ["manual"]}, all_picks=True) is None
+    study.records["G7"]["input"]["target_donors"] = [A]
+    write(study.root / "audit.json", study.records)
+    assert challenge.prepare(*study.args, all_picks=True) is None
+    assert not study.calls and not study.dest.exists()
+
+
+def test_selective_challenge_considers_real_competitors_not_result_count():
+    r = record()
+    other = r["facts"]["candidates"][B]
+    other["bmf"][0].update(name="TOWN GARDENS")
+    assert challenge.selective_reasons(present(r), vote(), r) == []
+    other["returns"].append(dict(kind="returns_org_name", name="TOWN GARDENS", year=2024, place=SITE))
+    assert challenge.selective_reasons(present(r), vote(), r) == ["competing_site"]
+    r["facts"]["candidates"][A]["returns"] = [dict(other["returns"][0], name="WILLOW SCHOOL")]
+    assert challenge.selective_reasons(present(r), vote(), r) == []
+    other["bmf"][0].update(name="WILLOW SCHOOL", place="NY10001|NEW YORK|1 AVE")
+    assert challenge.selective_reasons(present(r), vote(), r) == ["competing_identity"]
+    r["input"]["target_donors"] = [B]
+    assert challenge.selective_reasons(present(r), vote(), r) == []
+    assert challenge.selective_reasons(present(r), vote(confidence="medium"), r) == ["uncertain"]
 
 
 def test_abstentions_never_trigger_a_challenge_even_in_all_picks_mode(study):

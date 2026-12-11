@@ -17,9 +17,9 @@ import resolve_grant_recipients as resolver
 from test_incremental_grant_matching import clone_fixture, raw_main
 
 
-TRUST = "333333333"
-SCHOOL = "444444444"
-PLAN = "555555555"
+TRUST = "331234567"
+SCHOOL = "441234567"
+PLAN = "551234567"
 
 
 def chain_fixture(root, ordinary=48):

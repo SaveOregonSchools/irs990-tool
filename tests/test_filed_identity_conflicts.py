@@ -15,7 +15,8 @@ import rebuild_irs990_slim_clean as loader
 import resolve_grant_recipients as resolver
 
 
-REPORTED = "123456789"
+# Use a plausible identifier. The sequential placeholder is intentionally ignored.
+REPORTED = "123456781"
 COMPETITOR = "234567890"
 
 
@@ -55,7 +56,7 @@ def test_two_eins_need_consistent_primary_evidence():
 def test_source_import_preserves_full_name_real_dba_and_own_tax_class(tmp_path):
     path=tmp_path/"return.xml"
     body="""<Return><ReturnHeader><ReturnTypeCd>990</ReturnTypeCd><TaxYr>2023</TaxYr><Filer>
-      <EIN>123456789</EIN><BusinessName><BusinessNameLine1Txt>Coastal University</BusinessNameLine1Txt>
+      <EIN>123456781</EIN><BusinessName><BusinessNameLine1Txt>Coastal University</BusinessNameLine1Txt>
       <BusinessNameLine2Txt>Health Trust</BusinessNameLine2Txt></BusinessName></Filer></ReturnHeader>
       <ReturnData><IRS990><DoingBusinessAsName><BusinessNameLine1Txt>Employee Trust</BusinessNameLine1Txt></DoingBusinessAsName>
       <Organization501cInd organization501cTypeTxt="9">X</Organization501cInd></IRS990>
@@ -114,7 +115,13 @@ def test_a_missing_previously_competing_filer_keeps_the_grant_open(remaining):
                  filed_tax_year=2023, tax_year=2023, return_type="990", purpose_of_grant_txt="Operations",
                  ircsection_desc="501(c)(3)", cash_grant_amt=100, non_cash_assistance_amt=0)
     options = resolver.parse_args([])
-    assert resolver.resolve_with_options(grant, idx, options).resolved_ein == remaining
+    first = resolver.resolve_with_options(grant, idx, options)
+    # Even before comparison history exists, a different exact name and site
+    # cannot silently replace a filed EIN that is missing from the index.
+    if remaining == REPORTED:
+        assert first.resolved_ein == REPORTED
+    else:
+        assert (first.resolved_ein, first.match_method) == ("", conflict.HOLD)
     idx.comparisons[resolver.comparison_key(grant)] = {COMPETITOR}
     result = resolver.resolve_with_options(grant, idx, options)
     assert (result.resolved_ein, result.match_method) == ("", conflict.HOLD)
@@ -246,7 +253,7 @@ def test_new_competing_eins_use_originals_in_the_same_update_and_roll_back_a_bad
 def test_independently_named_candidates_in_the_grant_makers_own_return():
     import grant_filing_disclosures as declarations
     xml=ElementTree.fromstring("""<Return><ReturnData><IRS990ScheduleR>
-        <IdRelatedTaxExemptOrgGrp><EIN>123456789</EIN><BusinessName>River Trust</BusinessName></IdRelatedTaxExemptOrgGrp>
+        <IdRelatedTaxExemptOrgGrp><EIN>123456781</EIN><BusinessName>River Trust</BusinessName></IdRelatedTaxExemptOrgGrp>
         <IdRelatedTaxExemptOrgGrp><EIN>234567890</EIN><BusinessName>Community Fund</BusinessName></IdRelatedTaxExemptOrgGrp>
         </IRS990ScheduleR><IRS990ScheduleI><IdRelatedTaxExemptOrgGrp><EIN>777777777</EIN><BusinessName>Community Fund</BusinessName>
         </IdRelatedTaxExemptOrgGrp></IRS990ScheduleI></ReturnData></Return>""")
@@ -325,7 +332,7 @@ def test_new_donor_evidence_and_a_colocated_claimant_reopen_a_short_name(tmp_pat
         with closing(sqlite3.connect(db)) as c:
             return c.execute("SELECT resolved_ein,match_method FROM grant_recipient_resolved WHERE grant_id=10").fetchone()
     resolver.main(["--db",str(prior),"--full-refresh","--track-updates"])
-    assert result(prior) == ("",conflict.DONOR_PENDING)
+    assert result(prior) == (REPORTED, conflict.DONOR_PENDING)
     clone_fixture(prior,updated)
     with closing(sqlite3.connect(updated)) as c:
         declarations.store(c,"grantor","b"*64,[(REPORTED,"Alder Housing","IdRelatedTaxExemptOrgGrp")])

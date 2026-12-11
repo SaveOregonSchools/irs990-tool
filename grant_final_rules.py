@@ -12,7 +12,7 @@ from grant_review_stage import check_choice
 from grant_source_screen import screen
 from release_bundle import require
 
-VERSION = "grant-supervised-1.3"
+VERSION = "grant-supervised-2.0"
 EXACT = {"exact", "spacing"}
 
 
@@ -22,12 +22,49 @@ def decision(level, reason, *, ein="", proof=None):
     return dict(level=level, reason=reason, ein=ein, proof=proof or {})
 
 
+def filed_dispute(main, grants, reported):
+    """Return a local comparison for explicit first-pass conflicts, never an AI ballot.
+
+    Only read first-pass evidence after a verified, unmasked original supplied
+    the EIN. Never promote a previous inferred match to a source assertion.
+    """
+    if main is None or not main.execute(
+            "SELECT 1 FROM sqlite_schema WHERE name='grant_recipient_resolved'").fetchone():
+        return None
+    rivals, disputed = set(), []
+    for g in grants:
+        row = main.execute(
+            """SELECT recipient_reported_ein, match_status, match_method, resolved_ein, warning_flags
+               FROM grant_recipient_resolved WHERE grant_id=? AND filing_id=?""",
+            (g["id"], g["filing"]),
+        ).fetchone()
+        if not row or valid_ein(row[0]) != reported:
+            return decision("E", "inconsistent_filed_source")
+        _, status, method, selected, flags = row
+        if status not in {"conflicting_ein_match", "possible_bad_ein_corrected"} and not (
+                selected and selected != reported and (status == "name_address_high_confidence"
+                or method in {"name_address_zip_exact", "name_address_city_state_exact"})):
+            continue
+        disputed.append(g["id"])
+        rivals.add(valid_ein(selected))
+        for token in (flags or "").split(";"):
+            key, _, value = token.strip().partition("=")
+            if key in {"competing_ein", "compared_filed_ein"}:
+                rivals.add(valid_ein(value))
+    if disputed:
+        options = [{"ein": reported, "source": "as_filed"}]
+        options.extend({"ein": e, "source": "first_pass_lead"} for e in sorted(rivals - {"", reported}))
+        return decision("E", "filed_identity_conflict",
+                        proof={"grants": disputed, "review_candidates": options})
+    return None
+
+
 def intake(original, main=None):
-    """Preserve the original field separately. Mixed, invalid and self EINs cannot be accepted."""
+    """Route unusable values as missing. Keep the original text for the audit."""
     kind = classify(original, main)
     grants = original["grants"]
     ids = [valid_ein(r.get("reported")) for r in grants]
-    if "reported" in kind["signals"]:
+    if any(ids):
         if not all(ids) or len(set(ids)) != 1:
             return kind, decision("E", "invalid_or_mixed_filed_ein")
         if ids[0] in {valid_ein(t["donor"]) for t in grants}:
@@ -39,7 +76,8 @@ def intake(original, main=None):
         # not an independent confirmation of ownership or nonprofit eligibility.
         if kind["category"] in ("individual", "aggregate"):
             return kind, decision("E", "check_filed_payee_role")
-        return kind, decision("A", "as_filed", ein=ids[0])
+        conflict = filed_dispute(main, grants, ids[0])
+        return kind, conflict or decision("A", "as_filed", ein=ids[0])
     if kind["hold"]:
         outside = kind["category"] in ("aggregate", "individual", "foreign", "public_school",
                                        "business", "government")
@@ -210,16 +248,14 @@ def resolve(main, evidence, root, record, original, gate, headers, *, manual_hol
     issue = filing_conflict(main, original, owner)
     if issue:
         return kind, decision("E", issue)
-    issue = site_issue(main, evidence, item, owner)
-    if issue:
-        return kind, decision("E", issue)
     role = verify_role(main, root, record, [owner])
     if any(x["kind"] == "formed_later" for x in role.get(owner, ())):
         return kind, decision("E", "formed_later")
-    reports = collect_dated(evidence, main, root, record, owner)
-    if (reports["competing"] or reports["crowded"] or reports["unverified"]
-            or set(reports["verified"]) - {owner}):
-        return kind, decision("E", "conflicting_or_incomplete_reports")
-    result = dated_proof(main, item, owner, record["facts"]["candidates"][owner], headers,
-                         reports["verified"].get(owner, []))
-    return kind, result or decision("E", "insufficient_dated_evidence")
+    from grant_review_identity import evaluate
+    finding = evaluate(main, evidence, root, item, owner, record)
+    if finding["passed"] and not finding["challenge_reasons"]:
+        return kind, decision("B", "supported_recipient_identity", ein=owner, proof=finding)
+    if finding["passed"]:
+        return kind, decision("D", "needs_adjudication", proof=finding)
+    return kind, decision("E", next(iter(finding["issues"]), "insufficient_identity_evidence"),
+                          proof=finding)

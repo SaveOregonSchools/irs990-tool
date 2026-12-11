@@ -30,10 +30,32 @@ def _filed_hold(original, kind):
     flags = set(original.get("flags", ()))
     for row in rows:
         flags.update(row.get("flags", ()))
-    holds.update(flags.intersection(_HOLD))
+    # A delivery-site variation or generic pass-through flag alone does not
+    # contradict the EIN explicitly identifying the paid recipient.
+    holds.update(flags.intersection(_HOLD) - {"delivery_site_varies", "fiscal_or_pass_through"})
     if "intermediary" in kind["signals"]:
         holds.add("intermediary_review")
     return min(holds, default="")
+
+
+def _registry_dispute(work, original, ein):
+    if work is None:
+        return None
+    import grant_ai_assist_v1 as matching
+    leads = set()
+    checked = set()
+    for row in original["grants"]:
+        street, _, city, state, zipcode = row.get("address") or ("", "", "", "", "")
+        key = (matching.normalize_name(" ".join(filter(None, (row.get("name1"), row.get("name2"))))),
+               matching.normalize_address(street), matching.norm_upper(city), matching.norm_upper(state),
+               matching.zip5(zipcode))
+        if key not in checked:
+            checked.add(key)
+            leads.update(matching.filed_site_rivals(work, "org_identity", ein, *key))
+    if leads:
+        return decision("E", "filed_identity_conflict", proof={"review_candidates": [
+            {"ein": ein, "source": "as_filed"}, *({"ein": e, "source": "name_and_site"} for e in sorted(leads))]})
+    return None
 
 
 def prepare_batch(main, work, evidence, root, originals, names, model, *, manual=(),
@@ -57,6 +79,8 @@ def prepare_batch(main, work, evidence, root, originals, names, model, *, manual
             hold = _filed_hold(original, kind)
             if hold:
                 result = decision("E", hold)
+            else:
+                result = _registry_dispute(work, original, result["ein"]) or result
         if result:
             # A is the donor's assertion only, never update an existing link.
             out[key] = dict(recipient=kind, **result)

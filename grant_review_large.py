@@ -84,7 +84,7 @@ def _schedule(data):
 
 
 @lru_cache(maxsize=4096)
-def _bound(path, size, modified):
+def _bound(path, size, digest):
     if not 0 < size <= _MAX_FILE:
         return None
     with path.open("rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as data:
@@ -100,22 +100,31 @@ def _bound(path, size, modified):
             begin, end = _schedule(data)
         except (ValueError, ExpatError, LookupError):
             return None
-        return (begin, end, header.findtext("Filer/EIN"), header.findtext("TaxYr"), sha256(data).hexdigest())
+        if sha256(data).hexdigest() != digest:
+            return None
+        return begin, end, header.findtext("Filer/EIN"), header.findtext("TaxYr")
 
 
 def verify_large(path, root, row, amounts, amount):
     """Only recognize a unique, complete paid row. Keep its XML location private."""
     stat = path.stat()
     stamp = stat.st_size, stat.st_mtime_ns
-    meta = _bound(path, *stamp)
-    if not meta:
-        return None
-    start, end, donor, yr, digest = meta
-    if donor != row["donor"] or yr != str(row["year"]):
+    if not 0 < stat.st_size <= _MAX_FILE:
         return None
     token = b"<RecipientEIN>" + row["ein"].encode("ascii") + b"</RecipientEIN>"
     matches = []
     with path.open("rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as data:
+        # NTFS writes can share both length and modified time. Bind cached
+        # schedule boundaries and the donor to the bytes being searched.
+        if len(data) != stat.st_size:
+            return None
+        digest = sha256(data).hexdigest()
+        meta = _bound(path, len(data), digest)
+        if not meta:
+            return None
+        start, end, donor, yr = meta
+        if donor != row["donor"] or yr != str(row["year"]):
+            return None
         pos = start
         for _ in range(129):
             i = data.find(token, pos, end)

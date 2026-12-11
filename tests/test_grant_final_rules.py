@@ -18,7 +18,10 @@ def payment(ein=OWNER, **extra):
 def test_filed_and_missing_are_distinct():
     make = lambda *rows: intake(dict(grants=rows, verified=True))[1]
     assert make(payment())["level"] == "A"
-    for row in [payment("000000000"), payment("459183271"), payment(recipient_person_nm="X")]:
+    for invalid in ("000000000", "123456789", "bad548941231", "00-2345678"):
+        assert make(payment(invalid)) is None
+        assert make(payment(), payment(invalid))["reason"] == "invalid_or_mixed_filed_ein"
+    for row in [payment("459183271"), payment(recipient_person_nm="X")]:
         assert make(row)["level"] == "E" and not make(row)["ein"]
     assert make(payment(), payment(""))["reason"] == "invalid_or_mixed_filed_ein"
     assert make(payment("", country="MX"))["level"] == "F"
