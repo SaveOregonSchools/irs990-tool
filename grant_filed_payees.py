@@ -37,6 +37,17 @@ def available(conn):
     return True
 
 
+def person_only_sql(alias):
+    """SQLite TRIM defaults to ASCII space. Match Python strip even on tabs and NBSP."""
+    if alias not in ("g", "person_payee"):
+        raise ValueError("Invalid grant alias")
+    whitespace = "char(9,10,11,12,13,28,29,30,31,32,133,160,5760,8192,8193,8194,8195,8196,8197,8198,8199,8200,8201,8202,8232,8233,8239,8287,12288)"
+    def trimmed(name):
+        return f"trim(coalesce({alias}.{name},''),{whitespace})"
+    return (f"({trimmed('recipient_person_nm')}<>'' AND {trimmed('business_name_line1_txt')}='' "
+            f"AND {trimmed('business_name_line2_txt')}='')")
+
+
 def snapshot(conn):
     """Bind sparse field evidence separately from older raw-grant fingerprints."""
     if not available(conn):

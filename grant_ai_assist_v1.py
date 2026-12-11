@@ -158,6 +158,7 @@ import json
 import math
 import os
 import re
+from contextlib import closing
 import sqlite3
 import sys
 import time
@@ -1242,10 +1243,22 @@ def target_where_for_signatures(args: argparse.Namespace) -> Tuple[str, List[Any
     return "WHERE " + " AND ".join(clauses), params
 
 
-def iter_signature_source_rows(conn: sqlite3.Connection, args: argparse.Namespace) -> Iterator[sqlite3.Row]:
+def iter_signature_source_rows(conn: sqlite3.Connection, args: argparse.Namespace, *, skip_existing=False,
+                               pending=None, repair=False) -> Iterator[sqlite3.Row]:
     if not table_exists(conn, RESOLVED_TABLE):
         raise RuntimeError(f"Missing {RESOLVED_TABLE}. Run resolve_grant_recipients_v2.py first.")
     where, params = target_where_for_signatures(args)
+    if "recipient_person_nm" in _table_columns(conn, "main.grants"):
+        # A person-name entry with a reported EIN may have bypassed the first-pass
+        # held status. Never attach that payment to a blank-name AI group.
+        where += " AND NOT " + grant_filed_payees.person_only_sql("g")
+    source = f"{RESOLVED_TABLE} rr"
+    if pending and repair:
+        source = f"{pending} p CROSS JOIN {source} ON rr.grant_id=p.grant_id"
+    elif pending:
+        where += f" AND NOT EXISTS (SELECT 1 FROM {pending} p WHERE p.grant_id=rr.grant_id)"
+    if skip_existing:
+        where += f" AND NOT EXISTS (SELECT 1 FROM {SIG_GRANT_TABLE} m WHERE m.grant_id=rr.grant_id)"
     limit = ""
     if args.limit:
         limit = f"LIMIT {int(args.limit)}"
@@ -1258,7 +1271,7 @@ def iter_signature_source_rows(conn: sqlite3.Connection, args: argparse.Namespac
       COALESCE(g.us_address_line1_txt, g.foreign_address_line1_txt) AS recipient_street,
       CASE WHEN g.us_state_abbreviation_cd IS NOT NULL AND TRIM(g.us_state_abbreviation_cd) <> '' THEN 'US'
            ELSE COALESCE(g.foreign_country_cd, '') END AS recipient_country
-    FROM {RESOLVED_TABLE} rr
+    FROM {source}
     LEFT JOIN grants g ON g.id = rr.grant_id
     {where}
     ORDER BY rr.grant_id
@@ -1352,13 +1365,30 @@ def insert_signature_batch(conn: sqlite3.Connection, sigs: Sequence[SigAgg], map
 
 
 def cmd_build_signatures(args: argparse.Namespace) -> None:
-    conn = connect(args.db, readonly=False, exclusive=True)
+    with closing(connect(args.db, readonly=False, exclusive=True)) as conn:
+        _build_signatures(conn, args)
+
+
+def _build_signatures(conn, args):
+    from itertools import chain
+    from grant_person_groups import rebuild
+    pending = rebuild(conn, _split_qualified_name(SIG_TABLE)[0] or "main")
+    has_repair = conn.execute(f"SELECT 1 FROM {pending} LIMIT 1").fetchone()
     create_signature_schema(conn, full_refresh=args.full_refresh, create_indexes=not args.full_refresh)
     sigs: Dict[str, SigAgg] = {}
     mappings: List[Tuple[str, int]] = []
     processed = 0
     started = time.time()
-    for r in iter_signature_source_rows(conn, args):
+    streams = [iter_signature_source_rows(conn, args, skip_existing=not args.full_refresh,
+                                          pending=pending if has_repair else None)]
+    if has_repair:
+        # Changed legacy groups can have older members outside this run's ID or dollar scope.
+        repair_args = argparse.Namespace(**vars(args))
+        for option in ("min_grant_id", "max_grant_id", "min_total_amount", "state", "limit"):
+            setattr(repair_args, option, None)
+        streams.append(iter_signature_source_rows(conn, repair_args, pending=pending, repair=True,
+                                                 skip_existing=not args.full_refresh))
+    for r in chain.from_iterable(streams):
         reported_ein = usable_reported_ein(r["recipient_reported_ein"])
         recipient_name = clean_text(r["recipient_reported_name"])
         name_norm = normalize_name(recipient_name)
@@ -1418,6 +1448,9 @@ def cmd_build_signatures(args: argparse.Namespace) -> None:
     if args.full_refresh:
         print("Bulk signature build complete; creating signature indexes after load...", flush=True)
         create_signature_indexes(conn)
+    if has_repair:
+        conn.execute(f"DELETE FROM {pending}")
+        conn.commit()
     elapsed = max(1.0, time.time() - started)
     sig_count = conn.execute(f"SELECT COUNT(*) FROM {SIG_TABLE}").fetchone()[0]
     map_count = conn.execute(f"SELECT COUNT(*) FROM {SIG_GRANT_TABLE}").fetchone()[0]
@@ -2679,6 +2712,10 @@ def changed_adjudication_evidence_sql():
 def iter_signatures_for_adjudication(conn: sqlite3.Connection, args: argparse.Namespace, *, prioritize: bool = True) -> Iterator[sqlite3.Row]:
     clauses = [f"EXISTS (SELECT 1 FROM {CAND_TABLE} c WHERE c.signature_hash = s.signature_hash)"]
     params: List[Any] = []
+    if "recipient_person_nm" in _table_columns(conn, "main.grants"):
+        clauses.append(f"""NOT EXISTS (SELECT 1 FROM {SIG_GRANT_TABLE} m
+            CROSS JOIN main.grants person_payee ON person_payee.id=m.grant_id
+            WHERE m.signature_hash=s.signature_hash AND {grant_filed_payees.person_only_sql('person_payee')})""")
     if not args.regenerate:
         clauses.append(f"NOT EXISTS (SELECT 1 FROM {DECISION_TABLE} d WHERE d.signature_hash = s.signature_hash)")
     if filed_reviews.exists(conn):
@@ -8115,6 +8152,8 @@ def _create_final_view(conn: sqlite3.Connection) -> None:
     hold_condition = ""
     if "match_status" in _table_columns(conn, RESOLVED_TABLE):
         hold_condition = f" AND rr.match_status IS NOT '{grant_filed_payees.STATUS}'"
+    if "recipient_person_nm" in _table_columns(conn, "main.grants"):
+        hold_condition += f" AND NOT EXISTS (SELECT 1 FROM main.grants person_payee WHERE person_payee.id=aa.grant_id AND {grant_filed_payees.person_only_sql('person_payee')})"
     references = nonspecific.refresh_catalog(conn)
     if references and not filed_reviews.exists(conn):
         filed_reviews.create_schema(conn)
@@ -8518,6 +8557,8 @@ def remove_superseded_reported_shortcuts(conn: sqlite3.Connection) -> int:
 def _applied_source_sql(min_confidence: Optional[float], *, conn=None) -> Tuple[str, List[Any]]:
     where = "WHERE d.auto_accept=1 AND d.validation_status='ok' AND d.selected_ein IS NOT NULL AND d.selected_ein <> ''"
     columns = _table_columns(conn, RESOLVED_TABLE) if conn is not None else set()
+    if conn is not None and "recipient_person_nm" in _table_columns(conn, "main.grants"):
+        where += f" AND NOT EXISTS (SELECT 1 FROM main.grants person_payee WHERE person_payee.id=sg.grant_id AND {grant_filed_payees.person_only_sql('person_payee')})"
     # A reviewed signature can span many grantmakers. Reject only this
     # donor's payment, leaving the decision and every other member intact.
     if "grantor_ein" in columns:
@@ -8623,6 +8664,8 @@ def _install_staged_applied_layer(
 
 
 def reported_grant_signature(example):
+    if example.get("person_group"):
+        return example["person_group"]
     return signature_from_parts(example["reported_ein"], normalize_name(example["name"]),
         normalize_address(example["street"]), example["city"], example["state"], example["zip5"], example["country"])
 

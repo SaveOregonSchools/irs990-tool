@@ -154,7 +154,7 @@ def displayed_example(raw):
     def location(domestic, foreign):
         return resolver.clean_text(raw[domestic] if raw[domestic] is not None else raw[foreign])
 
-    return {
+    example = {
         "name": resolver.join_name(raw["business_name_line1_txt"], raw["business_name_line2_txt"]),
         "reported_ein": resolver.digits9(raw["recipient_ein"]),
         "street": location("us_address_line1_txt", "foreign_address_line1_txt"),
@@ -166,6 +166,13 @@ def displayed_example(raw):
         "sample_grantor_name": resolver.clean_text(raw["donor_name"]),
         "sample_purpose": resolver.clean_text(raw["purpose_of_grant_txt"]),
     }
+    if "recipient_person_nm" in raw.keys() and raw["recipient_person_nm"]:
+        from grant_person_groups import person_signature_from_grant
+        group = person_signature_from_grant(raw)
+        if group:
+            # Bind evidence to the current payee without putting their name into a packet.
+            example["person_group"] = group
+    return example
 
 
 def filed_xml_sha256(conn, filing, relative_path=None):

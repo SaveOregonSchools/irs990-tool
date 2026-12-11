@@ -173,6 +173,7 @@ def excluded_pairs(conn):
 
 def enforce_first_pass_exclusions(conn):
     """Archive and withdraw an excluded EIN wherever the first pass supplied it."""
+    from grant_person_groups import person_signature_from_grant
     by_ein = {}
     for key, ein in excluded_pairs(conn):
         by_ein.setdefault(ein, set()).add(key)
@@ -180,10 +181,11 @@ def enforce_first_pass_exclusions(conn):
     for ein, keys in by_ein.items():
         # Read the indexed EIN range before updating it. Only the typically small
         # subset that actually matches an excluded recipient needs to be retained.
-        for row in conn.execute(f"""SELECT r.*, coalesce(g.us_address_line1_txt,g.foreign_address_line1_txt) AS street,
+        for row in conn.execute(f"""SELECT r.*, g.*, coalesce(g.us_address_line1_txt,g.foreign_address_line1_txt) AS street,
                 CASE WHEN trim(coalesce(g.us_state_abbreviation_cd,''))<>'' THEN 'US' ELSE coalesce(g.foreign_country_cd,'') END AS country
                 FROM {resolver.RESOLVED_TABLE} r CROSS JOIN grants g ON g.id=r.grant_id WHERE r.resolved_ein=?""", (ein,)):
-            key = enhanced.signature_from_parts(enhanced.digits9(row["recipient_reported_ein"]),
+            person_key = person_signature_from_grant(row) if "recipient_person_nm" in row.keys() else None
+            key = person_key or enhanced.signature_from_parts(enhanced.digits9(row["recipient_reported_ein"]),
                 enhanced.normalize_name(row["recipient_reported_name"]), enhanced.normalize_address(row["street"]),
                 enhanced.norm_upper(row["recipient_city"]), enhanced.norm_upper(row["recipient_state"]),
                 enhanced.zip5(row["recipient_zip"]), enhanced.norm_upper(row["country"]))

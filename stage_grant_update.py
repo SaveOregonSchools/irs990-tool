@@ -21,6 +21,7 @@ import grant_ai_assist_v1 as ai
 import grant_ai_batch_worker as batch_worker
 import grant_recipient_source_reviews as filed_reviews
 import grant_nonspecific_recipients as nonspecific
+import grant_person_groups as person_groups
 from plan_grant_update import file_digest
 
 
@@ -263,6 +264,10 @@ def sqlite_stamp(path):
 
 def input_hashes(a):
     files = [a.bmf_dir / n for n in ai.BMF_FILES] + archives(a.archive_root)
+    # A resumed signature step and its consumers must use the same grouping policy.
+    files.extend(ROOT / name for name in ("grant_person_groups.py", "grant_filed_payees.py",
+                                           "grant_ai_assist_v1.py", "grant_review_evidence.py",
+                                           "grant_resolver_updates.py"))
     if getattr(a, "filed_recipient_reviews", None):
         files.append(a.filed_recipient_reviews)
     if getattr(a, "payee_evidence", None):
@@ -329,6 +334,11 @@ def verify_stage(a):
         fast, balanced = ai._require_candidate_generation_run_chain(conn)
         ai._require_candidate_generation_consistency(conn, fast, balanced)
         ai._require_signature_grant_coverage(conn)
+        if conn.execute(f"SELECT 1 FROM {ai.GRANT_WORK_SCHEMA}.{person_groups.PENDING} LIMIT 1").fetchone():
+            raise RuntimeError("Incomplete legacy person-group repair.")
+        if conn.execute(f"""SELECT 1 FROM {ai.GRANT_WORK_SCHEMA}.{person_groups.MEMBERS} p
+                JOIN {ai.SIG_GRANT_TABLE} m ON m.grant_id=p.grant_id LIMIT 1""").fetchone():
+            raise RuntimeError("A filed person-field payment is still in an organizational AI group.")
         ai._require_adjudicated_decision_integrity(conn, True)
         ai._check_filed_grant_exclusions(conn)
         conn.execute(f"SELECT * FROM {ai.FINAL_VIEW} LIMIT 1").fetchone()
