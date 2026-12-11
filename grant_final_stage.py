@@ -108,7 +108,7 @@ def prepare_batch(main, work, evidence, root, originals, names, model, *, manual
             require(expanded["checks"][key]["protection"] == protected(evidence, main, work, row["input"]),
                     "Changed protection")
         results, routes = route_all(main, evidence, root, records, eligible, expanded["checks"],
-                                    headers, enabled=enabled, minimum=minimum)
+                                    headers, enabled=enabled, minimum=minimum, names=names, ranks=ranks)
         out.update(results)
         checks.update(routes)
         require(check_release(evidence, _path(main), _path(work)) == receipt,

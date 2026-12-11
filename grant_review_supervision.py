@@ -98,6 +98,34 @@ def supplement(evidence, main, root, row, original, pointers, ranking):
     return context, "terra"
 
 
+def promoted_review(evidence, main, root, key, row, original, gate, names, ranking):
+    """Admit a challenged deterministic proposal using the actual outgoing ballot."""
+    from grant_dispatch_screen import screen as admission
+
+    item = row["input"]
+    require(gate["route"] == "rules_review" and gate["lead"] in item["eids"],
+            "Expected a challenged rule candidate")
+    result = dict(gate, route="terra", lead="")
+    hold = gate["protection"] or row.get("prior_veto") or next(iter(row["intake"]["holds"]), "") or exclude(row)
+    if hold:
+        return row, dict(result, route=hold)
+    require(original["verified"] and original["amount"] == original["xml_amount"]
+            and original["grants"] and all(g["verified"] for g in original["grants"])
+            and sorted(item["ids"]) == sorted(g["id"] for g in original["grants"]),
+            "Source membership changed")
+    pointers = {}
+    extras = discover(evidence, item, names, proof=pointers)
+    if set(extras) - set(item["eids"]):
+        # The existing proposal and its challenge were resolved on this ballot.
+        # A newly discovered rival must participate in a fresh candidate review.
+        return row, dict(result, route="candidate_set_changed")
+    context, route = supplement(evidence, main, root, row, original, pointers, ranking)
+    updated = dict(row, facts=dict(row["facts"], corroboration=context))
+    result["route"] = route
+    result = admission({key: updated}, {key: original}, {key: result})[key]
+    return updated, result
+
+
 def prepare(evidence, main, work, root, records, originals, checks, names, model):
     """Preserve existing holds. Return a new audit, routing and private proof for this run."""
     require(records and set(records) == set(originals) == set(checks), "Missing supervised records")

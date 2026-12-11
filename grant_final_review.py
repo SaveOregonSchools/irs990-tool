@@ -58,7 +58,9 @@ def ai_route(row, original, *, enabled=False, minimum=0):
 
 
 def route_all(main, evidence, root, records, originals, checks, headers, *, manual=(),
-              enabled=False, minimum=0):
+              enabled=False, minimum=0, names=None, ranks=None):
+    from grant_review_supervision import promoted_review
+
     require(records and records.keys() == originals.keys() == checks.keys()
             and set(manual) <= set(records), "Incomplete review group")
     output, routes = {}, {}
@@ -68,10 +70,14 @@ def route_all(main, evidence, root, records, originals, checks, headers, *, manu
                                manual_hold=key in manual)
         if result["level"] == "D":
             if gate["route"] == "rules_review" and result.get("proof", {}).get("challenge_reasons"):
-                gate.update(route="terra", lead="")
-            route = ai_route(row, originals[key], enabled=enabled, minimum=minimum)
+                ranking = ranks[key] if ranks is not None else {"order": row["input"]["eids"]}
+                row, gate = promoted_review(evidence, main, root, key, row, originals[key], gate, names, ranking)
+                records[key], routes[key] = row, gate
+            route = gate["route"]
+            if route == "terra":
+                route = ai_route(row, originals[key], enabled=enabled, minimum=minimum)
             if route != "terra":
-                result = decision("E", route)
+                result = decision("E", route, proof=result.get("proof"))
         if result["level"] != "D":
             gate["route"] = result["reason"]
         else:
