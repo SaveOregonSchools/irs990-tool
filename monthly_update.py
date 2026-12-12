@@ -352,7 +352,8 @@ def stage(cfg, parent, todo, directory, observation_path):
         step(
             "olms-update",
             lambda: reference.stage_olms(
-                paths["main"], prior["olms"], inputs, paths["olms"], refresh=bool(raw_years)
+                paths["main"], prior["olms"], inputs, paths["olms"], refresh=bool(raw_years),
+                grant_work_path=paths["grants"]
             ),
         )
     reserve.check()

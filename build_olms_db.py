@@ -46,7 +46,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--years", help="Comma-separated years for a rebuild or targeted refresh")
     parser.add_argument("--as-of-date", help="Compliance data-as-of date (YYYY-MM-DD); default is max RECEIVE_DATE")
-    parser.add_argument("--irs-db", default=str(DB_PATH), help="IRS database used for deterministic exact-name matching")
+    parser.add_argument("--irs-db", default=str(DB_PATH), help="IRS database for filing and name evidence")
+    parser.add_argument("--grant-work-db", type=Path,
+                        help="Paired grant workspace for IRS master file exemption checks")
     parser.add_argument("--skip-irs-matching", action="store_true", help="Skip the streaming IRS identity pass")
     parser.add_argument(
         "--skip-counterparty-irs-matching",
@@ -97,6 +99,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         exports_dir=Path(args.exports_dir),
         scope_overrides=Path(args.scope_overrides),
         irs_db_path=Path(args.irs_db),
+        grant_work_path=args.grant_work_db,
         irs_match_overrides=Path(args.irs_match_overrides),
         skip_irs_matching=args.skip_irs_matching,
         match_counterparties=not args.skip_counterparty_irs_matching,

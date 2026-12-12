@@ -3,6 +3,7 @@ import sqlite3
 from contextlib import ExitStack, closing
 from pathlib import Path
 from typing import NamedTuple
+from xml.etree import ElementTree as ET
 from xml.parsers.expat import ExpatError
 
 import common
@@ -35,8 +36,31 @@ def _object_exists(conn, name: str) -> bool:
     return bool(row)
 
 
-def _xml_org_name(inventory, filing_id, ein, first_line, *, main_db=None):
-    """Only the filer header distinguishes a legacy line two from a true DBA."""
+def _form_alias(stream, first):
+    """Read only a direct DBA of the filing organization, never a schedule beneficiary."""
+    from grant_filer_names import DBA_TAGS, FORMS
+    from rebuild_irs990_slim_clean import filer_matching_names
+
+    stack = []
+    for event, node in ET.iterparse(stream, events=("start", "end")):
+        if event == "start":
+            stack.append(node.tag.rsplit("}", 1)[-1])
+            continue
+        if len(stack) == 4 and stack[:2] == ["Return", "ReturnData"] and stack[2] in FORMS:
+            if stack[3] in DBA_TAGS:
+                root = ET.Element("Return")
+                form = ET.SubElement(ET.SubElement(root, "ReturnData"), stack[2])
+                form.append(node)
+                return filer_matching_names(root, first)[1]
+            node.clear()
+        if len(stack) == 3 and stack[:2] == ["Return", "ReturnData"] and stack[2] in FORMS:
+            break
+        stack.pop()
+    return None
+
+
+def _xml_org_name(inventory, filing_id, ein, first_line, *, main_db=None, include_body=False):
+    """Verify the filer before resolving a legacy continuation or an explicit DBA."""
     from grant_pilot_headers import _read_header, _text
     from rebuild_irs990_slim_clean import filer_matching_names
 
@@ -55,8 +79,11 @@ def _xml_org_name(inventory, filing_id, ein, first_line, *, main_db=None):
         if not first or first != " ".join(first_line.split()):
             return None
         legal, alias = filer_matching_names(doc, first)
+        if include_body and not alias:
+            with path.open("rb") as stream:
+                alias = _form_alias(stream, first)
         return legal, alias
-    except (OSError, sqlite3.Error, ValueError, LookupError, ExpatError):
+    except (OSError, sqlite3.Error, ValueError, LookupError, ExpatError, ET.ParseError):
         return None
 
 
@@ -163,6 +190,24 @@ class NameLookup:
             for name, _ in self.resolve(self.select("returns r", clause, batch, "NULL")):
                 result[name.filing_id] = name
         return result
+
+    def legacy_aliases(self, eins):
+        """Recheck older filings for candidate EINs without scanning the entire XML archive."""
+        if not self.available:
+            return
+        with ExitStack() as stack:
+            inventory = self._inventory(stack)
+            if not inventory:
+                return
+            for batch in batches(eins):
+                clause = "WHERE r.ein IN (" + ",".join("?" for _ in batch) + ")"
+                for fid, ein, first, _, legal, alias, *place in self.select(
+                        "returns r", clause, batch, "r.city,r.state,r.zip"):
+                    if not fid or not first or legal or alias:
+                        continue
+                    names = _xml_org_name(inventory, fid, ein, first, main_db=self.conn, include_body=True)
+                    if names and names[1]:
+                        yield FiledName(fid, ein, first, *names, True), *place
 
     def by_year(self, keys, *, labels=None):
         """Use the canonical filing for each (EIN, year). None means latest."""

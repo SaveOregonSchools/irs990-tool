@@ -469,6 +469,7 @@ production database.
 | `refresh_data_stats.py` | Cached web statistics refresh. |
 | `build_olms_db.py` | Atomic OLMS sidecar rebuild and targeted annual refresh. |
 | `olms.py` | OLMS discovery, parsing, audit, derivation, compliance, and matching logic. |
+| `olms_evidence.py` | Filing period, personnel, financial, exemption and address checks for OLMS matching. |
 | `resolve_grant_recipients.py` | Deterministic grant-recipient resolution. |
 | `grant_ai_assist_v1.py` | Enhanced identity, candidates, decisions, adjudication, and final views. |
 | `migrate_grant_work_sidecar.py` | Moves bulky matching work tables out of the main database. |
