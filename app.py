@@ -630,7 +630,8 @@ QUERY_HTML = LAYOUT_START + """
     {% set name_headers = ['org_name', 'dba_name', 'filer_org_name', 'latest_filer_org_name',
       'filer_dba_name', 'grantor_org_name', 'grantor_dba_name', 'grantor_name', 'filer_name',
       'recipient_name', 'reported_recipient_name', 'effective_recipient_name', 'contractor_name',
-      'related_name', 'search_name', 'client_name', 'registrant_name'] %}
+      'related_name', 'search_name', 'client_name', 'registrant_name',
+      'olms_name', 'irs_name', 'irs_legal_name'] %}
     {% if custom_results_html %}
       {{ custom_results_html | safe }}
 

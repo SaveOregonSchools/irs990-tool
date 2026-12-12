@@ -334,12 +334,38 @@ results expand a matching first line using that year's canonical filing and
 keep distinct aliases such as PVJOBS. Contractor and Schedule R names use both
 explicit business-name lines. The risk dashboard checks both contractor lines
 before counting a shared contractor and flags conflicting names in historical
-indexed evidence. Stored network links and OLMS match records remain unchanged.
+indexed evidence. Opening the console leaves stored links untouched. The
+[OLMS matching guide](docs/olms.md#olms-to-irs-matching) covers changes made
+when rebuilding the OLMS crosswalk.
 
 Ask Database exposes the read-only `filer_names` view alongside raw `returns`.
 Prefer an EIN or a short `first_line LIKE '...%'` filter before checking
 `org_name`. A single SQL request can verify up to 500 legacy XML headers.
-The standard query modules instead process full CSV exports in batches.
+The three grant reports read full CSV exports in batches. The combined report
+applies its row cap to paid and then received payments before deduplication.
+Removing duplicates uses a private temporary SQLite file keyed on all original
+output fields. A very large export can require extra temporary disk space.
+
+### Optional exact-name index
+
+Run this in the application environment after selecting a new IRS release, or
+with the staged release's matching `IRS_DB_PATH` and `IRS_GRANT_REVIEW_DB_PATH`.
+
+```sh
+python query_name_index.py
+```
+
+The builder reads the selected databases once and publishes a local index in
+`cache/query-names/`. Allow room for the index and temporary sorting files.
+On a release with 22 million reviewed payments the index used about 870 MiB.
+Keep it local. The builder reuses an existing index for the same inputs.
+
+People Lookup uses the index to find exact contractor and recipient names.
+The risk dashboard also uses it for shared contractors. Each query verifies
+candidate rows against the current source. Substring searches retain their
+original behavior. A missing or outdated index falls back to querying the
+source directly. Rebuild on each host after changing either database to
+restore indexed speed.
 
 The **Fraud & Risk Indicators** page can run in local-only or live-source mode.
 Live mode checks the Federal Audit Clearinghouse (FAC), exact-UEI USAspending
