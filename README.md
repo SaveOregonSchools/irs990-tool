@@ -315,6 +315,15 @@ database.
 Query modules are discovered from `queries/` and reloaded when their files
 change. See [Query Module Guide](queries/README.md) for the plugin contract.
 
+**Nonprofit Deep Dive** searches across both lines of a filed organization
+name. It uses the main database's name index first and can use the optional
+grant-work full-text index for matches inside a name. Older imports sometimes
+stored the second line in the DBA field. When the database lacks a verified
+full name, Deep Dive checks the original XML header if available. It keeps the
+first line when it cannot verify a continuation. Grant tables expand a matching
+first line using the counterparty's filing for that tax year and preserve
+distinct payee labels, EINs, amounts, and grant counts.
+
 The **Fraud & Risk Indicators** page can run in local-only or live-source mode.
 Live mode checks the Federal Audit Clearinghouse (FAC), exact-UEI USAspending
 and SAM.gov records reached through FAC, OpenFEC committee candidates, and the
@@ -368,9 +377,9 @@ before running the workflow. It can take many hours.
 | Artifact | Required to run queries? | Notes |
 |---|---:|---|
 | `irs990.db` | Yes | Main application data and final enhanced grant results. |
-| `irs990_sources.db` | Only for XML downloads | Regenerable inventory of the original XML tree. |
-| Original XML tree | Only for XML downloads/updates | Keep outside Git; configure with `IRS_XML_ROOT`. |
-| `grant_matching_work.db` | No | Preserve to continue enhanced matching without rebuilding working tables. |
+| `irs990_sources.db` | Only for XML downloads | Also locates headers for legacy organization names. |
+| Original XML tree | Only for XML downloads/updates | Configure `IRS_XML_ROOT` to verify legacy name continuations. Keep outside Git. |
+| `grant_matching_work.db` | No | Speeds up name searches when the full-text index is available. Preserve for enhanced matching. |
 | `olms.db` | Only for OLMS modules | Rebuildable OLMS sidecar; never commit it. |
 | Unpacked OLMS annual folders | Only for OLMS rebuilds/refreshes | Keep outside Git; configure with `OLMS_DATA_ROOT`. |
 | `eo-bmf/` | No | Required when rebuilding the enhanced identity layer. |
