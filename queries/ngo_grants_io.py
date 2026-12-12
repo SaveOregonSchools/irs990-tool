@@ -12,7 +12,8 @@
 #
 from typing import List, Tuple, Iterable, Optional
 from collections import OrderedDict
-from common import connect_ro, normalize_eins
+from queries import _org_names
+from common import connect_ro, normalize_eins, preview_limit
 from queries import _grant_review_query as review_query
 
 META = {
@@ -792,7 +793,7 @@ def _build_received_enhanced_sql(return_all: bool, eins: List[str], recipient_st
 def _query(return_all: bool, mode: str, eins: List[str],
            use_resolved: bool, filer_state: Optional[str], recipient_state: Optional[str],
            min_year: Optional[int], max_year: Optional[int],
-           max_rows: int, dedupe: bool) -> List[Tuple]:
+           max_rows: int, dedupe: bool, *, limit=None) -> List[Tuple]:
     conn = connect_ro()
     if use_resolved:
         _ensure_enhanced_objects(conn)
@@ -892,12 +893,12 @@ def _query(return_all: bool, mode: str, eins: List[str],
     META["deduped"] = deduped
     META["capped"] = capped
 
-    return final_rows
+    return _org_names.project_rows(conn, BASE_HEADERS, final_rows[:limit], prefix="filer_", recipients=use_resolved)
 
 def run(form) -> Tuple[List[str], List[Tuple]]:
     return_all, mode, use_resolved, filer_state, recipient_state, min_year, max_year, max_rows, dedupe = _parse_filters(form)
     eins = [] if return_all else _parse_eins(form)
-    rows = _query(return_all, mode, eins, use_resolved, filer_state, recipient_state, min_year, max_year, max_rows, dedupe)
+    rows = _query(return_all, mode, eins, use_resolved, filer_state, recipient_state, min_year, max_year, max_rows, dedupe, limit=preview_limit(form))
     return headers_for_form(form), rows
 
 def export_rows(form) -> Iterable[Tuple]:

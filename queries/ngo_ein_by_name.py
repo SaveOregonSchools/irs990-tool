@@ -7,7 +7,8 @@
 #   search_name, org_name, ein, state, tax_year, filing_id, match_score, source
 #
 from typing import List, Tuple, Iterable, Optional
-from common import connect_ro
+from common import connect_ro, grant_review_cache_key
+from queries._org_search import FilingSearch
 import re
 from difflib import SequenceMatcher
 from datetime import datetime  # <- add this import at the top with the others
@@ -57,8 +58,8 @@ _SUFFIXES = {"INC","CORP","CO","LTD","LLC"}  # only corporate suffixes; we do NO
 
 def _canon_tokens(s: Optional[str]) -> List[str]:
     if not s: return []
+    s = _PUNCT.sub(" ", s)
     s = _pre_unify(s)
-    s = _PUNCT.sub(" ", s)        # strip punctuation -> space
     s = _WS.sub(" ", s).strip()   # collapse whitespace
     toks = s.split(" ")
     # collapse empty and trim
@@ -94,7 +95,7 @@ def _cache_key_from_parsed(parsed_tuple):
     # We key on everything that affects results (not on order of names parsing internals).
     # Tuple elements must be hashable; convert names list to a tuple.
     return (
-        "v5",
+        "v6", grant_review_cache_key(),
         tuple(names),
         state, min_year, max_year, bool(include_alt), bool(distinct_ein),
         int(max_hits_per_name), int(max_total_rows), bool(fuzzy_enabled), float(fuzzy_threshold)
@@ -157,7 +158,9 @@ def _toi(x):
 
 def _split_names(blob: str, max_names: int) -> List[str]:
     if not blob: return []
-    cleaned = re.sub(r"[,\t;]+", "\n", blob)
+    # A corporate suffix after a comma belongs to the preceding name.
+    cleaned = re.sub(r",\s*(?=(?:inc(?:orporated)?|corp(?:oration)?|co(?:mpany)?|ltd|limited|llc)\b)", " ", blob, flags=re.I)
+    cleaned = re.sub(r"[,\t;]+", "\n", cleaned)
     parts = [p.strip().strip('"').strip("'") for p in cleaned.splitlines()]
     seen = set(); out = []
     for p in parts:
@@ -293,46 +296,6 @@ def render_fields(form) -> str:
     </div>
     """
 
-# ---------- candidate retrieval (LIKE; robust and index-friendly) ----------
-def _candidate_tokens(name: str) -> List[str]:
-    toks = _canon_tokens(name)
-    # Prefer 2 strongest tokens (length desc) that are not common suffixes
-    toks = [t for t in toks if t not in _SUFFIXES and t != "THE"]
-    toks.sort(key=len, reverse=True)
-    return toks[:2] if toks else []
-
-def _candidate_rows_like(conn, name: str, state, min_year, max_year, limit: int, include_alt: bool):
-    toks = _candidate_tokens(name)
-    if not toks:
-        return []
-    where = []
-    params: List = []
-    # token constraints (use AND if 2 tokens)
-    cols = ["org_name"]
-    if include_alt:
-        cols += ["dba_name", "in_care_of_name"]
-    def col_like_clause(token: str) -> str:
-        sub = " OR ".join(f"{c} LIKE ?" for c in cols)
-        params.extend([f"%{token}%"] * len(cols))
-        return f"({sub})"
-    where.append(col_like_clause(toks[0]))
-    if len(toks) > 1:
-        where.append(col_like_clause(toks[1]))
-    if state:
-        where.append("state = ?"); params.append(state)
-    if (min_year is not None) and (max_year is not None):
-        where.append("tax_year BETWEEN ? AND ?"); params.extend([min_year, max_year])
-    where_sql = " WHERE " + " AND ".join(where) if where else ""
-    sql = f"""
-      SELECT ein, org_name, state, website, tax_year, filing_id, dba_name, in_care_of_name
-      FROM returns
-      {where_sql}
-      ORDER BY tax_year DESC, filing_id DESC
-      LIMIT ?
-    """
-    rows = conn.execute(sql, (*params, limit)).fetchall()
-    return rows
-
 # ---------- matching passes ----------
 def _simple_pass(name: str, rows, include_alt: bool, distinct_ein: bool, max_hits: int):
     found = []
@@ -352,10 +315,8 @@ def _simple_pass(name: str, rows, include_alt: bool, distinct_ein: bool, max_hit
             continue
         seen_ein.add(ein)
         found.append((name, org_name, ein, st, web, yr, fid, score, "SIMPLE"))
-        if len(found) >= max_hits:
-            break
     # prefer higher score, then newest year
-    found.sort(key=lambda r: (r[7], r[5]), reverse=True)
+    found.sort(key=lambda r: (r[7], r[5] or 0), reverse=True)
     return found[:max_hits]
 
 def _fuzzy_pass(name: str, rows, include_alt: bool, distinct_ein: bool, max_hits: int, threshold: float):
@@ -373,9 +334,7 @@ def _fuzzy_pass(name: str, rows, include_alt: bool, distinct_ein: bool, max_hits
             continue
         seen_ein.add(ein)
         hits.append((name, org_name, ein, st, web, yr, fid, score, "FUZZY"))
-        if len(hits) >= max_hits:
-            break
-    hits.sort(key=lambda r: (r[7], r[5]), reverse=True)
+    hits.sort(key=lambda r: (r[7], r[5] or 0), reverse=True)
     return hits[:max_hits]
 
 # ---------- public API ----------
@@ -383,29 +342,29 @@ def _compute_rows(parsed):
     (names, state, min_year, max_year, include_alt, distinct_ein,
      max_hits_per_name, max_total_rows, _max_names, fuzzy_enabled, fuzzy_threshold) = parsed
 
-    conn = connect_ro()
+    search = FilingSearch(connect_ro(), state, min_year, max_year)
     out = []
 
     for name in names:
-        cand = _candidate_rows_like(
-            conn, name, state, min_year, max_year,
-            limit=max(max_hits_per_name * 50, 500),
-            include_alt=include_alt
-        )
-
+        forms = _canon_forms(name)
+        if not forms:
+            continue
+        core = min(forms, key=len)
+        limit = max(max_hits_per_name * 50, 500)
+        cand = search.candidates(name, core, limit, alternates=include_alt)
         rows = _simple_pass(name, cand, include_alt, distinct_ein, max_hits_per_name)
 
         if not rows and fuzzy_enabled:
+            cand = search.candidates(name, core, limit, alternates=include_alt, fuzzy=True)
             rows = _fuzzy_pass(name, cand, include_alt, distinct_ein, max_hits_per_name, fuzzy_threshold)
 
         out.extend(rows)
-        if len(out) >= max_total_rows:
-            out = out[:max_total_rows]
+        if len(out) >= max_total_rows and not fuzzy_enabled:
             break
 
     # final sort: SIMPLE over FUZZY, then score, then year
-    out.sort(key=lambda r: (0 if r[8] == "SIMPLE" else 1, r[7], r[5]), reverse=True)
-    return out
+    out.sort(key=lambda r: (r[8] == "SIMPLE", r[7], r[5] or 0), reverse=True)
+    return out[:max_total_rows]
 
 
 def run(form):

@@ -1,5 +1,6 @@
 from typing import List, Tuple, Iterable, Optional
-from common import connect_ro, normalize_eins
+from queries import _org_names
+from common import connect_ro, normalize_eins, preview_limit, select_rows
 
 META = {
     "key": "ngo_core_data_lookup",
@@ -581,19 +582,17 @@ def _build_where(return_all: bool, eins: List[str], state: Optional[str], min_ye
     where_sql = "WHERE " + " AND ".join(clauses) if clauses else ""
     return where_sql, params
 
-def _query(return_all: bool, eins: List[str], state: Optional[str], min_year: Optional[int], max_year: Optional[int]) -> List[Tuple]:
-    rows: List[Tuple] = []
+def _query(return_all: bool, eins: List[str], state: Optional[str], min_year: Optional[int], max_year: Optional[int], *, limit=None) -> List[Tuple]:
     conn = connect_ro()
     where_sql, base_params = _build_where(return_all, eins, state, min_year, max_year)
     sql = _SQL_SELECT + "\n" + where_sql + "\nORDER BY t.ein, t.tax_year DESC, t.filing_id"
-    cur = conn.execute(sql, base_params)
-    rows.extend(cur.fetchall())
-    return rows
+    rows = select_rows(conn, sql, base_params, limit)
+    return _org_names.project_rows(conn, HEADERS, rows)
 
 def run(form):
     return_all, state, min_year, max_year = _parse_filters(form)
     eins = _parse_eins(form)
-    return HEADERS, _query(return_all, eins, state, min_year, max_year)
+    return HEADERS, _query(return_all, eins, state, min_year, max_year, limit=preview_limit(form))
 
 def export_rows(form) -> Iterable[Tuple]:
     return_all, state, min_year, max_year = _parse_filters(form)

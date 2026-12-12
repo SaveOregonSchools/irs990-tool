@@ -66,7 +66,7 @@ def grant_review_cache_key():
     return f"{stamp(DB_PATH)}|{stamp(GRANT_REVIEW_DB_PATH)}|"
 
 
-def connect_ro():
+def connect_ro(*, with_filer_names=False):
     if not DB_PATH.exists():
         raise FileNotFoundError(
             f"IRS 990 database not found at: {DB_PATH}\n\n"
@@ -87,13 +87,20 @@ def connect_ro():
     except Exception:
         pass
 
-    if GRANT_REVIEW_DB_PATH is not None:
-        from grant_app_review import attach_review
-        try:
+    try:
+        if with_filer_names:
+            # Install connection-local projections before the review overlay
+            # enables query_only. Never relax it to add a view afterwards.
+            from queries._org_names import install_name_view
+            install_name_view(conn)
+        if GRANT_REVIEW_DB_PATH is not None:
+            from grant_app_review import attach_review
             attach_review(conn, DB_PATH, GRANT_REVIEW_DB_PATH)
-        except BaseException:
-            conn.close()
-            raise
+        if with_filer_names:
+            conn.execute("PRAGMA query_only = ON")
+    except BaseException:
+        conn.close()
+        raise
     return conn
 
 
@@ -170,6 +177,26 @@ def connect_olms_irs_ro():
     _configure_read_connection(conn)
     conn.execute("PRAGMA query_only = ON;")
     return conn
+
+def preview_limit(form):
+    """The web preview has a limit. Direct callers and full CSV exports need all rows."""
+    if not form or "_limit" not in form:
+        return None
+    try:
+        return max(1, int(form["_limit"]))
+    except (ValueError, TypeError):
+        return 500
+
+
+def select_rows(conn, sql, params, limit=None, *, offset=0):
+    """Bound an ordered plugin query before resolving names for the preview."""
+    if limit is not None:
+        if offset >= limit:
+            return []
+        sql += "\nLIMIT ?"
+        params = [*params, limit - offset]
+    return conn.execute(sql, params).fetchall()
+
 
 def normalize_eins(text: str):
     tokens = re.split(r"[,\s;]+", (text or "").strip())

@@ -5,6 +5,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import app as app_module
+from queries import _filing_sources as sources
 from queries import fraud_risk_dashboard as mod
 from queries import ngo_core_data
 from queries import nonprofit_deep_dive as deep
@@ -1558,7 +1559,7 @@ class FraudRiskDashboardTests(unittest.TestCase):
             inventory.close()
 
             with (
-                patch.object(deep, "SOURCE_INVENTORY_DB_PATH", inventory_path),
+                patch.object(sources, "SOURCE_INVENTORY_DB_PATH", inventory_path),
                 patch.dict("os.environ", {"IRS_XML_ROOT": str(root)}),
                 patch.object(deep, "filing_xml_paths", side_effect=AssertionError("all-or-nothing resolver used")),
             ):
@@ -1603,7 +1604,7 @@ class FraudRiskDashboardTests(unittest.TestCase):
         ]
         with tempfile.TemporaryDirectory() as temp_dir:
             missing_inventory = Path(temp_dir) / "missing.db"
-            with patch.object(deep, "SOURCE_INVENTORY_DB_PATH", missing_inventory):
+            with patch.object(sources, "SOURCE_INVENTORY_DB_PATH", missing_inventory):
                 governance = mod._load_governance_xml("111111111", years)
 
         self.assertFalse(governance["available"])

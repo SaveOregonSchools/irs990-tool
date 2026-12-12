@@ -1,7 +1,8 @@
 import sqlite3
 import unittest
+from unittest.mock import patch
 
-from queries import ngo_grants_io, ngo_grants_out
+from queries import ngo_grants_in, ngo_grants_io, ngo_grants_out
 
 
 TARGET_EIN = "472772048"
@@ -188,6 +189,48 @@ class EnhancedGrantQueryTests(unittest.TestCase):
         ngo_grants_out.connect_ro = self.orig_out_connect
         ngo_grants_io.connect_ro = self.orig_io_connect
         self.conn.close()
+
+    def test_filed_names_are_distinct_from_reported_labels_and_current_names(self):
+        self.conn.executescript("""
+          UPDATE returns SET dba_name='West' WHERE filing_id='F1';
+          INSERT INTO returns VALUES
+            ('F2','111111111','Grantmaker Foundation','Central','Austin','TX','78701'),
+            ('RF1','472772048','Target Org Resolved','Chapter','Los Angeles','CA','90001');
+          INSERT INTO canonical_by_ein_year VALUES
+            ('111111111',2024,'F2','990',NULL,'2024-12-31'),
+            ('472772048',2023,'RF1','990',NULL,'2023-12-31');
+          CREATE TABLE grant_filer_name_source(filing_id TEXT PRIMARY KEY,ein,legal_name,dba_name);
+          INSERT INTO grant_filer_name_source VALUES
+            ('F1','111111111','Grantmaker Foundation West',''),
+            ('F2','111111111','Grantmaker Foundation Central',''),
+            ('RF1','472772048','Target Org Resolved Chapter','Alias');
+          PRAGMA query_only=ON;
+        """)
+        with patch.object(ngo_grants_in, "connect_ro", return_value=self.conn):
+            for module, mode in ((ngo_grants_in, "received"), (ngo_grants_out, "paid"),
+                                 (ngo_grants_io, "paid"), (ngo_grants_io, "received")):
+                for enhanced in ("on", "off"):
+                    form = dict(mode=mode, ein_list=FILER_EIN if mode == "paid" else TARGET_EIN,
+                                use_resolved_grants=enhanced, min_year="2023")
+                    headers, rows = module.run(form)
+                    self.assertEqual(headers, module.export_headers(form))
+                    self.assertEqual(rows, list(module.export_rows(form)))
+                    data = {r["total_amount"]: r for r in (dict(zip(headers, row, strict=True)) for row in rows)}
+                    prefix = "grantor" if module == ngo_grants_in else "filer"
+                    self.assertEqual(data[1000][prefix + "_org_name"], "Grantmaker Foundation West")
+                    self.assertFalse(data[1000][prefix + "_dba_name"])
+                    if module == ngo_grants_io:
+                        self.assertEqual(data[1000]["latest_filer_org_name"], "Grantmaker Foundation Central")
+                    if enhanced == "on":
+                        self.assertEqual(data[1000]["recipient_name"], "Target Org Resolved Chapter")
+                        self.assertEqual(data[1000]["reported_recipient_name"], "Target Org Reported")
+                        self.assertEqual(data[2000]["recipient_name"], "Target Org AI Resolved")
+                        self.assertEqual(data[2000]["reported_recipient_ein"], "999999999")
+                    else:
+                        self.assertEqual(data[1000]["recipient_name"], "Target Org Reported")
+                    limited = dict(form, _limit="1")
+                    self.assertEqual(module.run(limited)[1], rows[:1])
+                    self.assertEqual(list(module.export_rows(limited)), rows)
 
     def test_out_enhanced_resolves_paid_recipients_and_adds_audit_headers(self):
         legacy_headers, legacy_rows = ngo_grants_out.run({"ein_list": FILER_EIN})

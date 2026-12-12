@@ -32,7 +32,8 @@
 # - Shows ALL filings/years with grants (no latest-only compression).
 
 from typing import Iterable, List, Optional, Sequence, Tuple
-from common import connect_ro, normalize_eins
+from queries import _org_names
+from common import connect_ro, normalize_eins, preview_limit, select_rows
 from queries import _grant_review_query as review_query
 
 META = {
@@ -590,30 +591,38 @@ def _build_enhanced_sql(return_all: bool, eins: List[str], state: Optional[str],
 
 
 def _query_legacy(eins: List[str], return_all: bool, state: Optional[str],
-                  min_year: Optional[int], max_year: Optional[int]) -> List[Tuple]:
+                  min_year: Optional[int], max_year: Optional[int], *, limit=None) -> List[Tuple]:
     g_where, g_params, c_where, c_params = _build_legacy_where(return_all, eins, state, min_year, max_year)
     sql = _SQL_LEGACY.format(g_where_clause=g_where, c_where_clause=c_where)
     conn = connect_ro()
-    cur = conn.execute(sql, g_params + c_params)
-    return cur.fetchall()
+    rows = select_rows(conn, sql, g_params + c_params, limit)
+    return _org_names.project_rows(conn, BASE_HEADERS, rows, prefix="grantor_")
 
 
 def _query_enhanced(eins: List[str], return_all: bool, state: Optional[str],
-                    min_year: Optional[int], max_year: Optional[int]) -> List[Tuple]:
+                    min_year: Optional[int], max_year: Optional[int], *, project=True, limit=None) -> List[Tuple]:
     conn = connect_ro()
     _ensure_enhanced_objects(conn)
     sql, params = _build_enhanced_sql(return_all, eins, state, min_year, max_year, reviewed=review_query.exists(conn))
-    cur = conn.execute(sql, params)
-    return cur.fetchall()
+    rows = select_rows(conn, sql, params, limit)
+    if not project:
+        return rows
+    return _org_names.project_rows(conn, BASE_HEADERS, rows, prefix="grantor_", recipients=True)
+
+
+def profile_rows(ein):
+    # Deep Dive ranks the raw payment labels before completing only its top five.
+    headers = headers_for_form({"use_resolved_grants": "on"})
+    return headers, _query_enhanced([ein], False, None, None, None, project=False)
 
 
 def run(form):
     eins = _parse_eins(form)
     return_all, use_resolved, state, min_year, max_year = _parse_filters(form)
     if use_resolved:
-        rows = _query_enhanced(eins, return_all, state, min_year, max_year)
+        rows = _query_enhanced(eins, return_all, state, min_year, max_year, limit=preview_limit(form))
     else:
-        rows = _query_legacy(eins, return_all, state, min_year, max_year)
+        rows = _query_legacy(eins, return_all, state, min_year, max_year, limit=preview_limit(form))
     return headers_for_form(form), rows
 
 

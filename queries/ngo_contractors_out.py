@@ -11,7 +11,8 @@
 #   services_desc, compensation_amt, address1, address2, city, region, postal_code, country, is_us_address
 
 from typing import List, Tuple, Iterable, Optional
-from common import connect_ro, normalize_eins
+from queries import _org_names
+from common import connect_ro, normalize_eins, preview_limit, select_rows
 
 META = {
     "key": "ngo_contractors_out",
@@ -139,7 +140,7 @@ SELECT
   c.period_end  AS period_end,
   c.filing_id   AS filing_id,
 
-  vc.contractor_name       AS contractor_name,
+  {contractor}             AS contractor_name,
   vc.services_desc         AS services_desc,
   vc.compensation_amt      AS compensation_amt,
   vc.address1              AS address1,
@@ -155,7 +156,7 @@ JOIN returns rf
   ON rf.filing_id = c.filing_id
 JOIN vw_contractors vc
   ON vc.filing_id = c.filing_id
-ORDER BY rf.ein, c.tax_year DESC, vc.compensation_amt DESC, vc.contractor_name
+ORDER BY rf.ein, c.tax_year DESC, vc.compensation_amt DESC, contractor_name
 """
 
 def _parse_eins(form) -> List[str]:
@@ -212,7 +213,7 @@ def _build_where_for_candidates(return_all: bool, eins: List[str], state: Option
     where_sql = "WHERE " + " AND ".join(clauses) if clauses else ""
     return where_sql, params
 
-def _query(return_all: bool, eins: List[str], state: Optional[str], min_year: Optional[int], max_year: Optional[int]) -> List[Tuple]:
+def _query(return_all: bool, eins: List[str], state: Optional[str], min_year: Optional[int], max_year: Optional[int], *, limit=None) -> List[Tuple]:
     conn = connect_ro()
     rows: List[Tuple] = []
 
@@ -222,9 +223,9 @@ def _query(return_all: bool, eins: List[str], state: Optional[str], min_year: Op
             [] if ein_subset is None else ein_subset,
             state, min_year, max_year,
         )
-        sql = _SQL_BASE.format(where_clause=("\n" + where_clause if where_clause else ""))
-        cur = conn.execute(sql, params)
-        return cur.fetchall()
+        sql = _SQL_BASE.format(where_clause=("\n" + where_clause if where_clause else ""),
+                               contractor=_org_names.contractor_sql(conn, "vc"))
+        return select_rows(conn, sql, params, limit, offset=len(rows))
 
     if not return_all:
         CHUNK = 300
@@ -233,12 +234,12 @@ def _query(return_all: bool, eins: List[str], state: Optional[str], min_year: Op
     else:
         rows = _run_one(None)
 
-    return rows
+    return _org_names.project_rows(conn, HEADERS, rows, prefix="filer_")
 
 def run(form) -> Tuple[List[str], List[Tuple]]:
     return_all, state, min_year, max_year = _parse_filters(form)
     eins = [] if return_all else _parse_eins(form)
-    return HEADERS, _query(return_all, eins, state, min_year, max_year)
+    return HEADERS, _query(return_all, eins, state, min_year, max_year, limit=preview_limit(form))
 
 def export_rows(form) -> Iterable[Tuple]:
     return_all, state, min_year, max_year = _parse_filters(form)

@@ -5,6 +5,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+from queries import _filing_sources as sources
 from queries import ngo_core_data
 from queries import nonprofit_deep_dive as mod
 
@@ -111,11 +112,11 @@ class NonprofitDeepDiveTests(unittest.TestCase):
         self.conn = build_fixture_db()
         self.orig_connect = mod.connect_ro
         self.orig_core_run = ngo_core_data.run
-        self.orig_grants_run = mod.ngo_grants_in.run
-        self.orig_grants_out_run = mod.ngo_grants_out.run
+        self.orig_grants_run = mod.ngo_grants_in.profile_rows
+        self.orig_grants_out_run = mod.ngo_grants_out.profile_rows
         mod.connect_ro = lambda: self.conn
         ngo_core_data.run = lambda form: (ngo_core_data.HEADERS, [_core_row()])
-        mod.ngo_grants_in.run = lambda form: (
+        mod.ngo_grants_in.profile_rows = lambda form: (
             ["tax_year", "grantor_ein", "grantor_org_name", "total_amount"],
             [
                 (2024, "222222222", "Grantor A", 1000),
@@ -127,7 +128,7 @@ class NonprofitDeepDiveTests(unittest.TestCase):
                 (2024, "777777777", "Grantor F", 50),
             ],
         )
-        mod.ngo_grants_out.run = lambda form: (
+        mod.ngo_grants_out.profile_rows = lambda form: (
             ["tax_year", "recipient_ein", "recipient_name", "total_amount"],
             [
                 (2024, "888888888", "Grantee A", 400),
@@ -139,8 +140,8 @@ class NonprofitDeepDiveTests(unittest.TestCase):
     def tearDown(self):
         mod.connect_ro = self.orig_connect
         ngo_core_data.run = self.orig_core_run
-        mod.ngo_grants_in.run = self.orig_grants_run
-        mod.ngo_grants_out.run = self.orig_grants_out_run
+        mod.ngo_grants_in.profile_rows = self.orig_grants_run
+        mod.ngo_grants_out.profile_rows = self.orig_grants_out_run
         self.conn.close()
 
     def test_single_ein_report_rows_and_rendered_cards(self):
@@ -240,7 +241,7 @@ class NonprofitDeepDiveTests(unittest.TestCase):
         queries = []
         self.conn.set_trace_callback(queries.append)
         form = {"_action": "search_org", "org_search": "institute for educational leadership"}
-        with patch.object(mod, "_open_inventory", side_effect=AssertionError("unexpected XML lookup")):
+        with patch.object(sources, "open_inventory", side_effect=AssertionError("unexpected XML lookup")):
             headers, rows = mod.run(form)
             html = mod.render_results(form, headers, rows)
         self.conn.set_trace_callback(None)
@@ -281,12 +282,12 @@ class NonprofitDeepDiveTests(unittest.TestCase):
         ngo_core_data.run = lambda form: (ngo_core_data.HEADERS, [
             _core_row(ein="954706948", org_name="Playa Vista Job Opportunities and", filing_id="PV")
         ])
-        mod.ngo_grants_in.run = lambda form: (
+        mod.ngo_grants_in.profile_rows = lambda form: (
             ["tax_year", "grantor_ein", "grantor_org_name", "total_amount"],
             [(2024, "953510055", "California Community Foundation", 700000),
              (2024, "521198450", first, 204453)],
         )
-        mod.ngo_grants_out.run = lambda form: (
+        mod.ngo_grants_out.profile_rows = lambda form: (
             ["tax_year", "recipient_ein", "recipient_name", "total_amount"],
             [(2024, "521198450", first.upper(), 100), (2024, "444444444", "Other label", 50),
              (2024, "", first, 10)],
@@ -312,8 +313,8 @@ class NonprofitDeepDiveTests(unittest.TestCase):
               ('IEL', '111111111', 'Deep Dive Org', 123, 1),
               ('F1', '521198450', 'Institute for Educational', 90, 0);
         """)
-        with patch.object(mod.ngo_grants_in, "run", side_effect=RuntimeError), \
-                patch.object(mod.ngo_grants_out, "run", side_effect=RuntimeError):
+        with patch.object(mod.ngo_grants_in, "profile_rows", side_effect=RuntimeError), \
+                patch.object(mod.ngo_grants_out, "profile_rows", side_effect=RuntimeError):
             headers, rows = mod.run({"ein": "111111111"})
         row = dict(zip(headers, rows[0]))
         self.assertEqual(row["top_grantors"], "Institute for Educational Leadership: $124")
@@ -350,15 +351,15 @@ class NonprofitDeepDiveTests(unittest.TestCase):
             db.commit()
             db.close()
             with patch.dict(os.environ, {"IRS_XML_ROOT": str(root)}), \
-                    patch.object(mod, "SOURCE_INVENTORY_DB_PATH", inventory), \
-                    patch.object(mod, "_xml_org_name", wraps=mod._xml_org_name) as read:
+                    patch.object(sources, "SOURCE_INVENTORY_DB_PATH", inventory), \
+                    patch.object(mod._org_names, "_xml_org_name", wraps=mod._org_names._xml_org_name) as read:
                 result = mod._search_orgs_by_name("north inter-american center")
                 self.assertEqual(result[0]["org_name"], "The North Inter-American Center")
                 self.assertEqual(read.call_count, 1)
                 self.assertEqual(mod._search_orgs_by_name("west center")[0]["org_name"], "West Center")
                 self.assertEqual(mod._search_orgs_by_name("east center")[0]["org_name"], "East Center")
                 self.assertEqual(mod._search_orgs_by_name("west center alternate name"), [])
-            with patch.object(mod, "SOURCE_INVENTORY_DB_PATH", root / "missing.db"):
+            with patch.object(sources, "SOURCE_INVENTORY_DB_PATH", root / "missing.db"):
                 self.assertEqual(mod._search_orgs_by_name("west center")[0]["org_name"], "West Center")
 
     def test_inside_name_search_checks_fts_candidates_against_current_filings(self):
@@ -401,7 +402,7 @@ class NonprofitDeepDiveTests(unittest.TestCase):
         self.assertIn("Enter exactly one valid 9-digit EIN", html)
 
     def test_filing_xml_paths_uses_inventory_and_prefers_kept_exact_source(self):
-        original_inventory = mod.SOURCE_INVENTORY_DB_PATH
+        original_inventory = sources.SOURCE_INVENTORY_DB_PATH
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             preferred = root / "preferred" / "F1.xml"
@@ -435,16 +436,16 @@ class NonprofitDeepDiveTests(unittest.TestCase):
             )
             inventory.commit()
             inventory.close()
-            mod.SOURCE_INVENTORY_DB_PATH = inventory_path
+            sources.SOURCE_INVENTORY_DB_PATH = inventory_path
             try:
                 with patch.dict(os.environ, {"IRS_XML_ROOT": str(root)}):
                     self.assertEqual(mod.filing_xml_paths({"ein": "11-1111111"}), [preferred])
             finally:
-                mod.SOURCE_INVENTORY_DB_PATH = original_inventory
+                sources.SOURCE_INVENTORY_DB_PATH = original_inventory
 
     def test_inventory_path_rejects_parent_traversal(self):
         with self.assertRaises(ValueError):
-            mod._portable_relative_path("../outside.xml")
+            sources._portable_relative_path("../outside.xml")
 
     def test_configured_root_does_not_fall_back_to_legacy_absolute_path(self):
         with tempfile.TemporaryDirectory() as td:
@@ -454,7 +455,7 @@ class NonprofitDeepDiveTests(unittest.TestCase):
             outside = root / "outside.xml"
             outside.write_text("<outside/>", encoding="utf-8")
             with patch.dict(os.environ, {"IRS_XML_ROOT": str(allowed)}):
-                self.assertIsNone(mod._resolved_inventory_source("../outside.xml", outside))
+                self.assertIsNone(sources._resolved_inventory_source("../outside.xml", outside))
 
 
 if __name__ == "__main__":

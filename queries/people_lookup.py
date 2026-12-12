@@ -9,7 +9,8 @@
 # - Keeps dynamic column checks so the module stays resilient to schema drift
 
 from typing import List, Tuple, Iterable, Optional
-from common import connect_ro
+from queries import _org_names
+from common import connect_ro, preview_limit
 
 META = {
     "key": "people_lookup_v2",
@@ -173,6 +174,7 @@ def _detail_expr(conn, table: str, alias: str, detail_key: str, hit_col: str) ->
         return f"'name='||COALESCE({alias}.{hit_col},'')||CASE WHEN {alias}.{hit_col} IS NOT NULL THEN ' | ' ELSE '' END||({base})"
 
     if detail_key == "vw_contractors":
+        name = _org_names.contractor_sql(conn, alias)
         parts = []
         if col_ok("services_desc"):
             parts.append(f"'services='||COALESCE({alias}.services_desc,'')")
@@ -184,8 +186,8 @@ def _detail_expr(conn, table: str, alias: str, detail_key: str, hit_col: str) ->
             parts.append(f"'region='||COALESCE({alias}.region,'')")
         if col_ok("country"):
             parts.append(f"'country='||COALESCE({alias}.country,'')")
-        base = " || ' | ' || ".join(parts) if parts else f"COALESCE({alias}.{hit_col},'')"
-        return f"'name='||COALESCE({alias}.{hit_col},'')||CASE WHEN {alias}.{hit_col} IS NOT NULL THEN ' | ' ELSE '' END||({base})"
+        detail = " || ' | ' || ".join(parts)
+        return f"'name='||COALESCE({name},'')" + (f"||' | '||({detail})" if detail else "")
 
     if detail_key == "grants_compat":
         parts = []
@@ -392,7 +394,8 @@ def _query_table(conn, table: str, hit_col: str, label: str, detail_key: str,
     if not _has_col(conn, table, hit_col):
         return []
 
-    pred = _name_pred(f"t.{hit_col}", fuzzy)
+    hit = _org_names.contractor_sql(conn, "t") if table == "vw_contractors" else f"t.{hit_col}"
+    pred = _name_pred(hit, fuzzy)
     person_param = f"%{person}%" if fuzzy else person
 
     returns_sql, returns_params, returns_filtered = _returns_source(
@@ -479,7 +482,7 @@ def _dedupe_keep_first(rows: List[Tuple]) -> List[Tuple]:
         out.append(row)
     return out
 
-def _run_query(form) -> List[Tuple]:
+def _run_query(form, *, limit=None) -> List[Tuple]:
     person, fuzzy, state, min_year, max_year, max_rows = _parse(form)
     if not person:
         return []
@@ -501,10 +504,10 @@ def _run_query(form) -> List[Tuple]:
 
     all_rows = _dedupe_keep_first(all_rows)
     all_rows.sort(key=lambda r: (str(r[1] or ""), -(int(r[3]) if str(r[3]).isdigit() else 0), str(r[4] or ""), str(r[5] or "")))
-    return all_rows[:max_rows]
+    return _org_names.project_rows(conn, HEADERS, all_rows[:min(max_rows, limit) if limit else max_rows])
 
 def run(form):
-    rows = _run_query(form)
+    rows = _run_query(form, limit=preview_limit(form))
     return HEADERS, rows
 
 def export_rows(form) -> Iterable[Tuple]:

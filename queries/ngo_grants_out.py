@@ -18,7 +18,8 @@
 # resolved grant-recipient identity and match audit fields.
 
 from typing import List, Tuple, Iterable, Optional
-from common import connect_ro, normalize_eins
+from queries import _org_names
+from common import connect_ro, normalize_eins, preview_limit, select_rows
 from queries import _grant_review_query as review_query
 
 META = {
@@ -412,7 +413,7 @@ def _build_where_for_candidates(return_all: bool, eins: List[str], state: Option
     where_sql = "WHERE " + " AND ".join(clauses) if clauses else ""
     return where_sql, params
 
-def _query(return_all: bool, use_resolved: bool, eins: List[str], state: Optional[str], min_year: Optional[int], max_year: Optional[int]) -> List[Tuple]:
+def _query(return_all: bool, use_resolved: bool, eins: List[str], state: Optional[str], min_year: Optional[int], max_year: Optional[int], *, project=True, limit=None) -> List[Tuple]:
     conn = connect_ro()
     if use_resolved:
         _ensure_enhanced_objects(conn)
@@ -432,8 +433,7 @@ def _query(return_all: bool, use_resolved: bool, eins: List[str], state: Optiona
         template = enhanced if use_resolved else _SQL_BASE
         sql = template.format(where_clause=("\n" + where_clause if where_clause else ""),
                               **review_query.report_fields("gsrc"))
-        cur = conn.execute(sql, params)
-        return cur.fetchall()
+        return select_rows(conn, sql, params, limit, offset=len(rows))
 
     if not return_all:
         # chunk EIN IN() lists to avoid very large parameter lists
@@ -443,12 +443,21 @@ def _query(return_all: bool, use_resolved: bool, eins: List[str], state: Optiona
     else:
         rows = _run_one(None)
 
-    return rows
+    if not project:
+        return rows
+    return _org_names.project_rows(conn, BASE_HEADERS, rows, prefix="filer_", recipients=use_resolved)
+
+
+def profile_rows(ein):
+    # Deep Dive ranks the raw payment labels before completing only its top five.
+    headers = headers_for_form({"use_resolved_grants": "on"})
+    return headers, _query(False, True, [ein], None, None, None, project=False)
+
 
 def run(form) -> Tuple[List[str], List[Tuple]]:
     return_all, use_resolved, state, min_year, max_year = _parse_filters(form)
     eins = [] if return_all else _parse_eins(form)
-    return headers_for_form(form), _query(return_all, use_resolved, eins, state, min_year, max_year)
+    return headers_for_form(form), _query(return_all, use_resolved, eins, state, min_year, max_year, limit=preview_limit(form))
 
 def export_rows(form) -> Iterable[Tuple]:
     # For CSV export streams

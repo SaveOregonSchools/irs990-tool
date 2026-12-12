@@ -315,14 +315,31 @@ database.
 Query modules are discovered from `queries/` and reloaded when their files
 change. See [Query Module Guide](queries/README.md) for the plugin contract.
 
-**Nonprofit Deep Dive** searches across both lines of a filed organization
-name. It uses the main database's name index first and can use the optional
-grant-work full-text index for matches inside a name. Older imports sometimes
-stored the second line in the DBA field. When the database lacks a verified
-full name, Deep Dive checks the original XML header if available. It keeps the
-first line when it cannot verify a continuation. Grant tables expand a matching
-first line using the counterparty's filing for that tax year and preserve
-distinct payee labels, EINs, amounts, and grant counts.
+### Organization names
+
+Form 990 reports and CSV exports resolve each name against its own filing ID
+and EIN. The importer stores verified corrections and explicit DBAs separately.
+For ambiguous older returns the lookup checks the original XML header through
+the source inventory. If that evidence is missing, the first line remains
+unchanged. An unverified second field never becomes a search alias.
+
+Nonprofit Deep Dive, Fraud & Risk Indicators and Find EINs by Organization Name
+start with the indexed first line, including possible line breaks. The optional
+grant-work index helps find words inside a name and alternate candidates.
+Candidates must match a filing in the active release. The bulk finder keeps
+historical filings, state and year filters, and optional fuzzy matching.
+
+Grant reports preserve the original payee fields and match decisions. Enhanced
+results expand a matching first line using that year's canonical filing and
+keep distinct aliases such as PVJOBS. Contractor and Schedule R names use both
+explicit business-name lines. The risk dashboard checks both contractor lines
+before counting a shared contractor and flags conflicting names in historical
+indexed evidence. Stored network links and OLMS match records remain unchanged.
+
+Ask Database exposes the read-only `filer_names` view alongside raw `returns`.
+Prefer an EIN or a short `first_line LIKE '...%'` filter before checking
+`org_name`. A single SQL request can verify up to 500 legacy XML headers.
+The standard query modules instead process full CSV exports in batches.
 
 The **Fraud & Risk Indicators** page can run in local-only or live-source mode.
 Live mode checks the Federal Audit Clearinghouse (FAC), exact-UEI USAspending

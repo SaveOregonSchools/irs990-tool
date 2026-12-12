@@ -1,15 +1,12 @@
 import html
-import json
-import os
-import re
-import sqlite3
 from collections import defaultdict
-from contextlib import ExitStack, closing
-from pathlib import Path, PurePosixPath
+from contextlib import closing
+from pathlib import Path
 from typing import Dict, Iterable, List, Optional, Tuple
-from xml.parsers.expat import ExpatError
 
-from common import attach_grant_work_ro, configured_xml_root, connect_ro, grant_review_cache_key, normalize_eins
+from common import connect_ro, grant_review_cache_key, normalize_eins
+from queries import _filing_sources as sources, _org_names, _org_search
+from queries._org_names import _object_exists
 from queries import ngo_core_data, ngo_grants_in, ngo_grants_out
 from queries._links import query_url
 
@@ -50,11 +47,6 @@ PDF_EXPORT = True
 DOWNLOAD_FILINGS = True
 EXPORTS_REQUIRE_RESULTS = True
 RUN_BUTTON_LABEL = "Open EIN"
-
-SOURCE_INVENTORY_DB_PATH = Path(
-    os.getenv("IRS_XML_INVENTORY_PATH", Path(__file__).resolve().parents[1] / "db" / "irs990_sources.db")
-).expanduser().resolve()
-
 
 _LAST_KEY = None
 _LAST_REPORT = None
@@ -129,163 +121,13 @@ def _parse_ein(form) -> Optional[str]:
     return values[0]
 
 
-def _object_id_from_filing_id(filing_id: str) -> str:
-    value = (filing_id or "").strip()
-    lower = value.lower()
-    for suffix in ("_public", "_private"):
-        if lower.endswith(suffix):
-            return value[:-len(suffix)]
-    return value
-
-
-def _portable_relative_path(value: object) -> str:
-    text = str(value or "").strip().replace("\\", "/")
-    pure = PurePosixPath(text)
-    if not text or pure.is_absolute() or (pure.parts and pure.parts[0].endswith(":")):
-        raise ValueError(f"inventory path must be relative: {value}")
-    parts = [part for part in pure.parts if part not in {"", "."}]
-    if not parts or any(part == ".." for part in parts):
-        raise ValueError(f"invalid inventory relative path: {value}")
-    return PurePosixPath(*parts).as_posix()
-
-
-def _path_key(value: object) -> str:
-    return str(value or "").replace("\\", "/").strip("/").casefold()
-
-
-def _resolved_inventory_source(relative_path: object, legacy_source_file: object) -> Optional[Path]:
-    xml_root = configured_xml_root()
-    if xml_root:
-        try:
-            relative = _portable_relative_path(relative_path)
-            candidate = xml_root.joinpath(*PurePosixPath(relative).parts).resolve()
-            if (candidate == xml_root or xml_root in candidate.parents) and candidate.is_file():
-                return candidate
-        except ValueError:
-            return None
-        return None
-
-    # Backward compatibility for Windows sidecars created before IRS_XML_ROOT.
-    # Once a root is configured it is authoritative and absolute legacy paths
-    # are not allowed to bypass it.
-    legacy = Path(str(legacy_source_file or ""))
-    return legacy if legacy.is_file() else None
-
-
-def _acquired_filing_source(filing_id: str) -> Optional[Path]:
-    """Resolve a new filing only through a completed, hash-verified IRS batch."""
-    configured = (os.getenv("IRS_XML_ACQUISITION_ROOT") or "").strip()
-    if not configured or not Path(configured).is_absolute():
-        return None
-
-    from inspect_irs_filing_batches import BATCH_RE, XML_FILENAME_RE
-    from stage_irs_filing_batches import checked_file
-
-    filename = filing_id + ".xml"
-    match = XML_FILENAME_RE.fullmatch(filename)
-    if not match:
-        return None
-    try:
-        with closing(connect_ro()) as main:
-            filing = main.execute(
-                "SELECT source_file, ein, return_type FROM returns WHERE filing_id = ?", (filing_id,)
-            ).fetchone()
-        if not filing or not filing[0]:
-            return None
-        # The stored machine-specific path only identifies a batch. Never open it directly.
-        source = PurePosixPath(filing[0].replace("\\", "/"))
-        batch = source.parent.name
-        if source.name != filename or not BATCH_RE.fullmatch(batch):
-            return None
-        root = Path(configured).resolve(strict=True)
-        xml = root / batch / filename
-        receipt = root / ".acquisition" / batch / "receipt.sqlite"
-        if xml.resolve(strict=True) != xml or receipt.resolve(strict=True) != receipt:
-            return None
-        with closing(sqlite3.connect(receipt.as_uri() + "?mode=ro", uri=True)) as conn:
-            conn.execute("PRAGMA trusted_schema = OFF")
-            meta = dict(conn.execute(
-                "SELECT name, value FROM metadata WHERE name IN ('batch', 'completed_at', 'preflight_verified_at')"
-            ))
-            if (json.loads(meta["batch"]) != batch or not json.loads(meta["completed_at"])
-                    or not json.loads(meta["preflight_verified_at"])):
-                return None
-            row = conn.execute(
-                """SELECT archive_member, xml_bytes, xml_sha256, preflight_json FROM files
-                   WHERE object_id = ? AND disposition IN ('preflight_ok', 'preflight_with_caveats')""",
-                (match["object_id"],),
-            ).fetchone()
-        if not row or PurePosixPath(row[0]).name != filename:
-            return None
-        audit = json.loads(row[3])
-        if (audit["status"], audit["filing_id"], audit["ein"], audit["return_type"]) != (
-            "ok", filing_id, filing[1], filing[2]
-        ):
-            return None
-        checked_file(xml, row[1], row[2])
-        return xml
-    except (KeyError, OSError, TypeError, ValueError, sqlite3.Error):
-        return None
-
-
-def _preferred_inventory_source(rows, filing_id: str) -> Optional[Path]:
-    # Existing quarantine and duplicate decisions take precedence over later acquisitions.
-    if not rows:
-        return _acquired_filing_source(filing_id)
-    candidates = []
-    for row in rows:
-        relative_path = row[2]
-        source_path = _resolved_inventory_source(relative_path, row[3])
-        quarantine_status = row[6]
-        if quarantine_status or source_path is None or not source_path.is_file():
-            continue
-        source_key = _path_key(relative_path)
-        keep_key = _path_key(row[5])
-        is_kept_source = bool(keep_key) and (
-            source_key == keep_key or keep_key.endswith(f"/{source_key}")
-        )
-        status_rank = {
-            "unique": 0,
-            "primary_duplicate_group": 0,
-            "exact_duplicate": 1,
-            "object_id_conflict": 2,
-        }.get(row[4], 3)
-        candidates.append((
-            0 if row[0] == filing_id else 1,
-            0 if is_kept_source else 1,
-            status_rank,
-            len(source_path.parts),
-            str(source_path).casefold(),
-            source_path,
-        ))
-    return min(candidates)[-1] if candidates else None
-
-
-def _open_inventory():
-    return sqlite3.connect(SOURCE_INVENTORY_DB_PATH.as_uri() + "?mode=ro&immutable=1", uri=True)
-
-
-def _inventory_source(inventory, filing_id: str) -> Optional[Path]:
-    rows = inventory.execute(
-        """
-        SELECT filing_id, object_id, relative_path, source_file,
-               duplicate_status, keep_source_file, quarantine_status
-        FROM source_files
-        WHERE object_id = ?
-        ORDER BY source_file COLLATE NOCASE
-        """,
-        [_object_id_from_filing_id(filing_id)],
-    ).fetchall()
-    return _preferred_inventory_source(rows, filing_id)
-
-
 def filing_xml_paths(form) -> List[Path]:
     """Return one inventoried XML source for every filing displayed by this report."""
     ein = _parse_ein(form)
     if not ein:
         raise ValueError("Open exactly one valid EIN before downloading filings.")
-    if not SOURCE_INVENTORY_DB_PATH.is_file():
-        raise FileNotFoundError(f"XML source inventory not found: {SOURCE_INVENTORY_DB_PATH}")
+    if not sources.SOURCE_INVENTORY_DB_PATH.is_file():
+        raise FileNotFoundError(f"XML source inventory not found: {sources.SOURCE_INVENTORY_DB_PATH}")
 
     main_conn = connect_ro()
     filing_ids = [
@@ -304,11 +146,11 @@ def filing_xml_paths(form) -> List[Path]:
     if not filing_ids:
         raise FileNotFoundError(f"No displayed tax filings were found for EIN {ein}.")
 
-    with closing(_open_inventory()) as inventory:
+    with closing(sources.open_inventory()) as inventory:
         selected = []
         missing = []
         for filing_id in filing_ids:
-            source_path = _inventory_source(inventory, filing_id)
+            source_path = sources.preferred_inventory_source(sources.inventory_rows(inventory, filing_id), filing_id)
             if source_path is None:
                 missing.append(filing_id)
             else:
@@ -321,77 +163,6 @@ def filing_xml_paths(form) -> List[Path]:
             f"Original XML files could not be located for displayed filing(s): {preview}{more}."
         )
     return selected
-
-
-def _object_exists(conn, name: str) -> bool:
-    row = conn.execute(
-        "SELECT 1 FROM sqlite_master WHERE name = ? AND type IN ('table','view') LIMIT 1",
-        [name],
-    ).fetchone()
-    return bool(row)
-
-
-def _index_exists(conn, name: str) -> bool:
-    row = conn.execute(
-        "SELECT 1 FROM sqlite_master WHERE name = ? AND type = 'index' LIMIT 1",
-        [name],
-    ).fetchone()
-    return bool(row)
-
-
-def _xml_org_name(inventory, filing_id, ein, first_line):
-    """Only the filer header distinguishes a legacy line two from a true DBA."""
-    from grant_pilot_headers import _read_header, _text
-    from rebuild_irs990_slim_clean import filer_matching_names
-
-    try:
-        path = _inventory_source(inventory, filing_id)
-        if not path or path.stem != filing_id or path.suffix.lower() != ".xml":
-            return None
-        with path.open("rb") as stream:
-            doc = _read_header(stream)
-        filers = doc.findall("ReturnHeader/Filer")
-        if len(filers) != 1 or _text(filers[0], "EIN") != ein:
-            return None
-        first = _text(filers[0], "BusinessName/BusinessNameLine1Txt", "Name/BusinessNameLine1Txt")
-        if not first or first != " ".join(first_line.split()):
-            return None
-        return filer_matching_names(doc, first)[0]
-    except (OSError, sqlite3.Error, ValueError, LookupError, ExpatError):
-        return None
-
-
-def _filer_rows(conn, source, clause, params, extra):
-    """Use the legal name extracted by the importer when available."""
-    has_dba = any(col[1] == "dba_name" for col in conn.execute("PRAGMA table_info(returns)"))
-    dba = "r.dba_name" if has_dba else "NULL"
-    legal = "NULL"
-    join = ""
-    if _object_exists(conn, "grant_filer_name_source"):
-        legal = "f.legal_name"
-        join = "LEFT JOIN grant_filer_name_source f ON f.filing_id=r.filing_id AND f.ein=r.ein"
-    sql = f"""
-        SELECT r.filing_id, r.ein, r.org_name, {dba}, {legal}, {extra}
-        FROM {source} {join}
-        {clause}
-    """
-    return conn.execute(sql, params)
-
-
-def _resolve_filer_names(rows):
-    """Check ambiguous legacy second lines against the XML before using them."""
-    with ExitStack() as stack:
-        inventory = None
-        for filing_id, ein, first, second, full, *fields in rows:
-            if not full and first and second:
-                if inventory is None:
-                    try:
-                        inventory = stack.enter_context(closing(_open_inventory()))
-                    except (OSError, sqlite3.Error):
-                        inventory = False
-                if inventory:
-                    full = _xml_org_name(inventory, filing_id, ein, first)
-            yield filing_id, ein, first, full or first, *fields
 
 
 def _complete_report_names(conn, years):
@@ -407,191 +178,15 @@ def _complete_report_names(conn, years):
                 if ein:
                     targets[ein, tax_year].append((item, f"{role}_name"))
 
-    keys = list(targets)
-    for start in range(0, len(keys), 300):
-        batch = keys[start:start + 300]
-        values = ",".join("(?,?)" for _ in batch)
-        source = f"""(VALUES {values}) AS wanted
-            JOIN canonical_by_ein_year c ON c.ein=wanted.column1 AND c.tax_year=wanted.column2
-            JOIN returns r ON r.filing_id=c.filing_id AND r.ein=c.ein"""
-        params = [value for key in batch for value in key]
-        rows = _filer_rows(conn, source, "", params, "c.tax_year")
-        for _, ein, first, full, tax_year in _resolve_filer_names(rows):
-            if not first or full == first:
-                continue
-            for item, field in targets[ein, tax_year]:
-                # Keep distinct payee labels, aliases and already-complete names.
-                if (item[field] or "").strip().casefold() == first.strip().casefold():
-                    item[field] = full
-
-
-def _search_phrase(value: str) -> str:
-    # Keep word order, repeated words and initials, including beyond word six.
-    return " ".join(re.findall(r"[^\W_]+", (value or "").casefold()))
+    _org_names.complete_labels(conn, targets)
 
 
 def _org_name_search(form) -> str:
     return (form or {}).get("org_search", "").strip()
 
 
-def _name_relevance(org_name: str, phrase: str) -> int:
-    name = _search_phrase(org_name)
-    if not name or not phrase:
-        return 0
-    if name == phrase:
-        return 100
-    if name.startswith(phrase):
-        return 90
-    if name.startswith("the " + phrase):
-        return 85
-    if phrase in name:
-        return 75
-    return 0
-
-
-def _latest_canonical_by_ein(conn, eins: List[str]) -> Dict[str, Tuple]:
-    clean = [ein for ein in dict.fromkeys(eins) if ein]
-    if not clean:
-        return {}
-    placeholders = ",".join("?" for _ in clean)
-    sql = f"""
-    SELECT ein, tax_year, return_type, filing_id
-    FROM (
-      SELECT
-        ein,
-        tax_year,
-        return_type,
-        filing_id,
-        ROW_NUMBER() OVER (
-          PARTITION BY ein
-          ORDER BY tax_year DESC, filing_id DESC
-        ) AS rn
-      FROM canonical_by_ein_year
-      WHERE ein IN ({placeholders})
-    )
-    WHERE rn = 1
-    """
-    return {ein: (tax_year, return_type, filing_id)
-            for ein, tax_year, return_type, filing_id in conn.execute(sql, clean)}
-
-
-def _search_orgs_with_clause(conn, phrase, source, where_sql, where_params, limit, *, prefix=False):
-    fetch_limit = max(limit * 20, 250)
-    rows = list(_filer_rows(
-        conn, source, f"WHERE {where_sql} LIMIT ?", [*where_params, fetch_limit], "r.city, r.state"
-    ))
-    latest = _latest_canonical_by_ein(conn, [row[1] for row in rows])
-
-    # Check one header per distinct name, preferring the latest canonical filing.
-    candidates = {}
-    for row in rows:
-        filing_id, ein, first, second, full, *_ = row
-        if ein not in latest:
-            continue
-        # A partial full-text hit may only contain half the search. Check the
-        # stored fields before opening any XML, then verify the legal name below.
-        if not prefix and phrase not in _search_phrase(full or f"{first or ''} {second or ''}"):
-            continue
-        key = ein, first, second, full
-        if key not in candidates or filing_id == latest[ein][2]:
-            candidates[key] = row
-
-    best: Dict[str, Dict] = {}
-    for filing_id, ein, _, org_name, city, state in _resolve_filer_names(candidates.values()):
-        # A first-line match is only a candidate. Check the entire search
-        # against the actual filed name, including any continuation.
-        relevance = _name_relevance(org_name, phrase)
-        if not relevance or (prefix and relevance < 85):
-            continue
-        tax_year, return_type, latest_id = latest[ein]
-        item = {
-            "ein": ein,
-            "org_name": org_name,
-            "city": city,
-            "state": state,
-            "tax_year": tax_year,
-            "return_type": return_type,
-            "relevance": relevance,
-        }
-        existing = best.get(ein)
-        if (not existing or relevance > existing["relevance"]
-                or (relevance == existing["relevance"] and filing_id == latest_id)):
-            best[ein] = item
-
-    return sorted(
-        best.values(),
-        key=lambda row: (
-            -int(row.get("relevance") or 0),
-            -int(row.get("tax_year") or 0),
-            str(row.get("org_name") or ""),
-            str(row.get("ein") or ""),
-        ),
-    )[:limit]
-
-
-def _prefix_clause(name, phrase):
-    # Use the NOCASE index for both normal prefixes and possible line breaks.
-    # An exact first line can be much shorter than the full search phrase.
-    raw = " ".join(name.replace("%", " ").replace("_", " ").split()).casefold()
-    prefixes = list(dict.fromkeys((raw, phrase, "the " + raw, "the " + phrase)))
-    parts = {p[:match.end()].strip() for p in prefixes for match in re.finditer(r"[ -]", p)}
-    clauses = ["r.org_name LIKE ?" for _ in prefixes]
-    if parts:
-        clauses.append("r.org_name COLLATE NOCASE IN (" + ",".join("?" for _ in parts) + ")")
-    return " OR ".join(clauses), [p + "%" for p in prefixes] + sorted(parts)
-
-
-def _full_text_queries(phrase):
-    yield f'display_name : "{phrase}"*'
-    # Legacy indexes store each line separately. If the phrase crosses the
-    # break, at least one half must still occur entirely within a single line.
-    words = phrase.split()
-    if len(words) > 1:
-        middle = len(words) // 2
-        left, right = " ".join(words[:middle]), " ".join(words[middle:])
-        yield f'display_name : ("{left}" OR "{right}"*)'
-
-
 def _search_orgs_by_name(name: str, limit: int = 25) -> List[Dict]:
-    phrase = _search_phrase(name)
-    if len(phrase) < 2 or len(name) > 256:
-        return []
-
-    conn = connect_ro()
-    if not (_object_exists(conn, "returns") and _object_exists(conn, "canonical_by_ein_year")):
-        return []
-
-    source = "returns AS r"
-    if _index_exists(conn, "idx_returns_org_name_nocase"):
-        source += " INDEXED BY idx_returns_org_name_nocase"
-    where, params = _prefix_clause(name, phrase)
-    prefix_results = _search_orgs_with_clause(conn, phrase, source, where, params, limit, prefix=True)
-    if prefix_results:
-        return prefix_results
-
-    # The optional full-text index provides leads for inside-name matches.
-    # Recheck both filing and EIN against this release, and display only its names.
-    try:
-        if attach_grant_work_ro(conn):
-            for query in _full_text_queries(phrase):
-                matches = _search_orgs_with_clause(
-                    conn, phrase,
-                    """grant_work.org_identity_fts
-                       JOIN grant_work.org_identity i ON i.identity_id=org_identity_fts.rowid
-                       JOIN returns r ON r.filing_id=i.filing_id AND r.ein=i.ein""",
-                    "org_identity_fts MATCH ? AND i.source IN ('returns_org_name','returns_dba_name')",
-                    [query], limit,
-                )
-                if matches:
-                    return matches
-    except sqlite3.OperationalError:
-        # Older grant-work databases can omit FTS5.
-        pass
-
-    # Preserve substring matching (including mid-word) on older databases.
-    return _search_orgs_with_clause(
-        conn, phrase, source, "r.org_name LIKE ?", [f"%{phrase}%"], limit,
-    )
+    return _org_search.search(connect_ro(), name, limit)
 
 
 def _core_years(ein: str) -> List[Dict]:
@@ -623,7 +218,7 @@ def _top_grantees_by_year(conn, ein: str) -> Dict[int, List[Dict]]:
 
 
 def _top_grantors_from_enhanced_grants(ein: str) -> Dict[int, List[Dict]]:
-    headers, rows = ngo_grants_in.run({"ein_list": ein, "use_resolved_grants": "on"})
+    headers, rows = ngo_grants_in.profile_rows(ein)
     idx = {name: pos for pos, name in enumerate(headers)}
     required = {"tax_year", "grantor_ein", "grantor_org_name", "total_amount"}
     if not required.issubset(idx):
@@ -696,7 +291,7 @@ def _top_grantors_from_legacy_grants(conn, ein: str) -> Dict[int, List[Dict]]:
 
 
 def _top_grantees_from_enhanced_grants(ein: str) -> Dict[int, List[Dict]]:
-    headers, rows = ngo_grants_out.run({"ein_list": ein, "use_resolved_grants": "on"})
+    headers, rows = ngo_grants_out.profile_rows(ein)
     idx = {name: pos for pos, name in enumerate(headers)}
     required = {"tax_year", "recipient_ein", "recipient_name", "total_amount"}
     if not required.issubset(idx):

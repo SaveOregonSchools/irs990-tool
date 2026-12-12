@@ -4,6 +4,7 @@
 
 from typing import List, Tuple, Iterable, Optional
 from common import connect_ro, normalize_eins
+from queries._org_names import business_name_sql
 
 META = {
     "key": "ngo_related_orgs_sched_r",
@@ -263,9 +264,7 @@ SELECT
   sr.filing_id                   AS filing_id,
   sr.relationship_category       AS relationship_category,
   sr.related_ein                 AS related_ein,
-  TRIM(COALESCE(sr.related_name_line1,'')) ||
-    CASE WHEN TRIM(COALESCE(sr.related_name_line2,''))<>'' THEN ' '||TRIM(sr.related_name_line2) ELSE '' END
-    AS related_name,
+  {related_name}                 AS related_name,
   sr.ownership_pct               AS ownership_pct,
   sr.controlled_organization_ind AS controlled_org_ind,
   sr.primary_activities_txt      AS primary_activities,
@@ -350,7 +349,8 @@ def _query(eins: List[str], state: Optional[str],
         )
         sql = _SQL_BASE.format(
             where_clause=("\n" + where_clause if where_clause else ""),
-            sr_where_clause=sr_filter
+            sr_where_clause=sr_filter,
+            related_name=business_name_sql("sr.related_name_line1", "sr.related_name_line2"),
         )
         cur = conn.execute(sql, params)
         return cur.fetchall()

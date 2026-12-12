@@ -1,6 +1,7 @@
 from typing import Iterable, List, Optional, Tuple
 
-from common import connect_ro, normalize_eins
+from queries import _org_names
+from common import connect_ro, normalize_eins, preview_limit, select_rows
 
 
 META = {
@@ -583,6 +584,7 @@ def _query(
     max_year: Optional[int],
     activity_mode: str,
     min_amount: Optional[float],
+    *, limit=None,
 ) -> List[Tuple]:
     conn = connect_ro()
     rows: List[Tuple] = []
@@ -597,7 +599,7 @@ def _query(
             activity_mode,
             min_amount,
         )
-        return conn.execute(_SQL.format(where_clause=where_clause), params).fetchall()
+        return select_rows(conn, _SQL.format(where_clause=where_clause), params, limit, offset=len(rows))
 
     if eins:
         chunk = 300
@@ -606,11 +608,11 @@ def _query(
     else:
         rows = _run_one([])
 
-    return rows
+    return _org_names.project_rows(conn, HEADERS, rows)
 
 
 def run(form) -> Tuple[List[str], List[Tuple]]:
-    return HEADERS, _query(*_parse_filters(form))
+    return HEADERS, _query(*_parse_filters(form), limit=preview_limit(form))
 
 
 def export_rows(form) -> Iterable[Tuple]:

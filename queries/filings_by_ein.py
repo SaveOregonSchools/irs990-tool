@@ -1,6 +1,7 @@
 # queries/filings_by_eins.py
 from typing import List, Iterable, Tuple
-from common import connect_ro, normalize_eins
+from queries import _org_names
+from common import connect_ro, normalize_eins, preview_limit, select_rows
 
 META = {
     "key": "filings_by_eins",
@@ -39,7 +40,7 @@ _SQL_TEMPLATE = """
     ORDER BY c.ein, c.tax_year DESC, c.filing_id
 """
 
-def _query(eins: List[str]) -> List[Tuple]:
+def _query(eins: List[str], *, limit=None) -> List[Tuple]:
     if not eins:
         return []
     rows: List[Tuple] = []
@@ -49,9 +50,8 @@ def _query(eins: List[str]) -> List[Tuple]:
         chunk = eins[i:i+CHUNK]
         placeholders = ",".join("?" for _ in chunk)
         sql = _SQL_TEMPLATE.format(placeholders=placeholders)
-        cur = conn.execute(sql, chunk)
-        rows.extend(cur.fetchall())
-    return rows
+        rows.extend(select_rows(conn, sql, chunk, limit, offset=len(rows)))
+    return _org_names.project_rows(conn, HEADERS, rows)
 
 def _parse_eins(form) -> List[str]:
     text = (form or {}).get("ein_list", "")
@@ -59,7 +59,7 @@ def _parse_eins(form) -> List[str]:
 
 def run(form):
     eins = _parse_eins(form)
-    rows = _query(eins)
+    rows = _query(eins, limit=preview_limit(form))
     return HEADERS, rows
 
 def export_rows(form) -> Iterable[Tuple]:

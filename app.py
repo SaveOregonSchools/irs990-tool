@@ -246,6 +246,11 @@ BASE_CSS = """
     text-overflow: ellipsis;
     white-space: nowrap;
   }
+  td.org-name {
+    min-width: 16rem;
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
   body.ask-db td:nth-child(3) {
     max-width: 900px;
     white-space: pre-wrap;
@@ -622,6 +627,10 @@ QUERY_HTML = LAYOUT_START + """
   {% endif %}
 
   {% if headers and rows is not none %}
+    {% set name_headers = ['org_name', 'dba_name', 'filer_org_name', 'latest_filer_org_name',
+      'filer_dba_name', 'grantor_org_name', 'grantor_dba_name', 'grantor_name', 'filer_name',
+      'recipient_name', 'reported_recipient_name', 'effective_recipient_name', 'contractor_name',
+      'related_name', 'search_name', 'client_name', 'registrant_name'] %}
     {% if custom_results_html %}
       {{ custom_results_html | safe }}
 
@@ -643,7 +652,7 @@ QUERY_HTML = LAYOUT_START + """
             {% for r in rows %}
               <tr>
                 {% for v in r[1:] %}
-                  <td title="{{ v|e }}">{{ v }}</td>
+                  <td{% if headers[loop.index] in name_headers %} class="org-name"{% endif %} title="{{ v|e }}">{{ v }}</td>
                 {% endfor %}
               </tr>
             {% endfor %}
@@ -658,7 +667,7 @@ QUERY_HTML = LAYOUT_START + """
           <thead><tr>{% for h in headers %}<th>{{ h }}</th>{% endfor %}</tr></thead>
           <tbody>
             {% for r in rows %}
-              <tr>{% for v in r %}<td title="{{ v|e }}">{{ v }}</td>{% endfor %}</tr>
+              <tr>{% for v in r %}<td{% if headers[loop.index0] in name_headers %} class="org-name"{% endif %} title="{{ v|e }}">{{ v }}</td>{% endfor %}</tr>
             {% endfor %}
           </tbody>
         </table>
@@ -1422,13 +1431,11 @@ def _run_query(qkey, form):
     error = None
     headers, rows = None, None
     try:
+        if not _module_flag(qkey, "DISABLE_ROW_LIMIT"):
+            form.setdefault("_limit", "500")
         headers, rows = REGISTRY[qkey].run(form)
         if not _module_flag(qkey, "DISABLE_ROW_LIMIT"):
-            try:
-                lim = max(1, int(form.get("_limit", "500")))
-            except Exception:
-                lim = 500
-            rows = rows[:lim]
+            rows = rows[:common.preview_limit(form)]
     except Exception:
         error = traceback.format_exc()
     return _render_query(qkey, form=form, headers=headers, rows=rows, error=error)
