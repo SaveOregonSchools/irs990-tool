@@ -1,7 +1,8 @@
 # queries/filings_by_eins.py
 from typing import List, Iterable, Tuple
 from queries import _org_names
-from common import connect_ro, normalize_eins, preview_limit, select_rows
+from queries import _filters
+from common import connect_ro, preview_limit, select_rows
 
 META = {
     "key": "filings_by_eins",
@@ -53,15 +54,11 @@ def _query(eins: List[str], *, limit=None) -> List[Tuple]:
         rows.extend(select_rows(conn, sql, chunk, limit, offset=len(rows)))
     return _org_names.project_rows(conn, HEADERS, rows)
 
-def _parse_eins(form) -> List[str]:
-    text = (form or {}).get("ein_list", "")
-    return normalize_eins(text)
-
 def run(form):
-    eins = _parse_eins(form)
+    eins = _filters.eins(form)
     rows = _query(eins, limit=preview_limit(form))
     return HEADERS, rows
 
 def export_rows(form) -> Iterable[Tuple]:
-    eins = _parse_eins(form)
+    eins = _filters.eins(form)
     return _query(eins)

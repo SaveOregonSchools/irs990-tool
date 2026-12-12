@@ -1,6 +1,9 @@
 from typing import List, Tuple, Iterable, Optional
-from queries import _org_names
-from common import connect_ro, normalize_eins, preview_limit, select_rows
+from flask import has_request_context, request
+
+import common
+from queries import _filters, _org_names
+from common import connect_ro, preview_limit, select_rows
 
 META = {
     "key": "ngo_core_data_lookup",
@@ -69,11 +72,6 @@ HEADERS = [
 
 META["headers"] = HEADERS
 
-US_STATES = [
-    "", "AL","AK","AZ","AR","CA","CO","CT","DE","DC","FL","GA","HI","ID","IL","IN","IA",
-    "KS","KY","LA","ME","MD","MA","MI","MN","MS","MO","MT","NE","NV","NH","NJ","NM","NY",
-    "NC","ND","OH","OK","OR","PA","RI","SC","SD","TN","TX","UT","VT","VA","WA","WV","WI","WY"
-]
 
 _LOBBYING_EXPENSE_CASE = """
         CASE
@@ -109,7 +107,7 @@ def render_fields(form) -> str:
     max_year = str(f.get("max_year") or "")
 
     state_options = ["<option value=\"\">(All states)</option>"]
-    for s in US_STATES:
+    for s in _filters.US_STATES:
         if not s:
             continue
         sel = " selected" if s == state_val else ""
@@ -532,69 +530,43 @@ FROM (
 ) t
 """
 
-def _parse_eins(form) -> List[str]:
-    text = (form or {}).get("ein_list", "")
-    return normalize_eins(text)
-
-def _parse_filters(form) -> Tuple[bool, Optional[str], Optional[int], Optional[int]]:
-    f = form or {}
-    return_all = f.get("return_all") in (True, "true", "on", "1")
-    state = (f.get("state") or "").strip().upper()
-    if state and state not in US_STATES:
-        state = None
-
-    def _to_int(x):
-        try:
-            return int(x)
-        except Exception:
-            return None
-
-    min_year = _to_int(f.get("min_year"))
-    max_year = _to_int(f.get("max_year"))
-    if min_year and not max_year:
-        max_year = min_year
-    elif max_year and not min_year:
-        min_year = max_year
-    if min_year and max_year and min_year > max_year:
-        min_year, max_year = max_year, min_year
-
-    return return_all, (state if state else None), min_year, max_year
-
-def _build_where(return_all: bool, eins: List[str], state: Optional[str], min_year: Optional[int], max_year: Optional[int]):
-    clauses = []
-    params: List = []
-
-    if not return_all:
-        if not eins:
-            return "WHERE 1=0", []
-        placeholders = ",".join("?" for _ in eins)
-        clauses.append(f"t.ein IN ({placeholders})")
-        params.extend(eins)
-
-    if state:
-        clauses.append("t.state = ?")
-        params.append(state)
-
-    if min_year is not None and max_year is not None:
-        clauses.append("t.tax_year BETWEEN ? AND ?")
-        params.extend([min_year, max_year])
-
-    where_sql = "WHERE " + " AND ".join(clauses) if clauses else ""
-    return where_sql, params
-
 def _query(return_all: bool, eins: List[str], state: Optional[str], min_year: Optional[int], max_year: Optional[int], *, limit=None) -> List[Tuple]:
     conn = connect_ro()
-    where_sql, base_params = _build_where(return_all, eins, state, min_year, max_year)
+    where_sql, base_params = _filters.filing_where(return_all, eins, state, min_year, max_year, core=True)
     sql = _SQL_SELECT + "\n" + where_sql + "\nORDER BY t.ein, t.tax_year DESC, t.filing_id"
     rows = select_rows(conn, sql, base_params, limit)
     return _org_names.project_rows(conn, HEADERS, rows)
 
 def run(form):
-    return_all, state, min_year, max_year = _parse_filters(form)
-    eins = _parse_eins(form)
+    return_all, state, min_year, max_year = _filters.basic(form)
+    eins = _filters.eins(form)
     return HEADERS, _query(return_all, eins, state, min_year, max_year, limit=preview_limit(form))
 
 def export_rows(form) -> Iterable[Tuple]:
-    return_all, state, min_year, max_year = _parse_filters(form)
-    eins = _parse_eins(form)
+    return_all, state, min_year, max_year = _filters.basic(form)
+    eins = _filters.eins(form)
     return _query(return_all, eins, state, min_year, max_year)
+
+
+def timeline(ein):
+    """Share ordered canonical filings only within this request and release."""
+    cache = {}
+    key = ein
+    if has_request_context():
+        cache = request.environ.setdefault("irs990.timelines", {})
+        key = (ein, common.DB_PATH, common.grant_review_cache_key())
+    if key not in cache:
+        headers, rows = run({"ein_list": ein})
+        year = headers.index("tax_year")
+        ordered = sorted(rows, key=lambda r: int(r[year] or 0), reverse=True)
+        cache[key] = tuple(headers), tuple(tuple(row) for row in ordered)
+    headers, rows = cache[key]
+    # Each dashboard adds its own mutable report fields.
+    return [dict(zip(headers, row)) for row in rows]
+
+
+def filing_cte(years):
+    """Reuse exactly the filing IDs selected for these years, including amendments."""
+    pairs = dict.fromkeys((r["filing_id"], r.get("tax_year")) for r in years if r.get("filing_id"))
+    body = "VALUES " + ",".join("(?,?)" for _ in pairs) if pairs else "SELECT NULL,NULL WHERE 0"
+    return f"WITH candidate_filings(filing_id, tax_year) AS ({body})", [v for pair in pairs for v in pair]

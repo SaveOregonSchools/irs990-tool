@@ -66,7 +66,7 @@ def grant_review_cache_key():
     return f"{stamp(DB_PATH)}|{stamp(GRANT_REVIEW_DB_PATH)}|"
 
 
-def connect_ro(*, with_filer_names=False):
+def connect_ro(*, with_filer_names=False, disk_temp=False):
     if not DB_PATH.exists():
         raise FileNotFoundError(
             f"IRS 990 database not found at: {DB_PATH}\n\n"
@@ -81,7 +81,9 @@ def connect_ro(*, with_filer_names=False):
     try:
         conn.execute("PRAGMA mmap_size = 2147483648;")   # 2GB
         conn.execute("PRAGMA cache_size = -500000;")     # ~500MB page cache
-        conn.execute("PRAGMA temp_store = MEMORY;")
+        # Set this before installing any TEMP views. Changing it afterwards
+        # would drop the verified payment overlay on this connection.
+        conn.execute("PRAGMA temp_store = FILE" if disk_temp else "PRAGMA temp_store = MEMORY;")
         conn.execute("PRAGMA busy_timeout = 5000;")
         conn.execute("PRAGMA read_uncommitted = ON;")
     except Exception:

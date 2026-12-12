@@ -35,13 +35,15 @@ def _object_exists(conn, name: str) -> bool:
     return bool(row)
 
 
-def _xml_org_name(inventory, filing_id, ein, first_line):
+def _xml_org_name(inventory, filing_id, ein, first_line, *, main_db=None):
     """Only the filer header distinguishes a legacy line two from a true DBA."""
     from grant_pilot_headers import _read_header, _text
     from rebuild_irs990_slim_clean import filer_matching_names
 
     try:
-        path = sources.preferred_inventory_source(sources.inventory_rows(inventory, filing_id), filing_id)
+        path = sources.preferred_inventory_source(
+            sources.inventory_rows(inventory, filing_id), filing_id, main_db=main_db
+        )
         if not path or path.stem != filing_id or path.suffix.lower() != ".xml":
             return None
         with path.open("rb") as stream:
@@ -82,8 +84,9 @@ def batches(keys):
 class NameLookup:
     """One connection's filing evidence. No application-wide name cache or DB writes."""
 
-    def __init__(self, conn):
+    def __init__(self, conn, *, source_path=None):
         self.conn = conn
+        self.source_path = source_path or common.DB_PATH
         self.columns = {c[1] for c in conn.execute("PRAGMA main.table_info(returns)")}
         self.has_canonical = _object_exists(conn, "canonical_by_ein_year")
         self.has_source = _object_exists(conn, "grant_filer_name_source")
@@ -124,7 +127,7 @@ class NameLookup:
         try:
             main = self.conn.execute("PRAGMA database_list").fetchone()[2]
             if (sources.SOURCE_INVENTORY_DB_PATH == sources.DEFAULT_INVENTORY
-                    and (not main or Path(main).resolve() != common.DB_PATH)):
+                    and (not main or Path(main).resolve() != self.source_path)):
                 # Avoid the workstation's XML when using an unrelated DB.
                 return False
             return stack.enter_context(closing(sources.open_inventory()))
@@ -136,13 +139,14 @@ class NameLookup:
         with ExitStack() as stack:
             inventory = None
             for fid, ein, first, second, legal, alias, *fields in rows:
-                if not legal and first and second:
+                if fid and not legal and first and second:
                     if fid not in self._headers:
                         if inventory is None:
                             inventory = self._inventory(stack)
                         if len(self._headers) >= 4096:
                             self._headers.clear()
-                        self._headers[fid] = _xml_org_name(inventory, fid, ein, first) if inventory else None
+                        self._headers[fid] = (_xml_org_name(inventory, fid, ein, first, main_db=self.conn)
+                                              if inventory else None)
                     if self._headers[fid]:
                         legal, alias = self._headers[fid]
                 if first and second and first.strip().casefold() == second.strip().casefold():
@@ -227,11 +231,11 @@ def install_name_view(conn):
     """)
 
 
-def project_rows(conn, headers, rows, *, prefix="", recipients=False):
+def project_rows(conn, headers, rows, *, prefix="", recipients=False, lookup=None):
     """Apply the same projection to preview and CSV, after selection and deduplication."""
     if not rows:
         return rows
-    lookup = NameLookup(conn)
+    lookup = lookup or NameLookup(conn)
     if not lookup.available:
         return rows
     cols = {key: pos for pos, key in enumerate(headers)}

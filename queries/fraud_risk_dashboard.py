@@ -11,6 +11,7 @@ from datetime import date
 from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 
 from common import attach_grant_work_ro, connect_ro, grant_review_cache_key, normalize_eins
+import query_name_index
 from queries._links import query_url
 from queries import _grant_review_query as review_query
 from queries._risk_external import fetch_external_checks
@@ -179,13 +180,7 @@ def render_fields(form) -> str:
 
 
 def _core_years(ein: str) -> List[Dict]:
-    headers, rows = ngo_core_data.run({"ein_list": ein})
-    out = []
-    for row in rows:
-        item = dict(zip(headers, row))
-        out.append(item)
-    out.sort(key=lambda r: int(r.get("tax_year") or 0), reverse=True)
-    return out
+    return ngo_core_data.timeline(ein)
 
 
 def _indicator(severity: str, category: str, title: str, tax_year, evidence: str, why: str, next_step: str) -> Dict:
@@ -472,7 +467,8 @@ def _compensation_indicators(conn, years: List[Dict]) -> List[Dict]:
     if not _object_exists(conn, "officers"):
         return []
     by_year = {int(row.get("tax_year") or 0): row for row in years}
-    sql = """
+    cte, params = ngo_core_data.filing_cte(years)
+    sql = cte + """
     SELECT
       tax_year,
       SUM(person_total) AS total_comp,
@@ -489,14 +485,12 @@ def _compensation_indicators(conn, years: List[Dict]) -> List[Dict]:
         COALESCE(o.other_compensation,0) AS other_compensation,
         COALESCE(o.comp_from_org,0) + COALESCE(o.comp_from_related,0) + COALESCE(o.other_compensation,0) AS person_total
       FROM officers o
-      JOIN canonical_by_ein_year c ON c.filing_id = o.filing_id
-      WHERE c.ein = ?
+      JOIN candidate_filings c ON c.filing_id = o.filing_id
     ) x
     GROUP BY tax_year
     """
-    ein = years[0].get("ein") if years else ""
     indicators = []
-    for tax_year, total_comp, max_comp, related_comp, rows_count in conn.execute(sql, [ein]):
+    for tax_year, total_comp, max_comp, related_comp, rows_count in conn.execute(sql, params):
         row = by_year.get(int(tax_year or 0), {})
         expenses = _num(row.get("total_expenses"))
         if expenses and _ratio(total_comp, expenses) >= 0.25:
@@ -579,13 +573,8 @@ def _grant_indicators(conn, years: List[Dict]) -> List[Dict]:
     if not _object_exists(conn, "grants_compat_v1"):
         return []
     by_year = {int(row.get("tax_year") or 0): row for row in years}
-    ein = years[0].get("ein") if years else ""
-    sql = """
-    WITH candidate_filings AS (
-      SELECT filing_id, tax_year
-      FROM canonical_by_ein_year
-      WHERE ein = ?
-    ),
+    cte, params = ngo_core_data.filing_cte(years)
+    sql = cte + """,
     grant_rows AS (
       SELECT
         c.tax_year,
@@ -647,7 +636,7 @@ def _grant_indicators(conn, years: List[Dict]) -> List[Dict]:
             "Compare the source XML, remove duplicate child rows by filing, rebuild recipient resolution, and then rebuild network evidence before scoring the affected year.",
         ))
     years_with_rows = set()
-    for tax_year, grant_rows, total_amount, missing_ein_amount, largest_recipient_total in conn.execute(sql, [ein]):
+    for tax_year, grant_rows, total_amount, missing_ein_amount, largest_recipient_total in conn.execute(sql, params):
         years_with_rows.add(int(tax_year))
         total = _num(total_amount)
         if total and _ratio(missing_ein_amount, total) >= 0.50:
@@ -691,20 +680,19 @@ def _contractor_indicators(conn, years: List[Dict]) -> List[Dict]:
     if not _object_exists(conn, "vw_contractors"):
         return []
     by_year = {int(row.get("tax_year") or 0): row for row in years}
-    ein = years[0].get("ein") if years else ""
-    sql = """
+    cte, params = ngo_core_data.filing_cte(years)
+    sql = cte + """
     SELECT
       c.tax_year,
       SUM(COALESCE(vc.compensation_amt,0)) AS total_contractors,
       MAX(COALESCE(vc.compensation_amt,0)) AS largest_contractor,
       COUNT(*) AS contractor_rows
-    FROM canonical_by_ein_year c
+    FROM candidate_filings c
     JOIN vw_contractors vc ON vc.filing_id = c.filing_id
-    WHERE c.ein = ?
     GROUP BY c.tax_year
     """
     indicators = []
-    for tax_year, total_contractors, largest_contractor, contractor_rows in conn.execute(sql, [ein]):
+    for tax_year, total_contractors, largest_contractor, contractor_rows in conn.execute(sql, params):
         expenses = _num(by_year.get(int(tax_year or 0), {}).get("total_expenses"))
         if expenses and _ratio(total_contractors, expenses) >= 0.30:
             indicators.append(_indicator(
@@ -2157,9 +2145,14 @@ def _contractor_network(conn, ein: str, connections: Dict[str, Dict]) -> Dict:
         if check_full:
             business = _org_names.business_name_sql("vc.business_name_line1_txt", "vc.business_name_line2_txt")
             match += f" AND COALESCE(NULLIF({business},''), TRIM(vc.person_nm)) = ?"
+        indexed = check_full and query_name_index.attach(conn)
+        if indexed:
+            match += " AND " + query_name_index.candidate_filter("vw_contractors", "vc")
         for vendor_name, first in vendor_names[:12]:
             params = [first, first, ein]
             if check_full:
+                params.append(vendor_name)
+            if indexed:
                 params.append(vendor_name)
             degree_sql = f"""
             SELECT c.ein
@@ -2613,11 +2606,9 @@ def _external_indicators(external: Dict, years: List[Dict]) -> List[Dict]:
     return indicators
 
 
-def _recent_people_for_screening(conn, ein: str, limit: int = 8) -> List[Dict]:
+def _recent_people_for_screening(conn, years: List[Dict], limit: int = 8) -> List[Dict]:
     """Return a small exact-name set of recent filer-reported principals."""
-    canonical = _object_ref(conn, "canonical_by_ein_year")
-    if not canonical:
-        return []
+    cte, params = ngo_core_data.filing_cte(years)
     source_specs = [
         ("officers", "person_name", "Form 990 officer/director/trustee"),
         ("highest_comp_employees", "person_name", "highly compensated employee"),
@@ -2630,17 +2621,17 @@ def _recent_people_for_screening(conn, ein: str, limit: int = 8) -> List[Dict]:
         table = _object_ref(conn, table_name)
         if not table or name_col not in _object_columns(conn, table):
             continue
-        sql = f"""
+        sql = cte + f"""
         SELECT MAX(p.{name_col}), MAX(c.tax_year), COUNT(*)
         FROM {table} p
-        JOIN {canonical} c ON c.filing_id = p.filing_id
-        WHERE c.ein = ? AND COALESCE(TRIM(p.{name_col}), '') <> ''
+        JOIN candidate_filings c ON c.filing_id = p.filing_id
+        WHERE COALESCE(TRIM(p.{name_col}), '') <> ''
         GROUP BY UPPER(TRIM(p.{name_col}))
         ORDER BY MAX(c.tax_year) DESC, COUNT(*) DESC
         LIMIT ?
         """
         try:
-            rows = conn.execute(sql, [ein, max(1, min(limit, 12))]).fetchall()
+            rows = conn.execute(sql, [*params, max(1, min(limit, 12))]).fetchall()
         except Exception:
             continue
         for name, tax_year, occurrences in rows:
@@ -2683,7 +2674,7 @@ def _load_public_screening(conn, ein: str, years: List[Dict]) -> Dict:
 
     people = []
     if organization.get("available"):
-        for person in _recent_people_for_screening(conn, ein):
+        for person in _recent_people_for_screening(conn, years):
             try:
                 result = lookup_name_candidates(
                     person.get("name") or "",

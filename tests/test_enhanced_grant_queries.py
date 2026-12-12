@@ -190,6 +190,24 @@ class EnhancedGrantQueryTests(unittest.TestCase):
         ngo_grants_io.connect_ro = self.orig_io_connect
         self.conn.close()
 
+    def test_combined_cap_precedes_deduplication_and_preview(self):
+        form = dict(mode="both", ein_list=FILER_EIN + "," + TARGET_EIN,
+                    dedupe="on", max_rows="3", _limit="1")
+        for enhanced in ("off", "on"):
+            with self.subTest(enhanced=enhanced):
+                form["use_resolved_grants"] = enhanced
+                headers, preview = ngo_grants_io.run(form)
+                exported = list(ngo_grants_io.export_rows(form))
+                self.assertEqual(headers, ngo_grants_io.export_headers(form))
+                self.assertEqual(preview, exported[:1])
+                self.assertEqual(len(exported), 2)
+                self.assertEqual(ngo_grants_io.META["last_rowcount"], 2)
+                self.assertTrue(ngo_grants_io.META["deduped"])
+                self.assertTrue(ngo_grants_io.META["capped"])
+                raw = list(ngo_grants_io.export_rows(dict(form, dedupe="false")))
+                self.assertEqual(len(raw), 3)
+                self.assertEqual(raw[:2], exported)
+
     def test_filed_names_are_distinct_from_reported_labels_and_current_names(self):
         self.conn.executescript("""
           UPDATE returns SET dba_name='West' WHERE filing_id='F1';

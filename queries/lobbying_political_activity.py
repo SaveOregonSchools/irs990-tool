@@ -1,7 +1,8 @@
 from typing import Iterable, List, Optional, Tuple
 
 from queries import _org_names
-from common import connect_ro, normalize_eins, preview_limit, select_rows
+from queries import _filters
+from common import connect_ro, preview_limit, select_rows
 
 
 META = {
@@ -75,13 +76,6 @@ HEADERS = [
 META["headers"] = HEADERS
 
 
-US_STATES = [
-    "", "AL", "AK", "AZ", "AR", "CA", "CO", "CT", "DE", "DC", "FL", "GA", "HI", "ID", "IL", "IN", "IA",
-    "KS", "KY", "LA", "ME", "MD", "MA", "MI", "MN", "MS", "MO", "MT", "NE", "NV", "NH", "NJ", "NM", "NY",
-    "NC", "ND", "OH", "OK", "OR", "PA", "RI", "SC", "SD", "TN", "TX", "UT", "VT", "VA", "WA", "WV", "WI", "WY",
-]
-
-
 ACTIVITY_MODES = {
     "any": "Any lobbying/political activity",
     "lobbying": "Lobbying activity only",
@@ -122,7 +116,7 @@ def render_fields(form) -> str:
         activity_mode = "any"
 
     state_options = ['<option value="">(All filer states)</option>']
-    for s in US_STATES:
+    for s in _filters.US_STATES:
         if not s:
             continue
         sel = " selected" if s == state_val else ""
@@ -473,15 +467,6 @@ _SQL = _SQL.format(
 )
 
 
-def _parse_int(value) -> Optional[int]:
-    try:
-        if value in (None, ""):
-            return None
-        return int(value)
-    except Exception:
-        return None
-
-
 def _parse_float(value) -> Optional[float]:
     try:
         if value in (None, ""):
@@ -493,19 +478,8 @@ def _parse_float(value) -> Optional[float]:
 
 def _parse_filters(form) -> Tuple[List[str], bool, Optional[str], Optional[int], Optional[int], str, Optional[float]]:
     f = form or {}
-    eins = normalize_eins(f.get("ein_list", ""))
-    return_all = f.get("return_all") in (True, "true", "on", "1")
-    state = (f.get("state") or "").strip().upper()
-    if state and state not in US_STATES:
-        state = None
-    min_year = _parse_int(f.get("min_year"))
-    max_year = _parse_int(f.get("max_year"))
-    if min_year and not max_year:
-        max_year = min_year
-    elif max_year and not min_year:
-        min_year = max_year
-    if min_year and max_year and min_year > max_year:
-        min_year, max_year = max_year, min_year
+    eins = _filters.eins(f)
+    return_all, state, min_year, max_year = _filters.basic(f)
     activity_mode = (f.get("activity_mode") or "any").strip().lower()
     if activity_mode not in ACTIVITY_MODES:
         activity_mode = "any"
@@ -536,31 +510,12 @@ def _build_where(
     activity_mode: str,
     min_amount: Optional[float],
 ) -> Tuple[str, List]:
-    clauses = []
-    params: List = []
-
-    if not return_all:
-        if eins:
-            placeholders = ",".join("?" for _ in eins)
-            clauses.append(f"c.ein IN ({placeholders})")
-            params.extend(eins)
-        elif state:
-            clauses.append("r.state = ?")
-            params.append(state)
-        else:
-            clauses.append("1=0")
-    else:
-        if eins:
-            placeholders = ",".join("?" for _ in eins)
-            clauses.append(f"c.ein IN ({placeholders})")
-            params.extend(eins)
-        if state:
-            clauses.append("r.state = ?")
-            params.append(state)
-
-    if min_year is not None and max_year is not None:
-        clauses.append("c.tax_year BETWEEN ? AND ?")
-        params.extend([min_year, max_year])
+    # With specific EINs the state filter applies only in all-filings mode.
+    clauses, params = _filters.filing_clauses(
+        eins, state if return_all or not eins else None, min_year, max_year
+    )
+    if not return_all and not eins and not state:
+        clauses.insert(0, "1=0")
 
     activity = _activity_clause(activity_mode)
     if activity:

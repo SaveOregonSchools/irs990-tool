@@ -190,16 +190,12 @@ def _search_orgs_by_name(name: str, limit: int = 25) -> List[Dict]:
 
 
 def _core_years(ein: str) -> List[Dict]:
-    headers, rows = ngo_core_data.run({"ein_list": ein})
-    out = []
-    for row in rows:
-        item = dict(zip(headers, row))
+    out = ngo_core_data.timeline(ein)
+    for item in out:
         item["lobbying_pct_expenses"] = (
             100.0 * _num(item.get("lobbying_expense")) / _num(item.get("total_expenses"))
             if _num(item.get("total_expenses")) else None
         )
-        out.append(item)
-    out.sort(key=lambda r: int(r.get("tax_year") or 0), reverse=True)
     return out
 
 
@@ -381,8 +377,9 @@ def _top_five_by_year(items: Iterable[Dict]) -> Dict[int, List[Dict]]:
     return grouped
 
 
-def _compensation_by_year(conn, ein: str) -> Dict[int, List[Dict]]:
-    sql = """
+def _compensation_by_year(conn, years) -> Dict[int, List[Dict]]:
+    cte, params = ngo_core_data.filing_cte(years)
+    sql = cte + """
     SELECT DISTINCT
       c.tax_year,
       o.person_name,
@@ -391,14 +388,13 @@ def _compensation_by_year(conn, ein: str) -> Dict[int, List[Dict]]:
       o.comp_from_related,
       o.other_compensation
     FROM officers o
-    JOIN canonical_by_ein_year c ON c.filing_id = o.filing_id
-    WHERE c.ein = ?
+    JOIN candidate_filings c ON c.filing_id = o.filing_id
     ORDER BY c.tax_year DESC,
       (COALESCE(o.comp_from_org,0) + COALESCE(o.comp_from_related,0) + COALESCE(o.other_compensation,0)) DESC,
       o.person_name
     """
     grouped: Dict[int, List[Dict]] = defaultdict(list)
-    for tax_year, name, title, org_comp, related_comp, other_comp in conn.execute(sql, [ein]):
+    for tax_year, name, title, org_comp, related_comp, other_comp in conn.execute(sql, params):
         if tax_year is None or not name:
             continue
         bucket = grouped[int(tax_year)]
@@ -477,7 +473,7 @@ def _build_report(form) -> Dict:
     conn = connect_ro()
     top_grantors = _top_grantors_by_year(conn, ein)
     top_grantees = _top_grantees_by_year(conn, ein)
-    compensation = _compensation_by_year(conn, ein)
+    compensation = _compensation_by_year(conn, years)
 
     for y in years:
         tax_year = int(y.get("tax_year") or 0)

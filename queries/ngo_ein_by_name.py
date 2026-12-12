@@ -7,6 +7,7 @@
 #   search_name, org_name, ein, state, tax_year, filing_id, match_score, source
 #
 from typing import List, Tuple, Iterable, Optional
+from queries import _filters
 from common import connect_ro, grant_review_cache_key
 from queries._org_search import FilingSearch
 import re
@@ -26,11 +27,6 @@ META = {
 HEADERS = ["search_name", "org_name", "ein", "state", "website", "tax_year", "filing_id", "match_score", "source"]
 META["headers"] = HEADERS
 
-US_STATES = [
-    "", "AL","AK","AZ","AR","CA","CO","CT","DE","DC","FL","GA","HI","ID","IL","IN","IA",
-    "KS","KY","LA","ME","MD","MA","MI","MN","MS","MO","MT","NE","NV","NH","NJ","NM","NY",
-    "NC","ND","OH","OK","OR","PA","RI","SC","SD","TN","TX","UT","VT","VA","WA","WV","WI","WY"
-]
 
 # ---------- normalization helpers (SIMPLE MODE) ----------
 _WS = re.compile(r"\s+")
@@ -152,10 +148,6 @@ def _fuzzy_score(a: str, b: str) -> float:
     return round(SequenceMatcher(None, a_core, b_core).ratio(), 4)
 
 # ---------- input parsing ----------
-def _toi(x):
-    try: return int(str(x).strip())
-    except: return None
-
 def _split_names(blob: str, max_names: int) -> List[str]:
     if not blob: return []
     # A corporate suffix after a comma belongs to the preceding name.
@@ -181,12 +173,7 @@ def _parse(form):
     names = _split_names(names_blob, max_names) if names_blob else ([q_single] if q_single else [])
 
     state    = (f.get("state") or "").strip().upper() or None
-    min_year = _toi(f.get("min_year"))
-    max_year = _toi(f.get("max_year"))
-    if min_year and not max_year: max_year = min_year
-    if max_year and not min_year: min_year = max_year
-    if min_year and max_year and min_year > max_year: min_year, max_year = max_year, min_year
-
+    min_year, max_year = _filters.years(f)
     include_alt      = f.get("include_alt") in (True, "true", "on", "1")  # test DBA/InCare in simple pass too
     distinct_ein     = f.get("distinct_ein") not in ("false", False, None, "", 0)  # default True
     try:
@@ -211,7 +198,7 @@ def _parse(form):
 # ---------- UI ----------
 def _state_options(selected: str) -> str:
     opts = ['<option value="">(Any)</option>']
-    for s in US_STATES:
+    for s in _filters.US_STATES:
         if not s: continue
         sel = " selected" if s == selected else ""
         opts.append(f'<option value="{s}"{sel}>{s}</option>')
@@ -378,7 +365,6 @@ def run(form):
     _LAST_STATUS = f"Ran at {_ts()} • {len(rows)} row(s) • cache primed"
 
     return HEADERS, rows
-
 
 
 def export_rows(form):

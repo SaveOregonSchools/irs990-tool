@@ -2,7 +2,7 @@
 import json
 import os
 import sqlite3
-from contextlib import closing
+from contextlib import closing, nullcontext
 from pathlib import Path, PurePosixPath
 from typing import Optional
 
@@ -58,7 +58,7 @@ def _resolved_inventory_source(relative_path: object, legacy_source_file: object
     return legacy if legacy.is_file() else None
 
 
-def _acquired_filing_source(filing_id: str) -> Optional[Path]:
+def _acquired_filing_source(filing_id: str, *, main_db=None) -> Optional[Path]:
     """Resolve a new filing only through a completed, hash-verified IRS batch."""
     configured = (os.getenv("IRS_XML_ACQUISITION_ROOT") or "").strip()
     if not configured or not Path(configured).is_absolute():
@@ -72,7 +72,7 @@ def _acquired_filing_source(filing_id: str) -> Optional[Path]:
     if not match:
         return None
     try:
-        with closing(connect_ro()) as main:
+        with (nullcontext(main_db) if main_db is not None else closing(connect_ro())) as main:
             filing = main.execute(
                 "SELECT source_file, ein, return_type FROM returns WHERE filing_id = ?", (filing_id,)
             ).fetchone()
@@ -114,10 +114,10 @@ def _acquired_filing_source(filing_id: str) -> Optional[Path]:
         return None
 
 
-def preferred_inventory_source(rows, filing_id: str) -> Optional[Path]:
+def preferred_inventory_source(rows, filing_id: str, *, main_db=None) -> Optional[Path]:
     # Existing quarantine and duplicate decisions take precedence over later acquisitions.
     if not rows:
-        return _acquired_filing_source(filing_id)
+        return _acquired_filing_source(filing_id, main_db=main_db)
     candidates = []
     for row in rows:
         relative_path = row[2]

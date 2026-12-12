@@ -9,7 +9,9 @@
 # - Keeps dynamic column checks so the module stays resilient to schema drift
 
 from typing import List, Tuple, Iterable, Optional
+import query_name_index
 from queries import _org_names
+from queries import _filters
 from common import connect_ro, preview_limit
 
 META = {
@@ -26,12 +28,6 @@ META = {
 HEADERS = ["filing_id", "ein", "org_name", "tax_year", "found_in", "detail"]
 META["headers"] = HEADERS
 
-US_STATES = [
-    "", "AL","AK","AZ","AR","CA","CO","CT","DE","DC","FL","GA","HI",
-    "ID","IL","IN","IA","KS","KY","LA","ME","MD","MA","MI","MN","MS","MO",
-    "MT","NE","NV","NH","NJ","NM","NY","NC","ND","OH","OK","OR","PA",
-    "RI","SC","SD","TN","TX","UT","VT","VA","WA","WV","WI","WY"
-]
 
 def _html(s: str) -> str:
     return (s or "").replace("&","&amp;").replace("<","&lt;").replace(">","&gt;").replace('"',"&quot;")
@@ -46,7 +42,7 @@ def render_fields(form) -> str:
     max_rows = str(f.get("max_rows") or "5000")
 
     opts = ['<option value="">(Any)</option>']
-    for s in US_STATES:
+    for s in _filters.US_STATES:
         if not s:
             continue
         sel = " selected" if s == state_val else ""
@@ -79,26 +75,13 @@ def render_fields(form) -> str:
     </div>
     """
 
-def _toi(x) -> Optional[int]:
-    try:
-        return int(x)
-    except Exception:
-        return None
-
 def _parse(form):
     f = form or {}
     person = (f.get("person_name") or "").strip()
     fuzzy = f.get("fuzzy_match") not in ("false", False, None, "", 0)  # default True
     state = (f.get("state") or "").strip().upper() or None
-    min_year = _toi(f.get("min_year"))
-    max_year = _toi(f.get("max_year"))
-    if min_year and not max_year:
-        max_year = min_year
-    if max_year and not min_year:
-        min_year = max_year
-    if min_year and max_year and min_year > max_year:
-        min_year, max_year = max_year, min_year
-    max_rows = _toi(f.get("max_rows")) or 5000
+    min_year, max_year = _filters.years(f)
+    max_rows = _filters.integer(f.get("max_rows")) or 5000
     return person, fuzzy, state, min_year, max_year, max_rows
 
 def _exists(conn, table: str) -> bool:
@@ -397,6 +380,10 @@ def _query_table(conn, table: str, hit_col: str, label: str, detail_key: str,
     hit = _org_names.contractor_sql(conn, "t") if table == "vw_contractors" else f"t.{hit_col}"
     pred = _name_pred(hit, fuzzy)
     person_param = f"%{person}%" if fuzzy else person
+    indexed = (not fuzzy and table in ("grants_compat_v1", "vw_contractors")
+               and query_name_index.attach(conn))
+    if indexed:
+        pred += " AND " + query_name_index.candidate_filter(table, "t")
 
     returns_sql, returns_params, returns_filtered = _returns_source(
         state,
@@ -406,15 +393,16 @@ def _query_table(conn, table: str, hit_col: str, label: str, detail_key: str,
     )
     detail_expr = _detail_expr(conn, table, "t", detail_key, hit_col)
 
+    source = query_name_index.recipient_source() if indexed and table == "grants_compat_v1" else table
     if returns_filtered:
         from_sql = f"""
     FROM {returns_sql} r
-    JOIN {table} t
+    JOIN {source} t
       ON t.filing_id = r.filing_id
 """
     else:
         from_sql = f"""
-    FROM {table} t
+    FROM {source} t
     JOIN returns r
       ON r.filing_id = t.filing_id
 """
@@ -431,7 +419,7 @@ def _query_table(conn, table: str, hit_col: str, label: str, detail_key: str,
     WHERE {pred}
     LIMIT ?
     """
-    params = [label] + returns_params + [person_param, max_rows]
+    params = [label] + returns_params + [person_param] + ([person] if indexed else []) + [max_rows]
     return conn.execute(sql, params).fetchall()
 
 def _query_in_care_of(conn, person: str, fuzzy: bool, state: Optional[str],
