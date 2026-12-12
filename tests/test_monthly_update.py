@@ -42,6 +42,33 @@ def sealed(tmp_path, monkeypatch):
     return source, manifest
 
 
+def test_worker_uses_configured_filing_sources_in_isolation(tmp_path, monkeypatch):
+    ledger = tmp_path / "ledger"
+    ledger.touch()
+    config = tmp_path / "settings.json"
+    bundle.write(config, dict(
+        state_dir=str(tmp_path), min_free_gib=100, workers=1, ai_enabled=False,
+        ai_min_total_amount=0, xml_roots=[str(tmp_path / "originals")],
+        inventory_db=str(tmp_path / "inventory.db"), acquisition_root=str(tmp_path / "acquired"),
+        bmf_cache=str(tmp_path), irs_ledger=str(ledger),
+    ))
+    (tmp_path / "acquired").mkdir()
+    monkeypatch.setenv("IRS_XML_INVENTORY_PATH", "unrelated.db")
+    monkeypatch.setenv("IRS_XML_ACQUISITION_ROOT", "unrelated")
+    monkeypatch.setattr(monthly.sys, "argv", ["monthly_update.py", "--config", str(config)])
+    monkeypatch.setattr(monthly.Reserve, "check", lambda *_: None)
+
+    def launch(command, *, env, **kwargs):
+        assert "--worker" in command and env["PYTHON_DOTENV_DISABLED"] == "1"
+        assert env["IRS_XML_ROOT"] == str(tmp_path / "originals")
+        assert env["IRS_XML_INVENTORY_PATH"] == str(tmp_path / "inventory.db")
+        assert env["IRS_XML_ACQUISITION_ROOT"] == str(tmp_path / "acquired")
+        return SimpleNamespace(returncode=0, poll=lambda: 0)
+
+    monkeypatch.setattr(monthly.subprocess, "Popen", launch)
+    assert monthly.main() == 0
+
+
 def test_once_per_month_current_release_needs_no_database_copy(tmp_path, monkeypatch):
     path, parent = sealed(tmp_path, monkeypatch)
     conf = {"state_dir": str(tmp_path / "state"), "initial_manifest": str(path), "ai_enabled": False}

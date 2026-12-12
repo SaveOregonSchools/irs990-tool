@@ -577,6 +577,9 @@ def main():
         TMP=str(scratch),
         SQLITE_TMPDIR=str(scratch),
         IRS_XML_ROOT=cfg["xml_roots"][0],
+        # The frozen runtime has no app .env or adjacent XML inventory.
+        IRS_XML_INVENTORY_PATH=cfg["inventory_db"],
+        IRS_XML_ACQUISITION_ROOT=cfg["acquisition_root"],
     )
     env.pop("SSLKEYLOGFILE", None)
     reserve = Reserve(root, cfg["min_free_gib"])
