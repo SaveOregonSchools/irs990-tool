@@ -97,6 +97,24 @@ def test_verified_component_needs_same_period_people_and_money(pair, change, exp
         assert db.execute("SELECT irs_name_source FROM v_accepted_irs_matches").fetchone() == ("NAME_PART",)
 
 
+def test_manual_accept_preserves_filing_evidence_and_conflict(pair, tmp_path):
+    db, irs = pair
+    edit(irs, "UPDATE irs990_root SET organization501c3_ind='X'")
+    decisions = tmp_path / "decisions.csv"
+    decisions.write_text("f_num,ein,action,note\n1,012345678,accept,Reviewed identity\n")
+    olms.build_irs_matches(db, irs, decisions, match_counterparties=False)
+    assert db.execute("""SELECT candidate_ein,match_status,reason,comparable_periods,
+                         corroborated_periods,evidence_report_id,evidence_filing_id,
+                         shared_names,equal_amounts FROM v_accepted_irs_matches""").fetchall() == [
+        ("012345678", "MATCHED_MANUAL", "Reviewed identity", 1, 1, 7, "f", 2, "assets=35000")]
+    assert db.execute("""SELECT 1 FROM irs_matches WHERE match_status='CANDIDATE_REVIEW'
+                         AND reason LIKE '%501(c)(3)%'""").fetchone()
+    decisions.write_text("f_num,ein,action,note\n1,111111111,accept,Different EIN\n")
+    olms.build_irs_matches(db, irs, decisions, match_counterparties=False)
+    assert db.execute("""SELECT candidate_ein,corroborated_periods,evidence_filing_id
+                         FROM v_accepted_irs_matches""").fetchall() == [("111111111", None, None)]
+
+
 def test_care_of_recovery_and_manual_hold(pair, tmp_path):
     db, irs = pair
     edit(irs, """UPDATE returns SET org_name='Faculty Council C/O Office',dba_name=NULL;

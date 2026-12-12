@@ -1903,9 +1903,11 @@ def _score_irs_candidates(conn, org_rows, overrides_path, match_counterparties, 
             continue
         candidate = conn.execute(
             """SELECT irs_name,irs_city,irs_state,irs_zip,irs_name_source AS source_kind,
-                      irs_filing_id AS filing_id,irs_legal_name AS legal_name
+                      irs_filing_id AS filing_id,irs_legal_name AS legal_name,
+                      comparable_periods,corroborated_periods,evidence_report_id,
+                      evidence_filing_id,shared_names,equal_amounts
                FROM irs_matches WHERE f_num=? AND candidate_ein=?
-               ORDER BY confidence DESC,match_id LIMIT 1""", (f_num, ein)
+               ORDER BY corroborated_periods DESC,confidence DESC,match_id LIMIT 1""", (f_num, ein)
         ).fetchone()
         conn.execute(
             """
@@ -1913,8 +1915,9 @@ def _score_irs_candidates(conn, org_rows, overrides_path, match_counterparties, 
               f_num,candidate_ein,olms_name,irs_name,olms_city,olms_state,olms_zip,
               irs_city,irs_state,irs_zip,name_score,address_score,match_method,confidence,
               match_status,match_version,reason,manual_override_status,
-              irs_name_source,irs_filing_id,irs_legal_name
-            ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                irs_name_source,irs_filing_id,irs_legal_name,comparable_periods,corroborated_periods,
+                evidence_report_id,evidence_filing_id,shared_names,equal_amounts
+            ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
             """,
             (
                 f_num, ein, org["display_name"], candidate["irs_name"] if candidate else None,
@@ -1928,6 +1931,9 @@ def _score_irs_candidates(conn, org_rows, overrides_path, match_counterparties, 
                 candidate["source_kind"] if candidate else None,
                 candidate["filing_id"] if candidate else None,
                 candidate["legal_name"] if candidate else None,
+                *(candidate[k] if candidate else None for k in (
+                    "comparable_periods", "corroborated_periods", "evidence_report_id",
+                    "evidence_filing_id", "shared_names", "equal_amounts")),
             ),
         )
 
