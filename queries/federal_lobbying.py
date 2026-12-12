@@ -17,6 +17,7 @@ from typing import Dict, Iterable, List, Mapping, Sequence, Tuple
 
 from flask import has_request_context, url_for
 
+from queries._org_names import NameLookup
 from common import connect_ro, normalize_eins
 from queries._links import query_url
 
@@ -199,29 +200,22 @@ def _names_equivalent(left: object, right: object) -> bool:
 
 
 def _resolve_name_candidates(ein: str) -> List[str]:
-    """Return current-to-old IRS name combinations and individual fields."""
+    """Search filed legal names and explicit aliases, newest filing first."""
     conn = connect_ro()
     try:
-        rows = conn.execute(
-            """
-            SELECT r.org_name, r.dba_name
-            FROM canonical_by_ein_year c
-            JOIN returns r ON r.filing_id = c.filing_id
-            WHERE c.ein = ?
-            ORDER BY c.tax_year DESC, c.filing_id DESC
-            """,
-            (ein,),
-        ).fetchall()
+        lookup = NameLookup(conn)
+        rows = lookup.select(
+            "canonical_by_ein_year c JOIN returns r ON r.filing_id=c.filing_id AND r.ein=c.ein",
+            "WHERE c.ein=? ORDER BY c.tax_year DESC, c.filing_id DESC", (ein,), "c.tax_year",
+        )
+        identities = [name for name, _ in lookup.resolve(rows)]
     finally:
         conn.close()
 
     candidates: List[str] = []
     seen = set()
-    for org_name, dba_name in rows:
-        org_name = str(org_name or "").strip()
-        dba_name = str(dba_name or "").strip()
-        combined = " ".join(value for value in (org_name, dba_name) if value)
-        for value in (combined, org_name, dba_name):
+    for identity in identities:
+        for value in (identity.legal, identity.dba):
             name = str(value or "").strip()
             key = _name_key(name)
             if name and key and key not in seen:

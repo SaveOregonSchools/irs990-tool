@@ -352,7 +352,8 @@ def stage(cfg, parent, todo, directory, observation_path):
         step(
             "olms-update",
             lambda: reference.stage_olms(
-                paths["main"], prior["olms"], inputs, paths["olms"], refresh=bool(raw_years)
+                paths["main"], prior["olms"], inputs, paths["olms"], refresh=bool(raw_years),
+                grant_work_path=paths["grants"]
             ),
         )
     reserve.check()
@@ -576,6 +577,9 @@ def main():
         TMP=str(scratch),
         SQLITE_TMPDIR=str(scratch),
         IRS_XML_ROOT=cfg["xml_roots"][0],
+        # The frozen runtime has no app .env or adjacent XML inventory.
+        IRS_XML_INVENTORY_PATH=cfg["inventory_db"],
+        IRS_XML_ACQUISITION_ROOT=cfg["acquisition_root"],
     )
     env.pop("SSLKEYLOGFILE", None)
     reserve = Reserve(root, cfg["min_free_gib"])

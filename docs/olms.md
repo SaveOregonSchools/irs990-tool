@@ -223,33 +223,77 @@ predict whether LM-2, LM-3, or LM-4 would have been required. It is labeled
 
 ## OLMS-to-IRS matching
 
-OLMS annual bulk files do not provide EINs. Matching is deterministic and
-explainable:
+OLMS annual bulk files do not provide EINs. Matcher version 3 streams the
+IRS returns once for candidate names, then uses indexed lookups for
+individual EINs, filing IDs and OLMS reports. It preserves the full filed
+name and any verified DBA. Legacy name lines can lead to another filing
+of the same EIN. For those candidates, the builder checks direct DBA
+elements in the form body through the XML inventory, excluding schedule
+recipients. It does not open the entire XML archive to find otherwise
+unconnected aliases. Missing or quarantined XML cannot establish a DBA.
 
-- exact normalized OLMS name plus ZIP5 and a unique EIN is very high confidence;
-- exact normalized name plus city/state and a unique EIN is high confidence;
-- exact name plus state or ambiguous strong candidates remain review rows;
-- fuzzy name alone is never auto-accepted.
+The builder compares the union, unit and affiliation, including names
+with a positive local number for an LU designation. It never constructs
+a local from a district or council number. An eligible EIN must be unique
+at a matching ZIP5 or city and state. A fragment of a verified name,
+including a name preceding a care-of line, or a shared parent name
+requires independent corroboration before it can identify a unit.
 
-Local numbers are retained during normalization. Affiliation alone is never an
-organization name. Because the main IRS `returns` table may be very large and
-lacks a name index, the builder makes one streaming read-only pass and retains
-only identities whose normalized names occur in OLMS targets. It persists the
-small candidate/audit layer, not a copy of IRS returns.
+For each candidate with location support, the builder checks the latest
+OLMS report against the canonical IRS return for that EIN and tax year.
+Both start and end dates must agree. Two distinct people must share
+normalized first and last names across the IRS officer list and OLMS
+officer or employee records. At least one positive amount must also agree
+exactly in that period. Comparisons cover assets, liabilities, receipts
+against revenue, disbursements against expenses and net assets. Multiple
+amounts in one period count once. Shared staff, incomplete rosters and
+accounting differences limit these comparisons.
 
-Results live in `irs_matches`; `v_accepted_irs_matches` exposes one accepted EIN
-per `F_NUM`. Multiple F_NUMs may legitimately map to the same EIN. Durable
-`accept`, `reject`, and `unmatch` actions live in
-`config/olms_irs_match_overrides.csv` and override automation.
+When a unit field contains just a suffix such as Association, the builder
+requires the same ZIP, at least two shared words of four or more characters
+in the rest of both names and at least two corroborated periods. A more
+specific filed local at that location can displace an uncorroborated
+shorter label. Competing specific EINs still require review.
+
+Conflicting local numbers, geographic labels and possible employers stay
+in review. A 501(c)(3) indicator on another filing or in the paired IRS
+master file can identify a possible employer even when the matching
+return is a 990-T. Builds using the configured main database use the
+configured grant workspace if available. For a different IRS release,
+pass its corresponding `--grant-work-db`. Monthly builds pass the staged
+pair. If several units would share an EIN, only a uniquely corroborated
+unit can retain that automatic link.
+
+Filter OLMS / IRS Match Audit by OLMS file number or candidate EIN to
+inspect a decision. The audit and its CSV show the candidate label, source,
+legal name, filing ID, version, comparable and corroborated period counts,
+and one example with report IDs, shared name count and equal amounts.
+The example and the name can come from different filings. Older databases
+show blanks for unavailable evidence. Compare changes by filing number and
+counterparty ID before selecting a rebuilt crosswalk. Opening the query
+console leaves existing links unchanged.
+
+The table `irs_matches` stores decisions and `v_accepted_irs_matches` exposes
+one accepted EIN per `F_NUM`. Multiple F_NUMs may legitimately map to the same
+EIN. Durable `accept`, `reject` and `unmatch` actions in
+`config/olms_irs_match_overrides.csv` take precedence over automation.
 
 ## Counterparties and payments
 
 Only `PAYER_PAYEE_TYPE=1002` payees feed paid-out research. Counterparty IDs are
 deterministic hashes of exact normalized name plus ZIP5, exact normalized name
 plus city/state, or a clearly marked weaker name-only signature. Original
-aliases remain in `counterparty_aliases`. Exact name plus strong location can
-optionally connect a counterparty to a unique IRS EIN; unmatched vendors,
-individuals, and organizations are normal.
+aliases remain in `counterparty_aliases`. An exact legal name plus ZIP5 or
+city and state can connect a counterparty to a unique EIN. DBA-only matches
+require both ZIP5 and city and state. If a legal name differs only by a
+final Inc, Incorporated, Corp, Corporation, LLC or Ltd, the builder also
+requires a matching normalized street including any suite, state and
+ZIP5 on a filed payer or payee record. It records the IRS filing ID and
+OLMS report ID in `irs_suffix_evidence`. Names containing additional
+words such as Foundation or Fund remain distinct. A competing EIN with
+location evidence blocks selection. The employer check does not apply to
+payment recipients. A refresh removes unsupported automatic links while
+preserving manual assignments.
 
 The accounting separation is enforced in views:
 

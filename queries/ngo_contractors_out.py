@@ -11,7 +11,9 @@
 #   services_desc, compensation_amt, address1, address2, city, region, postal_code, country, is_us_address
 
 from typing import List, Tuple, Iterable, Optional
-from common import connect_ro, normalize_eins
+from queries import _org_names
+from queries import _filters
+from common import connect_ro, preview_limit, select_rows
 
 META = {
     "key": "ngo_contractors_out",
@@ -36,11 +38,6 @@ HEADERS = [
 ]
 META["headers"] = HEADERS
 
-US_STATES = [
-    "", "AL","AK","AZ","AR","CA","CO","CT","DE","DC","FL","GA","HI","ID","IL","IN","IA",
-    "KS","KY","LA","ME","MD","MA","MI","MN","MS","MO","MT","NE","NV","NH","NJ","NM","NY",
-    "NC","ND","OH","OK","OR","PA","RI","SC","SD","TN","TX","UT","VT","VA","WA","WV","WI","WY"
-]
 
 def _val_js(val: str) -> str:
     return repr(val)
@@ -54,7 +51,7 @@ def render_fields(form) -> str:
     max_year = str(f.get("max_year") or "")
 
     opts = ["<option value=\"\">(All states)</option>"]
-    for s in US_STATES:
+    for s in _filters.US_STATES:
         if not s:
             continue
         sel = " selected" if s == state_val else ""
@@ -139,7 +136,7 @@ SELECT
   c.period_end  AS period_end,
   c.filing_id   AS filing_id,
 
-  vc.contractor_name       AS contractor_name,
+  {contractor}             AS contractor_name,
   vc.services_desc         AS services_desc,
   vc.compensation_amt      AS compensation_amt,
   vc.address1              AS address1,
@@ -155,76 +152,22 @@ JOIN returns rf
   ON rf.filing_id = c.filing_id
 JOIN vw_contractors vc
   ON vc.filing_id = c.filing_id
-ORDER BY rf.ein, c.tax_year DESC, vc.compensation_amt DESC, vc.contractor_name
+ORDER BY rf.ein, c.tax_year DESC, vc.compensation_amt DESC, contractor_name
 """
 
-def _parse_eins(form) -> List[str]:
-    text = (form or {}).get("ein_list", "")
-    return normalize_eins(text)
-
-def _parse_filters(form) -> Tuple[bool, Optional[str], Optional[int], Optional[int]]:
-    f = form or {}
-    return_all = f.get("return_all") in (True, "true", "on", "1")
-    state = (f.get("state") or "").strip().upper()
-    if state and state not in US_STATES:
-        state = None
-
-    def _to_int(x):
-        try:
-            return int(x)
-        except Exception:
-            return None
-
-    min_year = _to_int(f.get("min_year"))
-    max_year = _to_int(f.get("max_year"))
-
-    # If only one provided, use that single year
-    if min_year and not max_year:
-        max_year = min_year
-    elif max_year and not min_year:
-        min_year = max_year
-
-    # Swap if reversed
-    if min_year and max_year and min_year > max_year:
-        min_year, max_year = max_year, min_year
-
-    return return_all, (state if state else None), min_year, max_year
-
-def _build_where_for_candidates(return_all: bool, eins: List[str], state: Optional[str], min_year: Optional[int], max_year: Optional[int]):
-    clauses = []
-    params: List = []
-
-    if not return_all:
-        if not eins:
-            return "WHERE 1=0", []
-        placeholders = ",".join("?" for _ in eins)
-        clauses.append(f"c.ein IN ({placeholders})")
-        params.extend(eins)
-
-    if state:
-        clauses.append("r.state = ?")
-        params.append(state)
-
-    if (min_year is not None) and (max_year is not None):
-        clauses.append("c.tax_year BETWEEN ? AND ?")
-        params.extend([min_year, max_year])
-
-    where_sql = "WHERE " + " AND ".join(clauses) if clauses else ""
-    return where_sql, params
-
-def _query(return_all: bool, eins: List[str], state: Optional[str], min_year: Optional[int], max_year: Optional[int]) -> List[Tuple]:
+def _query(return_all: bool, eins: List[str], state: Optional[str], min_year: Optional[int], max_year: Optional[int], *, limit=None) -> List[Tuple]:
     conn = connect_ro()
     rows: List[Tuple] = []
 
     def _run_one(ein_subset: Optional[List[str]]):
-        where_clause, params = _build_where_for_candidates(
+        where_clause, params = _filters.filing_where(
             return_all if ein_subset is None else False,
             [] if ein_subset is None else ein_subset,
             state, min_year, max_year,
         )
-        sql = _SQL_BASE.format(where_clause=("\n" + where_clause if where_clause else ""))
-        cur = conn.execute(sql, params)
-        return cur.fetchall()
+        sql = _SQL_BASE.format(where_clause=("\n" + where_clause if where_clause else ""),
+                               contractor=_org_names.contractor_sql(conn, "vc"))
+        return select_rows(conn, sql, params, limit, offset=len(rows))
 
     if not return_all:
         CHUNK = 300
@@ -233,14 +176,14 @@ def _query(return_all: bool, eins: List[str], state: Optional[str], min_year: Op
     else:
         rows = _run_one(None)
 
-    return rows
+    return _org_names.project_rows(conn, HEADERS, rows, prefix="filer_")
 
 def run(form) -> Tuple[List[str], List[Tuple]]:
-    return_all, state, min_year, max_year = _parse_filters(form)
-    eins = [] if return_all else _parse_eins(form)
-    return HEADERS, _query(return_all, eins, state, min_year, max_year)
+    return_all, state, min_year, max_year = _filters.basic(form)
+    eins = [] if return_all else _filters.eins(form)
+    return HEADERS, _query(return_all, eins, state, min_year, max_year, limit=preview_limit(form))
 
 def export_rows(form) -> Iterable[Tuple]:
-    return_all, state, min_year, max_year = _parse_filters(form)
-    eins = [] if return_all else _parse_eins(form)
+    return_all, state, min_year, max_year = _filters.basic(form)
+    eins = [] if return_all else _filters.eins(form)
     return _query(return_all, eins, state, min_year, max_year)

@@ -3,7 +3,9 @@
 # optionally within a tax-year range. Excludes "Unrelated Taxable Partnership" by default.
 
 from typing import List, Tuple, Iterable, Optional
-from common import connect_ro, normalize_eins
+from queries import _filters
+from common import connect_ro
+from queries._org_names import business_name_sql
 
 META = {
     "key": "ngo_related_orgs_sched_r",
@@ -29,11 +31,6 @@ HEADERS = [
 ]
 META["headers"] = HEADERS
 
-US_STATES = [
-    "", "AL","AK","AZ","AR","CA","CO","CT","DE","DC","FL","GA","HI","ID","IL","IN","IA",
-    "KS","KY","LA","ME","MD","MA","MI","MN","MS","MO","MT","NE","NV","NH","NJ","NM","NY",
-    "NC","ND","OH","OK","OR","PA","RI","SC","SD","TN","TX","UT","VT","VA","WA","WV","WI","WY"
-]
 
 def _val_js(val: str) -> str:
     return repr(val)
@@ -47,7 +44,7 @@ def render_fields(form) -> str:
     include_unrelated = f.get("include_unrelated") in (True, "true", "on", "1")
 
     state_options = ['<option value="">(All filers’ states)</option>']
-    for s in US_STATES:
+    for s in _filters.US_STATES:
         if not s:
             continue
         sel = " selected" if s == state_val else ""
@@ -263,9 +260,7 @@ SELECT
   sr.filing_id                   AS filing_id,
   sr.relationship_category       AS relationship_category,
   sr.related_ein                 AS related_ein,
-  TRIM(COALESCE(sr.related_name_line1,'')) ||
-    CASE WHEN TRIM(COALESCE(sr.related_name_line2,''))<>'' THEN ' '||TRIM(sr.related_name_line2) ELSE '' END
-    AS related_name,
+  {related_name}                 AS related_name,
   sr.ownership_pct               AS ownership_pct,
   sr.controlled_organization_ind AS controlled_org_ind,
   sr.primary_activities_txt      AS primary_activities,
@@ -284,56 +279,14 @@ FROM sr
 ORDER BY sr.filer_ein, sr.filer_tax_year DESC, sr.relationship_category, related_name
 """
 
-def _parse_eins(form) -> List[str]:
-    text = (form or {}).get("ein_list", "")
-    return normalize_eins(text)
+def _parse_filters(form):
+    return _filters.state(form), *_filters.years(form), _filters.checked(form, "include_unrelated")
 
-def _parse_filters(form) -> Tuple[Optional[str], Optional[int], Optional[int], bool]:
-    f = form or {}
-    state = (f.get("state") or "").strip().upper()
-    if state and state not in US_STATES:
-        state = None
-    def _to_int(x):
-        try:
-            return int(x)
-        except Exception:
-            return None
-    min_year = _to_int(f.get("min_year"))
-    max_year = _to_int(f.get("max_year"))
-    if min_year and not max_year:
-        max_year = min_year
-    elif max_year and not min_year:
-        min_year = max_year
-    if min_year and max_year and min_year > max_year:
-        min_year, max_year = max_year, min_year
-    include_unrelated = f.get("include_unrelated") in (True, "true", "on", "1")
-    return (state if state else None), min_year, max_year, include_unrelated
 
-def _build_where_for_candidates(eins: List[str], state: Optional[str],
-                                min_year: Optional[int], max_year: Optional[int]):
-    # WHERE for canonical_by_ein_year + returns
-    clauses = []
-    params: List = []
+def _build_where_for_candidates(eins, state, min_year, max_year):
+    # Schedule R permits a state alone, but never a search by year alone.
+    return _filters.filing_where(bool(state and not eins), eins, state, min_year, max_year)
 
-    if eins:
-        placeholders = ",".join("?" for _ in eins)
-        clauses.append(f"c.ein IN ({placeholders})")
-        params.extend(eins)
-
-    if state:
-        clauses.append("r.state = ?")
-        params.append(state)
-
-    if (min_year is not None) and (max_year is not None):
-        clauses.append("c.tax_year BETWEEN ? AND ?")
-        params.extend([min_year, max_year])
-
-    # If neither EINs nor State were provided, return no results (avoid scanning everything)
-    if not eins and not state:
-        return "WHERE 1=0", []
-
-    where_sql = "WHERE " + " AND ".join(clauses) if clauses else ""
-    return where_sql, params
 
 def _query(eins: List[str], state: Optional[str],
            min_year: Optional[int], max_year: Optional[int],
@@ -350,7 +303,8 @@ def _query(eins: List[str], state: Optional[str],
         )
         sql = _SQL_BASE.format(
             where_clause=("\n" + where_clause if where_clause else ""),
-            sr_where_clause=sr_filter
+            sr_where_clause=sr_filter,
+            related_name=business_name_sql("sr.related_name_line1", "sr.related_name_line2"),
         )
         cur = conn.execute(sql, params)
         return cur.fetchall()
@@ -368,10 +322,10 @@ def _query(eins: List[str], state: Optional[str],
 
 def run(form) -> Tuple[List[str], List[Tuple]]:
     state, min_year, max_year, include_unrelated = _parse_filters(form)
-    eins = _parse_eins(form)
+    eins = _filters.eins(form)
     return HEADERS, _query(eins, state, min_year, max_year, include_unrelated)
 
 def export_rows(form) -> Iterable[Tuple]:
     state, min_year, max_year, include_unrelated = _parse_filters(form)
-    eins = _parse_eins(form)
+    eins = _filters.eins(form)
     return _query(eins, state, min_year, max_year, include_unrelated)

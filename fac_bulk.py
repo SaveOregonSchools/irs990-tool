@@ -1845,6 +1845,45 @@ def _rows_by_report(
     return grouped
 
 
+def _reports_for_ein(conn, clean_ein, max_reports):
+    """Use both EIN indexes, preferring a primary match and the latest submission."""
+    rows = conn.execute(
+        """
+        SELECT r.*,
+               CASE WHEN r.auditee_ein=? THEN 'primary_ein' ELSE 'additional_ein' END AS ein_match
+        FROM fac_reports r
+        WHERE r.report_id IN (
+            SELECT report_id FROM fac_reports WHERE auditee_ein=?
+            UNION
+            SELECT report_id FROM fac_additional_eins WHERE additional_ein=?
+        )
+        ORDER BY COALESCE(r.fy_end_date, printf('%04d', r.audit_year)) DESC,
+                 COALESCE(r.fac_accepted_date, r.submitted_date, '') DESC,
+                 COALESCE(r.resubmission_version, 0) DESC,
+                 r.report_id DESC
+        LIMIT ?
+        """,
+        (clean_ein, clean_ein, clean_ein, max(max_reports * 20, max_reports)),
+    )
+    selected: list[sqlite3.Row] = []
+    periods: set[tuple[Any, ...]] = set()
+    for row in rows:
+        if row["fy_start_date"] or row["fy_end_date"]:
+            period = (
+                row["auditee_ein"], row["auditee_uei"],
+                row["fy_start_date"], row["fy_end_date"],
+            )
+        else:
+            period = ("report", row["report_id"])
+        if period in periods:
+            continue
+        periods.add(period)
+        selected.append(row)
+        if len(selected) >= max_reports:
+            break
+    return selected
+
+
 def lookup_fac_by_ein(
     ein: str,
     path: Path | str = DEFAULT_FAC_DB_PATH,
@@ -1869,41 +1908,7 @@ def lookup_fac_by_ein(
 
     try:
         metadata = dict(conn.execute("SELECT key, value FROM fac_metadata"))
-        rows = conn.execute(
-            """
-            SELECT r.*,
-                   CASE WHEN r.auditee_ein=? THEN 'primary_ein' ELSE 'additional_ein' END AS ein_match
-            FROM fac_reports r
-            WHERE r.auditee_ein=?
-               OR EXISTS (
-                    SELECT 1 FROM fac_additional_eins ae
-                    WHERE ae.report_id=r.report_id AND ae.additional_ein=?
-               )
-            ORDER BY COALESCE(r.fy_end_date, printf('%04d', r.audit_year)) DESC,
-                     COALESCE(r.fac_accepted_date, r.submitted_date, '') DESC,
-                     COALESCE(r.resubmission_version, 0) DESC,
-                     r.report_id DESC
-            LIMIT ?
-            """,
-            (clean_ein, clean_ein, clean_ein, max(max_reports * 20, max_reports)),
-        ).fetchall()
-        selected: list[sqlite3.Row] = []
-        periods: set[tuple[Any, ...]] = set()
-        for row in rows:
-            if row["fy_start_date"] or row["fy_end_date"]:
-                period = (
-                    row["auditee_ein"], row["auditee_uei"],
-                    row["fy_start_date"], row["fy_end_date"],
-                )
-            else:
-                period = ("report", row["report_id"])
-            if period in periods:
-                continue
-            periods.add(period)
-            selected.append(row)
-            if len(selected) >= max_reports:
-                break
-
+        selected = _reports_for_ein(conn, clean_ein, max_reports)
         report_ids = [row["report_id"] for row in selected]
         awards = _rows_by_report(conn, "fac_awards", report_ids, limit_per_report=max_awards)
         findings = _rows_by_report(conn, "fac_findings", report_ids, limit_per_report=max_findings)

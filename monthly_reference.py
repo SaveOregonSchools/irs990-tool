@@ -409,18 +409,19 @@ def olms_years(rows, parent, dest, opener):
     return inputs, receipts, changed_years
 
 
-def stage_olms(main, prior_db, inputs, target, *, refresh):
+def stage_olms(main, prior_db, inputs, target, *, refresh, grant_work_path=None):
     options = {
         k: Path(inputs[k]) for k in ("scope_overrides", "irs_match_overrides", "payer_address_reviews")
     }
     if refresh:
-        summary = olms.build_database(Path(inputs["olms_inputs"]), target, irs_db_path=main, **options)
+        summary = olms.build_database(Path(inputs["olms_inputs"]), target, irs_db_path=main,
+                                      grant_work_path=grant_work_path, **options)
     else:
         # Only IRS identities changed. The raw DOL input tables and review decisions already exist.
         private = target.with_suffix(".crosswalk")
         olms._copy_database(Path(prior_db), private)
         with closing(sqlite3.connect(private)) as db:
-            olms.build_irs_matches(db, main, options["irs_match_overrides"])
+            olms.build_irs_matches(db, main, options["irs_match_overrides"], grant_work_path=grant_work_path)
             date = db.execute("SELECT value FROM olms_meta WHERE key='data_as_of'").fetchone()[0]
             olms.build_stats_cache(db, date)
             db.commit()

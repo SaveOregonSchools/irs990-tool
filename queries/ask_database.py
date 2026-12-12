@@ -18,10 +18,12 @@
 # - Includes query-complexity selector plus automatic repair for truncated or incomplete SQL.
 
 from typing import Iterable, Tuple, List
+from contextlib import closing
 from pathlib import Path
 import os
 import json
 import re
+import sqlite3
 import urllib.request
 import urllib.error
 
@@ -74,6 +76,7 @@ _LAST_ROWS = None
 
 APPROVED_TABLES = {
     "returns",
+    "filer_names",
     "canonical_by_ein_year",
     "core_hot",
     "grants_compat_v1",
@@ -89,6 +92,10 @@ APPROVED_TABLES = {
 # r.revenue, r.name, c.year, g.amount, etc. The validator checks qualified
 # references such as r.org_name or h.total_revenue.
 APPROVED_COLUMNS = {
+    "filer_names": {
+        "filing_id", "ein", "first_line", "org_name", "dba_name", "return_type", "tax_year",
+        "period_end", "city", "state", "zip", "website",
+    },
     "returns": {
         "filing_id", "ein", "org_name", "dba_name", "return_type", "tax_year",
         "period_end", "city", "state", "zip", "website",
@@ -371,7 +378,7 @@ def _question_hints(question: str) -> str:
 
     if any(w in q for w in ("growth", "grew", "increase", "decrease", "change", "from", "between")):
         hints.append("""
-For multi-year comparisons, do not invent growth columns. Build one CTE per year from canonical_by_ein_year + returns + core_hot, then join the CTEs on EIN. For revenue growth, use h.total_revenue. For expense growth, use h.total_expenses. For grant growth, use h.grants_paid or h.government_grants depending on the question.
+For multi-year comparisons, do not invent growth columns. Build one CTE per year from canonical_by_ein_year + filer_names + core_hot, then join the CTEs on EIN. For revenue growth, use h.total_revenue. For expense growth, use h.total_expenses. For grant growth, use h.grants_paid or h.government_grants depending on the question.
 """.strip())
 
     if any(w in q for w in ("percentage", "percent", "%", "pct")):
@@ -771,11 +778,19 @@ def _validate_sql(sql: str) -> Tuple[bool, str]:
 
 
 def _run_sql_preview(sql: str) -> Tuple[List[str], List[Tuple]]:
-    conn = connect_ro()
-    cur = conn.execute(sql)
-    headers = [d[0] for d in cur.description] if cur.description else []
-    rows = cur.fetchall()
-    return headers, rows
+    names = any(table == "filer_names" for table, _ in _extract_table_refs(sql))
+    with closing(connect_ro(with_filer_names=True) if names else connect_ro()) as conn:
+        try:
+            cur = conn.execute(sql)
+            headers = [d[0] for d in cur.description] if cur.description else []
+            return headers, cur.fetchall()
+        except sqlite3.OperationalError as exc:
+            if names and "user-defined function raised exception" in str(exc):
+                raise ValueError(
+                    "Narrow filer_names by EIN, first_line prefix, or a smaller set of filing IDs. "
+                    "One query can check up to 500 legacy XML headers."
+                ) from exc
+            raise
 
 
 def _generate_only(question: str, model: str, complexity: str = "standard") -> Tuple[List[str], List[Tuple]]:

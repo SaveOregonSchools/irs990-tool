@@ -80,13 +80,18 @@ def _payment_views(db):
         FROM temp.grants""")
     db.execute("""CREATE TEMP VIEW grant_recipient_resolved AS
         SELECT * FROM temp.grant_recipient_resolved_plus_ai_v1""")
-    db.execute("""CREATE TEMP VIEW grants_compat_v1 AS
-        SELECT filing_id,final_resolved_ein recipient_ein,
+    # Preserve the nine-column public view. Exact-name searches can also
+    # address individual reviewed payments in very large grant filings.
+    db.execute("""CREATE TEMP VIEW grant_search_rows AS
+        SELECT grant_id,filing_id,final_resolved_ein recipient_ein,
             coalesce(nullif(final_resolved_org_name,''),effective_recipient_name) recipient_name,
             recipient_city city,recipient_state state,
             coalesce(nullif(trim(foreign_country_cd),''), CASE WHEN trim(recipient_state)<>'' THEN 'US' END) country,
             cash_amount,noncash_amount,purpose
         FROM temp.grant_recipient_resolved_plus_ai_v1""")
+    db.execute("""CREATE TEMP VIEW grants_compat_v1 AS
+        SELECT filing_id,recipient_ein,recipient_name,city,state,country,cash_amount,noncash_amount,purpose
+        FROM temp.grant_search_rows""")
 
 
 def _stats(db):

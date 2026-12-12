@@ -7,6 +7,7 @@ from contextlib import closing
 
 import pytest
 
+from queries import _filing_sources as sources
 from queries import fraud_risk_dashboard as dashboard
 from queries import nonprofit_deep_dive as deep
 
@@ -62,8 +63,9 @@ def acquired(tmp_path, monkeypatch):
         db.execute("INSERT INTO canonical_by_ein_year VALUES (?,2025,?)", (ein, fid))
         db.commit()
     monkeypatch.setenv("IRS_XML_ACQUISITION_ROOT", str(tmp_path))
-    monkeypatch.setattr(deep, "SOURCE_INVENTORY_DB_PATH", inv)
+    monkeypatch.setattr(sources, "SOURCE_INVENTORY_DB_PATH", inv)
     monkeypatch.setattr(deep, "connect_ro", lambda: sqlite3.connect(main.as_uri() + "?mode=ro", uri=True))
+    monkeypatch.setattr(sources, "connect_ro", deep.connect_ro)
     return fid, ein, path, receipt
 
 
@@ -81,7 +83,7 @@ def test_monthly_source_requires_matching_evidence(acquired, problem, monkeypatc
     if problem == "xml":
         path.write_bytes(b"<Alterd/>")
     elif problem == "quarantine":
-        with closing(sqlite3.connect(deep.SOURCE_INVENTORY_DB_PATH)) as db:
+        with closing(sqlite3.connect(sources.SOURCE_INVENTORY_DB_PATH)) as db:
             db.execute(
                 "INSERT INTO source_files VALUES (?,?,?,?,?,?,?)",
                 (fid, fid.split("_")[0], path.name, str(path), None, None, "quarantined"),
