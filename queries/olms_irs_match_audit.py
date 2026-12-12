@@ -1,7 +1,9 @@
+from contextlib import closing
 from typing import Iterable, List, Tuple
 
+from queries import _olms_common
 from queries._olms_common import (
-    h, iter_query, preview_limit, query_rows, scope_clause, scope_select, where_sql,
+    h, preview_limit, scope_clause, scope_select, where_sql,
 )
 
 
@@ -10,11 +12,12 @@ META = {
     "name": "OLMS / IRS Match Audit",
     "description": "Review deterministic and manual OLMS F_NUM-to-IRS EIN matches and candidates.",
 }
+EVIDENCE = ("irs_name_source", "irs_legal_name", "irs_filing_id", "match_version")
 HEADERS = [
     "f_num", "olms_name", "olms_city", "olms_state", "olms_zip",
     "candidate_ein", "irs_name", "irs_city", "irs_state", "irs_zip",
     "method", "name_score", "address_score", "confidence", "status", "reason",
-    "manual_override_status", "affiliation", "education_scope",
+    "manual_override_status", "affiliation", "education_scope", *EVIDENCE,
 ]
 META["headers"] = HEADERS
 
@@ -36,11 +39,12 @@ def render_fields(form) -> str:
       <div><label><b>Affiliation:</b></label><br><input name="affiliation" value="{h(form.get('affiliation',''))}"></div>
       <div><label><b>State:</b></label><br><input maxlength="2" name="state" value="{h(form.get('state',''))}" style="width:65px"></div>
     </div>
-    <p class="note">Durable decisions belong in <code>config/olms_irs_match_overrides.csv</code>; this page is read-only.</p>
+    <p class="note">The candidate label is shown as matched. Older builds may lack filing evidence.
+    Save manual decisions in <code>config/olms_irs_match_overrides.csv</code>. This page is read-only.</p>
     """
 
 
-def _sql(form) -> Tuple[str, List[object]]:
+def _sql(form, columns=()) -> Tuple[str, List[object]]:
     form = form or {}
     clauses: List[str] = []
     params: List[object] = []
@@ -67,11 +71,12 @@ def _sql(form) -> Tuple[str, List[object]]:
     if state:
         clauses.append("UPPER(COALESCE(o.state,''))=?")
         params.append(state)
+    evidence = ", ".join("m." + col if col in columns else "NULL" for col in EVIDENCE)
     sql = f"""
       SELECT m.f_num,m.olms_name,m.olms_city,m.olms_state,m.olms_zip,
              m.candidate_ein,m.irs_name,m.irs_city,m.irs_state,m.irs_zip,
              m.match_method,m.name_score,m.address_score,m.confidence,m.match_status,
-             m.reason,m.manual_override_status,o.affiliation,o.education_scope
+             m.reason,m.manual_override_status,o.affiliation,o.education_scope,{evidence}
       FROM irs_matches m JOIN organizations o USING(f_num)
       {where_sql(clauses)}
       ORDER BY CASE m.match_status WHEN 'CANDIDATE_REVIEW' THEN 0 WHEN 'UNMATCHED' THEN 1 ELSE 2 END,
@@ -80,11 +85,19 @@ def _sql(form) -> Tuple[str, List[object]]:
     return sql, params
 
 
+def _rows(form, limit=None):
+    with closing(_olms_common.connect_olms_ro()) as conn:
+        columns = {row[1] for row in conn.execute("PRAGMA table_info(irs_matches)")}
+        sql, params = _sql(form, columns)
+        if limit is not None:
+            sql += " LIMIT ?"
+            params.append(limit)
+        yield from conn.execute(sql, params)
+
+
 def run(form):
-    sql, params = _sql(form)
-    return HEADERS, query_rows(sql, params, preview_limit(form))
+    return HEADERS, list(_rows(form, preview_limit(form)))
 
 
 def export_rows(form) -> Iterable[Tuple]:
-    sql, params = _sql(form)
-    return iter_query(sql, params)
+    return _rows(form)

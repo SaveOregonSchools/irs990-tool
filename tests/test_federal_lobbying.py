@@ -119,14 +119,16 @@ class FederalLobbyingTests(unittest.TestCase):
                   ein TEXT, tax_year INTEGER, filing_id TEXT
                 );
                 CREATE TABLE returns (
-                  filing_id TEXT, org_name TEXT, dba_name TEXT
+                  filing_id TEXT, ein TEXT, org_name TEXT, dba_name TEXT
                 );
                 INSERT INTO canonical_by_ein_year VALUES
                   ('111111111', 2024, 'F2'),
                   ('111111111', 2023, 'F1');
                 INSERT INTO returns VALUES
-                  ('F2', 'Example & Company, LLC', 'Example Learning'),
-                  ('F1', 'Example and Company', 'Former Example Name');
+                  ('F2', '111111111', 'Example & Company, LLC', 'Example Learning'),
+                  ('F1', '111111111', 'Example and Company', 'Former Example Name');
+                CREATE TABLE grant_filer_name_source AS
+                  SELECT filing_id, ein, org_name AS legal_name, dba_name FROM returns;
                 """
             )
             conn.close()
@@ -137,10 +139,8 @@ class FederalLobbyingTests(unittest.TestCase):
         self.assertEqual(
             names,
             [
-                "Example & Company, LLC Example Learning",
                 "Example & Company, LLC",
                 "Example Learning",
-                "Example and Company Former Example Name",
                 "Former Example Name",
             ],
         )

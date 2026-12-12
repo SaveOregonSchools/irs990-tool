@@ -19,6 +19,7 @@ import uuid
 from collections import defaultdict
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
+from functools import lru_cache
 from pathlib import Path
 from typing import Dict, Iterable, Iterator, List, Optional, Sequence, TextIO, Tuple
 
@@ -26,6 +27,7 @@ import olms_payer_reviews
 
 
 SCHEMA_VERSION = "1"
+IRS_MATCH_VERSION = "2"
 RULE_VERSION = "LMRDA_ANNUAL_90_DAY_V1"
 
 KNOWN_TABLE_MAP = {
@@ -1439,11 +1441,83 @@ def build_counterparties(conn: sqlite3.Connection) -> None:
     )
 
 
+# These stand-alone suffixes are not usable identities. Skipping them before
+# XML resolution also avoids opening every legacy "... ASSOCIATION INC" return.
+_BARE_SUFFIXES = frozenset({
+    "ASSOCIATION", "ASSOCIATION INC", "CORP", "CORPORATION", "FOUNDATION", "INC",
+    "INCORPORATED", "LLC", "LTD", "ORGANIZATION", "TRUST",
+})
+_STATE_LABELS = frozenset((
+    "ALABAMA|ALASKA|ARIZONA|ARKANSAS|CALIFORNIA|COLORADO|CONNECTICUT|DELAWARE|DISTRICT OF COLUMBIA|"
+    "FLORIDA|GEORGIA|HAWAII|IDAHO|ILLINOIS|INDIANA|IOWA|KANSAS|KENTUCKY|LOUISIANA|MAINE|MARYLAND|"
+    "MASSACHUSETTS|MICHIGAN|MINNESOTA|MISSISSIPPI|MISSOURI|MONTANA|NEBRASKA|NEVADA|NEW HAMPSHIRE|"
+    "NEW JERSEY|NEW MEXICO|NEW YORK|NORTH CAROLINA|NORTH DAKOTA|OHIO|OKLAHOMA|OREGON|PENNSYLVANIA|"
+    "PUERTO RICO|RHODE ISLAND|SOUTH CAROLINA|SOUTH DAKOTA|TENNESSEE|TEXAS|UTAH|VERMONT|VIRGINIA|"
+    "WASHINGTON|WEST VIRGINIA|WISCONSIN|WYOMING"
+).split("|"))
+
+
+def _local_number(row):
+    # Other numeric designations (councils, districts, etc.) are not local numbers.
+    if "designation_number" not in row.keys() or "designation" not in row.keys():
+        return None
+    number = str(row["designation_number"] or "")
+    if number.isdecimal() and int(number) > 0 and normalize_name(row["designation"]) in {"LU", f"{number} LU"}:
+        return str(int(number))
+    return None
+
+
 def _organization_name_variants(row: sqlite3.Row) -> List[str]:
     names = [row["display_name"], row["union_name"], row["unit_name"]]
     if row["union_name"] and row["unit_name"]:
         names.append(f"{row['union_name']} {row['unit_name']}")
-    return sorted({normalize_name(name) for name in names if normalize_name(name)})
+    variants = {normalize_name(name) for name in names}
+    parent = normalize_name(row["union_name"])
+    number = _local_number(row)
+    if number and parent and not re.search(r"\bLOCAL \d+\b", parent):
+        variants.add(f"{parent} LOCAL {number}")
+    return sorted(variants - {""})
+
+
+def _irs_candidates(irs, path, target_names):
+    """Stream one IRS release. Read legacy XML only for possible OLMS candidates."""
+    from queries._org_names import NameLookup
+
+    lookup = NameLookup(irs, source_path=path)
+    norm = lru_cache(maxsize=65536)(normalize_name)
+
+    def leads():
+        if lookup.available:
+            rows = lookup.select("returns r", "", (), "r.city,r.state,r.zip")
+        else:
+            # Very old extracts have no filing IDs to check against the inventory.
+            rows = irs.execute("SELECT NULL,ein,org_name,dba_name,NULL,NULL,city,state,zip FROM returns")
+        for row in rows:
+            fid, ein, first, second, legal, alias, city, state, postal = row
+            if not ein:
+                continue
+            if norm(legal or first) not in target_names and not (alias and norm(alias) in target_names):
+                if legal or not second:
+                    continue
+                # The legacy second field can be a continuation OR an alias.
+                # Use these possibilities to locate evidence, never to assign an EIN.
+                combined = f"{first or ''} {second}"
+                if (norm(second) not in target_names and norm(combined) not in target_names
+                        and "DBA" not in combined.upper() and "D/B/A" not in combined.upper()
+                        and "DOING BUSINESS AS" not in combined.upper()):
+                    continue
+            yield (*row, bool(second))
+
+    for name, city, state, postal, ambiguous in lookup.resolve(leads()):
+        kind = "UNVERIFIED_FIRST_LINE" if ambiguous and not name.verified else "ORG_NAME"
+        for source, label in ((kind, name.legal), ("DBA_NAME", name.dba)):
+            if not label or norm(label) not in target_names:
+                continue
+            yield (
+                norm(label), str(name.ein), normalize_text(label), normalize_text(city),
+                normalize_text(state).upper(), zip5(postal), source, name.filing_id,
+                name.legal if kind == "ORG_NAME" else None,
+            )
 
 
 def build_irs_matches(
@@ -1465,6 +1539,8 @@ def build_irs_matches(
           irs_state TEXT,
           irs_zip TEXT,
           source_kind TEXT NOT NULL,
+          filing_id TEXT,
+          legal_name TEXT,
           UNIQUE(name_norm,ein,irs_name,irs_city,irs_state,irs_zip,source_kind)
         );
         CREATE TABLE irs_matches (
@@ -1486,17 +1562,16 @@ def build_irs_matches(
           match_status TEXT NOT NULL,
           match_version TEXT NOT NULL,
           reason TEXT NOT NULL,
-          manual_override_status TEXT
+          manual_override_status TEXT,
+          irs_name_source TEXT,
+          irs_filing_id TEXT,
+          irs_legal_name TEXT
         );
         """
     )
     conn.row_factory = sqlite3.Row
     org_rows = conn.execute("SELECT * FROM organizations").fetchall()
-    union_targets: Dict[str, set] = defaultdict(set)
-    for row in org_rows:
-        for variant in _organization_name_variants(row):
-            union_targets[variant].add(int(row["f_num"]))
-    target_names = set(union_targets)
+    target_names = {name for row in org_rows for name in _organization_name_variants(row)}
     if match_counterparties:
         target_names.update(
             row[0]
@@ -1505,39 +1580,52 @@ def build_irs_matches(
             )
         )
 
+    target_names.difference_update(_BARE_SUFFIXES)
     if irs_db_path is not None and Path(irs_db_path).exists() and target_names:
         path = Path(irs_db_path).expanduser().resolve()
         irs = sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)
         try:
-            batch: List[Tuple[str, str, str, str, str, str, str]] = []
-            cursor = irs.execute("SELECT ein,org_name,dba_name,city,state,zip FROM returns")
-            for ein, org_name, dba_name, city, state, postal in cursor:
-                for source_kind, candidate_name in (("ORG_NAME", org_name), ("DBA_NAME", dba_name)):
-                    name_norm = normalize_name(candidate_name)
-                    if not name_norm or name_norm not in target_names or not ein:
-                        continue
-                    batch.append(
-                        (
-                            name_norm, str(ein), normalize_text(candidate_name),
-                            normalize_text(city), normalize_text(state).upper(), zip5(postal), source_kind,
-                        )
-                    )
-                if len(batch) >= 5000:
-                    conn.executemany(
-                        "INSERT OR IGNORE INTO irs_identity_candidates VALUES (?,?,?,?,?,?,?)",
-                        batch,
-                    )
-                    batch.clear()
-            if batch:
-                conn.executemany(
-                    "INSERT OR IGNORE INTO irs_identity_candidates VALUES (?,?,?,?,?,?,?)",
-                    batch,
-                )
+            irs.execute("PRAGMA query_only=ON")
+            irs.execute("PRAGMA cache_size=-131072")
+            conn.executemany(
+                """INSERT INTO irs_identity_candidates VALUES (?,?,?,?,?,?,?,?,?)
+                   ON CONFLICT DO UPDATE SET filing_id=excluded.filing_id,legal_name=excluded.legal_name
+                   WHERE excluded.filing_id > irs_identity_candidates.filing_id""",
+                _irs_candidates(irs, path, target_names),
+            )
+            _score_irs_candidates(conn, org_rows, overrides_path, match_counterparties, irs)
         finally:
             irs.close()
+    else:
+        _score_irs_candidates(conn, org_rows, overrides_path, match_counterparties, None)
+
+
+def _charity_check(irs):
+    """Check only strong union candidates, using the filing supplying the name."""
+    queries = []
+    if irs is not None:
+        facts = {c[1] for c in irs.execute("PRAGMA table_info(grant_filer_identity_evidence)")}
+        if {"filing_id", "ein", "subsection"} <= facts:
+            queries.append("SELECT 1 FROM grant_filer_identity_evidence WHERE filing_id=:fid AND ein=:ein AND subsection=3")
+        for table in ("irs990_root", "irs990_ez_root"):
+            if {"filing_id", "organization501c3_ind"} <= {c[1] for c in irs.execute(f"PRAGMA table_info({table})")}:
+                queries.append(f"""SELECT 1 FROM {table} WHERE filing_id=:fid
+                    AND UPPER(TRIM(organization501c3_ind)) IN ('1','TRUE','T','YES','Y','X')""")
+    sql = " UNION ALL ".join(queries)
+    @lru_cache(maxsize=4096)
+    def check(fid, ein):
+        if not fid or not queries:
+            return False
+        return irs.execute(sql, {"fid": fid, "ein": ein}).fetchone() is not None
+
+    return check
+
+
+def _score_irs_candidates(conn, org_rows, overrides_path, match_counterparties, irs):
+    """Keep weak evidence in the audit, separate from accepted EIN assignments."""
     conn.execute("CREATE INDEX idx_olms_irs_candidate_name ON irs_identity_candidates(name_norm)")
     conn.execute("CREATE INDEX idx_olms_irs_candidate_ein ON irs_identity_candidates(ein)")
-
+    charity = _charity_check(irs)
     rejected: Dict[int, set] = defaultdict(set)
     manual_rows = _read_csv_rows(overrides_path)
     for row in manual_rows:
@@ -1557,6 +1645,10 @@ def build_irs_matches(
         org_zip = zip5(org["zip"])
         org_city = normalize_name(org["city"])
         org_state = normalize_name(org["state"])
+        parent = normalize_name(org["union_name"])
+        number = _local_number(org)
+        numbered = "designation_number" in org.keys() and bool(org["designation_number"])
+        unit = normalize_name(org["unit_name"])
         for variant in variants:
             for candidate in conn.execute(
                 "SELECT * FROM irs_identity_candidates WHERE name_norm=?", (variant,)
@@ -1570,13 +1662,32 @@ def build_irs_matches(
                     score, method, confidence = 0.5, "EXACT_NAME_STATE_REVIEW", 0.80
                 else:
                     score, method, confidence = 0.0, "EXACT_NAME_LOCATION_MISMATCH", 0.55
+                hold = None
+                if (variant in (org_city, org_state) or variant in _STATE_LABELS
+                        or re.fullmatch(r"(LOCAL|CHAPTER|DISTRICT|COUNCIL) [0-9]+", variant)
+                        or (variant.endswith(" COUNTY") and len(variant.split()) <= 3)):
+                    hold = "A location or unit number alone cannot identify the organization."
+                elif number:
+                    numbers = re.findall(r"\bLOCAL 0*(\d+)\b", variant + " " + normalize_name(candidate["legal_name"]))
+                    if any(n != number for n in numbers):
+                        hold = "The filed local number conflicts with the OLMS local number."
+                    elif not numbers and variant == parent:
+                        hold = "The parent name and location do not distinguish this numbered local."
+                elif (numbered or re.search(r"\b(?:CHAPTER|LOCAL) \d+", unit)) and variant == parent and unit != parent:
+                    hold = "The parent name and location do not distinguish this unit."
+                if not hold and score >= 0.9 and charity(candidate["filing_id"], candidate["ein"]):
+                    hold = "The IRS filing indicates 501(c)(3). Check whether this is the employer or the labor organization."
                 key = (candidate["ein"], candidate["irs_name"])
-                order = (-score, candidate["irs_state"], candidate["irs_city"],
-                         candidate["irs_zip"], candidate["source_kind"], variant)
+                order = (hold is not None, candidate["source_kind"] == "UNVERIFIED_FIRST_LINE",
+                         -score, candidate["irs_state"], candidate["irs_city"], candidate["irs_zip"],
+                         candidate["source_kind"], variant)
                 if key not in best or order < best[key][0]:
-                    best[key] = (order, (candidate, score, method, confidence))
+                    best[key] = (order, (candidate, score, method, confidence, hold))
         scored = [best[key][1] for key in sorted(best)]
-        strong_eins = {item[0]["ein"] for item in scored if item[1] >= 0.9 and item[0]["ein"] not in rejected[f_num]}
+        # A competing unverified fragment at the same location still blocks
+        # automatic assignment. A parent-only hit cannot displace a named local.
+        strong_eins = {c["ein"] for c, score, _, _, hold in scored
+                       if score >= 0.9 and not hold and c["ein"] not in rejected[f_num]}
         accepted_ein = next(iter(strong_eins)) if len(strong_eins) == 1 else None
         if not scored:
             conn.execute(
@@ -1588,16 +1699,21 @@ def build_irs_matches(
                 """,
                 (
                     f_num, org["display_name"], org["city"], org["state"], org["zip"],
-                    0.0, 0.0, "NO_EXACT_NAME_CANDIDATE", 0.0, "UNMATCHED", SCHEMA_VERSION,
+                    0.0, 0.0, "NO_EXACT_NAME_CANDIDATE", 0.0, "UNMATCHED", IRS_MATCH_VERSION,
                     "No IRS return identity shared an exact normalized OLMS name variant.",
                 ),
             )
             continue
-        for candidate, address_score, method, confidence in scored:
+        for candidate, address_score, method, confidence, hold in scored:
             if candidate["ein"] in rejected[f_num]:
                 status = "REJECTED_MANUAL"
                 reason = "Candidate was rejected by the durable manual override file."
                 manual_status = "reject"
+            elif hold or candidate["source_kind"] == "UNVERIFIED_FIRST_LINE":
+                status = "CANDIDATE_REVIEW"
+                confidence = min(confidence, 0.80)
+                reason = hold or "First line only. The legacy second field could not be verified against the filing."
+                manual_status = None
             elif candidate["ein"] == accepted_ein and address_score >= 0.9:
                 status = "MATCHED_HIGH_CONFIDENCE"
                 reason = "Unique EIN candidate with exact normalized name and matching ZIP5 or city/state."
@@ -1611,18 +1727,22 @@ def build_irs_matches(
                 INSERT INTO irs_matches (
                   f_num,candidate_ein,olms_name,irs_name,olms_city,olms_state,olms_zip,
                   irs_city,irs_state,irs_zip,name_score,address_score,match_method,confidence,
-                  match_status,match_version,reason,manual_override_status
-                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                  match_status,match_version,reason,manual_override_status,
+                  irs_name_source,irs_filing_id,irs_legal_name
+                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                 """,
                 (
                     f_num, candidate["ein"], org["display_name"], candidate["irs_name"],
                     org["city"], org["state"], org["zip"], candidate["irs_city"],
                     candidate["irs_state"], candidate["irs_zip"], 1.0, address_score,
-                    method, confidence, status, SCHEMA_VERSION, reason, manual_status,
+                    method, confidence, status, IRS_MATCH_VERSION, reason, manual_status,
+                    candidate["source_kind"], candidate["filing_id"], candidate["legal_name"],
                 ),
             )
 
+    conn.execute("CREATE INDEX idx_olms_irs_matches_fnum ON irs_matches(f_num)")
     # Manual accept/unmatch decisions take precedence after automated candidates.
+    # Cite only a candidate actually considered for this organization.
     for override in manual_rows:
         try:
             f_num = int((override.get("f_num") or "").strip())
@@ -1649,21 +1769,25 @@ def build_irs_matches(
                 """,
                 (
                     f_num, org["display_name"], org["city"], org["state"], org["zip"],
-                    0.0, 0.0, "MANUAL_UNMATCH", 1.0, "UNMATCHED", SCHEMA_VERSION,
+                    0.0, 0.0, "MANUAL_UNMATCH", 1.0, "UNMATCHED", IRS_MATCH_VERSION,
                     normalize_text(override.get("note")) or "Manual unmatch override.", "unmatch",
                 ),
             )
             continue
         candidate = conn.execute(
-            "SELECT * FROM irs_identity_candidates WHERE ein=? ORDER BY name_norm LIMIT 1", (ein,)
+            """SELECT irs_name,irs_city,irs_state,irs_zip,irs_name_source AS source_kind,
+                      irs_filing_id AS filing_id,irs_legal_name AS legal_name
+               FROM irs_matches WHERE f_num=? AND candidate_ein=?
+               ORDER BY confidence DESC,match_id LIMIT 1""", (f_num, ein)
         ).fetchone()
         conn.execute(
             """
             INSERT INTO irs_matches (
               f_num,candidate_ein,olms_name,irs_name,olms_city,olms_state,olms_zip,
               irs_city,irs_state,irs_zip,name_score,address_score,match_method,confidence,
-              match_status,match_version,reason,manual_override_status
-            ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+              match_status,match_version,reason,manual_override_status,
+              irs_name_source,irs_filing_id,irs_legal_name
+            ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
             """,
             (
                 f_num, ein, org["display_name"], candidate["irs_name"] if candidate else None,
@@ -1672,8 +1796,11 @@ def build_irs_matches(
                 candidate["irs_state"] if candidate else None,
                 candidate["irs_zip"] if candidate else None,
                 1.0 if candidate else None, 1.0, "MANUAL_ACCEPT", 1.0,
-                "MATCHED_MANUAL", SCHEMA_VERSION,
+                "MATCHED_MANUAL", IRS_MATCH_VERSION,
                 normalize_text(override.get("note")) or "Manual accept override.", "accept",
+                candidate["source_kind"] if candidate else None,
+                candidate["filing_id"] if candidate else None,
+                candidate["legal_name"] if candidate else None,
             ),
         )
 
@@ -1685,19 +1812,30 @@ def build_irs_matches(
                 counterparty_id TEXT PRIMARY KEY, ein TEXT, zip_match INTEGER
             ) WITHOUT ROWID;
             INSERT INTO temp_counterparty_irs_matches
-            SELECT cp.counterparty_id, MIN(c.ein), MAX(cp.zip5<>'' AND cp.zip5=c.irs_zip)
-            FROM counterparties cp
-            JOIN irs_identity_candidates c ON c.name_norm=cp.canonical_name_norm
-            WHERE (cp.zip5<>'' AND cp.zip5=c.irs_zip)
-               OR (cp.city<>'' AND cp.state<>'' AND UPPER(cp.city)=UPPER(c.irs_city) AND UPPER(cp.state)=UPPER(c.irs_state))
-            GROUP BY cp.counterparty_id
-            HAVING COUNT(DISTINCT c.ein)=1;
+            WITH evidence AS (
+              SELECT cp.counterparty_id,c.ein,c.source_kind,
+                     cp.zip5<>'' AND cp.zip5=c.irs_zip AS same_zip,
+                     cp.city<>'' AND cp.state<>'' AND UPPER(cp.city)=UPPER(c.irs_city)
+                         AND UPPER(cp.state)=UPPER(c.irs_state) AS same_city
+              FROM counterparties cp
+              JOIN irs_identity_candidates c ON c.name_norm=cp.canonical_name_norm
+            ), supported AS (
+              SELECT *, source_kind='ORG_NAME' OR
+                     (source_kind='DBA_NAME' AND same_zip AND same_city) AS eligible
+              FROM evidence WHERE same_zip OR same_city
+            )
+            -- A DBA alone requires both location checks. Weaker candidates
+            -- still count against uniqueness but cannot supply a match.
+            SELECT counterparty_id, MIN(ein), MAX(same_zip AND eligible)
+            FROM supported GROUP BY counterparty_id
+            HAVING COUNT(DISTINCT ein)=1 AND MAX(eligible);
 
             UPDATE counterparties AS cp
             SET matched_ein=m.ein, match_status='MATCHED_HIGH_CONFIDENCE',
                 match_method=CASE WHEN m.zip_match THEN 'EXACT_NAME_ZIP5' ELSE 'EXACT_NAME_CITY_STATE' END,
                 match_confidence=CASE WHEN m.zip_match THEN 0.99 ELSE 0.97 END
-            FROM temp_counterparty_irs_matches AS m WHERE cp.counterparty_id=m.counterparty_id;
+            FROM temp_counterparty_irs_matches AS m WHERE cp.counterparty_id=m.counterparty_id
+              AND cp.match_status IN ('UNMATCHED','MATCHED_HIGH_CONFIDENCE');
             UPDATE counterparties AS cp
             SET matched_ein=NULL, match_status='UNMATCHED', match_method=NULL, match_confidence=NULL
             WHERE cp.match_status='MATCHED_HIGH_CONFIDENCE'
@@ -1707,7 +1845,6 @@ def build_irs_matches(
         )
     conn.executescript(
         """
-        CREATE INDEX idx_olms_irs_matches_fnum ON irs_matches(f_num);
         CREATE INDEX idx_olms_irs_matches_ein ON irs_matches(candidate_ein);
         CREATE INDEX idx_olms_irs_matches_status ON irs_matches(match_status);
         CREATE VIEW v_accepted_irs_matches AS

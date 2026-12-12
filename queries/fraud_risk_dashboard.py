@@ -11,6 +11,7 @@ from datetime import date
 from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 
 from common import attach_grant_work_ro, connect_ro, grant_review_cache_key, normalize_eins
+import query_name_index
 from queries._links import query_url
 from queries import _grant_review_query as review_query
 from queries._risk_external import fetch_external_checks
@@ -21,7 +22,7 @@ from queries._risk_network import (
 )
 from queries._risk_screening import lookup_irs_status, lookup_name_candidates
 from queries import ngo_core_data
-from queries import nonprofit_deep_dive as deep
+from queries import _filing_sources as sources, _org_names, _org_search
 
 
 META = {
@@ -179,13 +180,7 @@ def render_fields(form) -> str:
 
 
 def _core_years(ein: str) -> List[Dict]:
-    headers, rows = ngo_core_data.run({"ein_list": ein})
-    out = []
-    for row in rows:
-        item = dict(zip(headers, row))
-        out.append(item)
-    out.sort(key=lambda r: int(r.get("tax_year") or 0), reverse=True)
-    return out
+    return ngo_core_data.timeline(ein)
 
 
 def _indicator(severity: str, category: str, title: str, tax_year, evidence: str, why: str, next_step: str) -> Dict:
@@ -472,7 +467,8 @@ def _compensation_indicators(conn, years: List[Dict]) -> List[Dict]:
     if not _object_exists(conn, "officers"):
         return []
     by_year = {int(row.get("tax_year") or 0): row for row in years}
-    sql = """
+    cte, params = ngo_core_data.filing_cte(years)
+    sql = cte + """
     SELECT
       tax_year,
       SUM(person_total) AS total_comp,
@@ -489,14 +485,12 @@ def _compensation_indicators(conn, years: List[Dict]) -> List[Dict]:
         COALESCE(o.other_compensation,0) AS other_compensation,
         COALESCE(o.comp_from_org,0) + COALESCE(o.comp_from_related,0) + COALESCE(o.other_compensation,0) AS person_total
       FROM officers o
-      JOIN canonical_by_ein_year c ON c.filing_id = o.filing_id
-      WHERE c.ein = ?
+      JOIN candidate_filings c ON c.filing_id = o.filing_id
     ) x
     GROUP BY tax_year
     """
-    ein = years[0].get("ein") if years else ""
     indicators = []
-    for tax_year, total_comp, max_comp, related_comp, rows_count in conn.execute(sql, [ein]):
+    for tax_year, total_comp, max_comp, related_comp, rows_count in conn.execute(sql, params):
         row = by_year.get(int(tax_year or 0), {})
         expenses = _num(row.get("total_expenses"))
         if expenses and _ratio(total_comp, expenses) >= 0.25:
@@ -579,13 +573,8 @@ def _grant_indicators(conn, years: List[Dict]) -> List[Dict]:
     if not _object_exists(conn, "grants_compat_v1"):
         return []
     by_year = {int(row.get("tax_year") or 0): row for row in years}
-    ein = years[0].get("ein") if years else ""
-    sql = """
-    WITH candidate_filings AS (
-      SELECT filing_id, tax_year
-      FROM canonical_by_ein_year
-      WHERE ein = ?
-    ),
+    cte, params = ngo_core_data.filing_cte(years)
+    sql = cte + """,
     grant_rows AS (
       SELECT
         c.tax_year,
@@ -647,7 +636,7 @@ def _grant_indicators(conn, years: List[Dict]) -> List[Dict]:
             "Compare the source XML, remove duplicate child rows by filing, rebuild recipient resolution, and then rebuild network evidence before scoring the affected year.",
         ))
     years_with_rows = set()
-    for tax_year, grant_rows, total_amount, missing_ein_amount, largest_recipient_total in conn.execute(sql, [ein]):
+    for tax_year, grant_rows, total_amount, missing_ein_amount, largest_recipient_total in conn.execute(sql, params):
         years_with_rows.add(int(tax_year))
         total = _num(total_amount)
         if total and _ratio(missing_ein_amount, total) >= 0.50:
@@ -691,20 +680,19 @@ def _contractor_indicators(conn, years: List[Dict]) -> List[Dict]:
     if not _object_exists(conn, "vw_contractors"):
         return []
     by_year = {int(row.get("tax_year") or 0): row for row in years}
-    ein = years[0].get("ein") if years else ""
-    sql = """
+    cte, params = ngo_core_data.filing_cte(years)
+    sql = cte + """
     SELECT
       c.tax_year,
       SUM(COALESCE(vc.compensation_amt,0)) AS total_contractors,
       MAX(COALESCE(vc.compensation_amt,0)) AS largest_contractor,
       COUNT(*) AS contractor_rows
-    FROM canonical_by_ein_year c
+    FROM candidate_filings c
     JOIN vw_contractors vc ON vc.filing_id = c.filing_id
-    WHERE c.ein = ?
     GROUP BY c.tax_year
     """
     indicators = []
-    for tax_year, total_contractors, largest_contractor, contractor_rows in conn.execute(sql, [ein]):
+    for tax_year, total_contractors, largest_contractor, contractor_rows in conn.execute(sql, params):
         expenses = _num(by_year.get(int(tax_year or 0), {}).get("total_expenses"))
         if expenses and _ratio(total_contractors, expenses) >= 0.30:
             indicators.append(_indicator(
@@ -1336,14 +1324,13 @@ def _load_governance_xml(ein: str, years: List[Dict], limit: int = 8) -> Dict:
             response["reason"] = reason
         return response
 
-    inventory_path = deep.SOURCE_INVENTORY_DB_PATH
+    inventory_path = sources.SOURCE_INVENTORY_DB_PATH
     if not inventory_path.is_file():
         coverage["missing"] = coverage["requested"]
         return result("xml_inventory_unavailable")
 
-    inventory_uri = f"file:{inventory_path.as_posix()}?mode=ro&immutable=1"
     try:
-        inventory = sqlite3.connect(inventory_uri, uri=True)
+        inventory = sources.open_inventory()
         inventory.execute("PRAGMA query_only = ON")
     except (OSError, sqlite3.Error):
         coverage["missing"] = coverage["requested"]
@@ -1357,22 +1344,13 @@ def _load_governance_xml(ein: str, years: List[Dict], limit: int = 8) -> Dict:
                 coverage["missing"] += 1
                 continue
             try:
-                rows = inventory.execute(
-                    """
-                    SELECT filing_id, object_id, relative_path, source_file,
-                           duplicate_status, keep_source_file, quarantine_status
-                    FROM source_files
-                    WHERE object_id = ?
-                    ORDER BY source_file COLLATE NOCASE
-                    """,
-                    [deep._object_id_from_filing_id(filing_id)],
-                ).fetchall()
+                rows = sources.inventory_rows(inventory, filing_id)
             except sqlite3.Error:
                 coverage["missing"] += 1
                 inventory_read_error = True
                 continue
 
-            path = deep._preferred_inventory_source(rows, filing_id)
+            path = sources.preferred_inventory_source(rows, filing_id)
             if path is None:
                 usable_rows = [row for row in rows if not _text(row[6]).strip()]
                 if rows and not usable_rows:
@@ -1913,8 +1891,9 @@ def _schedule_r_network(conn, ein: str, years: List[Dict], connections: Dict[str
         return {"schedule_r_edges": 0, "schedule_r_unrelated_partnerships": 0, "schedule_r_amount": 0.0}
     year_for_filing = {row.get("filing_id"): row.get("tax_year") for row in years}
     placeholders = ",".join("?" for _ in filing_ids)
+    name_sql = _org_names.business_name_sql("related_name_line1", "related_name_line2")
     sql = f"""
-    SELECT filing_id, related_ein, related_name_line1, related_name_line2,
+    SELECT filing_id, related_ein, {name_sql},
            relationship_category, controlled_organization_ind,
            transaction_type_txt, COALESCE(involved_amt,0)
     FROM {table}
@@ -1924,8 +1903,7 @@ def _schedule_r_network(conn, ein: str, years: List[Dict], connections: Dict[str
     row_count = 0
     unrelated_count = 0
     amount_total = 0.0
-    for filing_id, related_ein, name1, name2, category, controlled, transaction_type, amount in conn.execute(sql, filing_ids):
-        name = " ".join(part for part in [_text(name1).strip(), _text(name2).strip()] if part)
+    for filing_id, related_ein, name, category, controlled, transaction_type, amount in conn.execute(sql, filing_ids):
         is_unrelated_partnership = _text(category).strip().casefold() == "unrelated taxable partnership"
         evidence_bits = [_text(category)]
         if _yes(controlled):
@@ -2068,6 +2046,9 @@ def _shared_address_network(conn, ein: str, connections: Dict[str, Dict]) -> Dic
     identities = _object_ref(conn, "org_identity")
     if not identities:
         return {"shared_addresses": 0}
+    label = "MAX(display_name)"
+    if "source" in _object_columns(conn, identities):
+        label = "COALESCE(MAX(CASE WHEN source='returns_org_name' THEN display_name END), MAX(display_name))"
     subject_sql = f"""
     SELECT DISTINCT street_norm, city, state, zip5, street
     FROM {identities}
@@ -2098,7 +2079,7 @@ def _shared_address_network(conn, ein: str, connections: Dict[str, Dict]) -> Dic
             suppressed_hubs += 1
             continue
         match_sql = f"""
-        SELECT ein, MAX(display_name), COUNT(DISTINCT identity_key)
+        SELECT ein, {label}, COUNT(DISTINCT identity_key)
         FROM {identities}
         WHERE {where} AND ein <> ?
         GROUP BY ein
@@ -2126,19 +2107,20 @@ def _contractor_network(conn, ein: str, connections: Dict[str, Dict]) -> Dict:
     canonical = _object_ref(conn, "canonical_by_ein_year")
     if not contractors or not canonical:
         return {"contractors": 0, "shared_contractors": 0}
+    contractor = _org_names.contractor_sql(conn, "vc")
     sql = f"""
-    SELECT vc.contractor_name, SUM(COALESCE(vc.compensation_amt,0)), COUNT(*),
-           MIN(c.tax_year), MAX(c.tax_year)
+    SELECT {contractor} AS full_name, SUM(COALESCE(vc.compensation_amt,0)), COUNT(*),
+           MIN(c.tax_year), MAX(c.tax_year), MIN(vc.contractor_name)
     FROM {contractors} vc
     JOIN {canonical} c ON c.filing_id = vc.filing_id
-    WHERE c.ein = ? AND COALESCE(TRIM(vc.contractor_name),'') <> ''
-    GROUP BY vc.contractor_name
+    WHERE c.ein = ? AND COALESCE(TRIM({contractor}),'') <> ''
+    GROUP BY full_name
     ORDER BY 2 DESC
     LIMIT 20
     """
     vendor_names = []
-    for vendor_name, amount, count, min_year, max_year in conn.execute(sql, [ein]):
-        vendor_names.append(_text(vendor_name))
+    for vendor_name, amount, count, min_year, max_year, first in conn.execute(sql, [ein]):
+        vendor_names.append((_text(vendor_name), first))
         year_text = str(max_year) if min_year == max_year else f"{min_year}-{max_year}"
         _add_connection(
             connections,
@@ -2156,16 +2138,31 @@ def _contractor_network(conn, ein: str, connections: Dict[str, Dict]) -> Dict:
     shared = 0
     suppressed_hubs = 0
     if raw and returns:
-        for vendor_name in vendor_names[:12]:
+        # Keep the two indexed first-line lookups, then verify both filed lines
+        # before counting hubs or attributing a shared contractor.
+        match = "(vc.business_name_line1_txt = ? OR vc.person_nm = ?) AND c.ein <> ?"
+        check_full = "business_name_line2_txt" in _object_columns(conn, raw)
+        if check_full:
+            business = _org_names.business_name_sql("vc.business_name_line1_txt", "vc.business_name_line2_txt")
+            match += f" AND COALESCE(NULLIF({business},''), TRIM(vc.person_nm)) = ?"
+        indexed = check_full and query_name_index.attach(conn)
+        if indexed:
+            match += " AND " + query_name_index.candidate_filter("vw_contractors", "vc")
+        for vendor_name, first in vendor_names[:12]:
+            params = [first, first, ein]
+            if check_full:
+                params.append(vendor_name)
+            if indexed:
+                params.append(vendor_name)
             degree_sql = f"""
             SELECT c.ein
             FROM {raw} vc
             JOIN {canonical} c ON c.filing_id = vc.filing_id
-            WHERE (vc.business_name_line1_txt = ? OR vc.person_nm = ?) AND c.ein <> ?
+            WHERE {match}
             GROUP BY c.ein
             LIMIT 11
             """
-            if len(conn.execute(degree_sql, [vendor_name, vendor_name, ein]).fetchall()) > 10:
+            if len(conn.execute(degree_sql, params).fetchall()) > 10:
                 suppressed_hubs += 1
                 continue
             match_sql = f"""
@@ -2173,12 +2170,12 @@ def _contractor_network(conn, ein: str, connections: Dict[str, Dict]) -> Dict:
             FROM {raw} vc
             JOIN {canonical} c ON c.filing_id = vc.filing_id
             JOIN {returns} r ON r.filing_id = c.filing_id
-            WHERE (vc.business_name_line1_txt = ? OR vc.person_nm = ?) AND c.ein <> ?
+            WHERE {match}
             GROUP BY c.ein
             ORDER BY MAX(c.tax_year) DESC
             LIMIT 10
             """
-            for other_ein, other_name, rows_count, max_year in conn.execute(match_sql, [vendor_name, vendor_name, ein]):
+            for other_ein, other_name, rows_count, max_year in conn.execute(match_sql, params):
                 _add_connection(
                     connections,
                     subject_ein=ein,
@@ -2609,11 +2606,9 @@ def _external_indicators(external: Dict, years: List[Dict]) -> List[Dict]:
     return indicators
 
 
-def _recent_people_for_screening(conn, ein: str, limit: int = 8) -> List[Dict]:
+def _recent_people_for_screening(conn, years: List[Dict], limit: int = 8) -> List[Dict]:
     """Return a small exact-name set of recent filer-reported principals."""
-    canonical = _object_ref(conn, "canonical_by_ein_year")
-    if not canonical:
-        return []
+    cte, params = ngo_core_data.filing_cte(years)
     source_specs = [
         ("officers", "person_name", "Form 990 officer/director/trustee"),
         ("highest_comp_employees", "person_name", "highly compensated employee"),
@@ -2626,17 +2621,17 @@ def _recent_people_for_screening(conn, ein: str, limit: int = 8) -> List[Dict]:
         table = _object_ref(conn, table_name)
         if not table or name_col not in _object_columns(conn, table):
             continue
-        sql = f"""
+        sql = cte + f"""
         SELECT MAX(p.{name_col}), MAX(c.tax_year), COUNT(*)
         FROM {table} p
-        JOIN {canonical} c ON c.filing_id = p.filing_id
-        WHERE c.ein = ? AND COALESCE(TRIM(p.{name_col}), '') <> ''
+        JOIN candidate_filings c ON c.filing_id = p.filing_id
+        WHERE COALESCE(TRIM(p.{name_col}), '') <> ''
         GROUP BY UPPER(TRIM(p.{name_col}))
         ORDER BY MAX(c.tax_year) DESC, COUNT(*) DESC
         LIMIT ?
         """
         try:
-            rows = conn.execute(sql, [ein, max(1, min(limit, 12))]).fetchall()
+            rows = conn.execute(sql, [*params, max(1, min(limit, 12))]).fetchall()
         except Exception:
             continue
         for name, tax_year, occurrences in rows:
@@ -2679,7 +2674,7 @@ def _load_public_screening(conn, ein: str, years: List[Dict]) -> Dict:
 
     people = []
     if organization.get("available"):
-        for person in _recent_people_for_screening(conn, ein):
+        for person in _recent_people_for_screening(conn, years):
             try:
                 result = lookup_name_candidates(
                     person.get("name") or "",
@@ -2837,6 +2832,42 @@ def _load_indexed_network(ein: str, years: List[Dict]) -> Dict:
         return base
 
 
+def _complete_network_names(conn, network):
+    # Never regroup edges or replace a distinct reported or reviewed label.
+    targets = defaultdict(list)
+    for item in network.get("connections", []):
+        if item.get("ein"):
+            targets[item["ein"], max(item.get("years") or [None])].append((item, "name"))
+    for path in network.get("paths", []):
+        targets[path["via_ein"], path["first_max_year"]].append((path, "via_name"))
+        targets[path["target_ein"], path["second_max_year"]].append((path, "target_name"))
+
+    contractors = defaultdict(list)
+    indexed = network.get("indexed") or {}
+    for group in ("outgoing", "incoming", "shared_neighbors"):
+        for edge in indexed.get(group, []):
+            for role in ("source", "target"):
+                ein = edge.get(role + "_ein")
+                if ein:
+                    targets[ein, edge.get("tax_year")].append((edge, role + "_name"))
+            # Older indexed edges use line one as the contractor identity.
+            # Show both filed labels when that stored match needs review.
+            for prefix, label in (("", "target_name"), ("focal_", "shared_target_name")):
+                if edge.get(prefix + "provenance_table") == "irs990_contractor_compensation_grp":
+                    row_id = edge.get(prefix + "provenance_row_id")
+                    contractors[str(row_id), edge.get(prefix + "filing_id")].append((edge, label))
+    _org_names.complete_labels(conn, targets)
+    if contractors and "id" in _object_columns(conn, _object_ref(conn, "vw_contractors")):
+        contractor = _org_names.contractor_sql(conn, "vc")
+        for batch in _org_names.batches(key[0] for key in contractors):
+            ids = ",".join("?" for _ in batch)
+            sql = f"SELECT id, filing_id, {contractor} FROM vw_contractors vc WHERE id IN ({ids})"
+            for row_id, fid, label in conn.execute(sql, batch):
+                for edge, field in contractors.get((str(row_id), fid), []):
+                    if label:
+                        edge[field] = label
+
+
 def _build_local_analysis(years: List[Dict]) -> Dict:
     conn = connect_ro()
     try:
@@ -2847,6 +2878,7 @@ def _build_local_analysis(years: List[Dict]) -> Dict:
         network = _build_network(conn, ein, years) if ein else {"connections": [], "paths": [], "metrics": {}}
         indexed_network = _load_indexed_network(ein, years) if ein else {"available": False}
         network["indexed"] = indexed_network
+        _complete_network_names(conn, network)
         screening = _load_public_screening(conn, ein, years) if ein else {"available": False}
         indicators = []
         indicators.extend(_financial_indicators(years, bmf))
@@ -2978,7 +3010,7 @@ def _build_report(form) -> Dict:
     if (form or {}).get("_action") == "search_org":
         return {
             "search_query": name,
-            "search_results": deep._search_orgs_by_name(name),
+            "search_results": _org_search.search(connect_ro(), name),
             "external_mode": external_mode,
             "years": [],
         }
@@ -2988,7 +3020,7 @@ def _build_report(form) -> Dict:
         if name:
             return {
                 "search_query": name,
-                "search_results": deep._search_orgs_by_name(name),
+                "search_results": _org_search.search(connect_ro(), name),
                 "external_mode": external_mode,
                 "years": [],
             }
@@ -3684,9 +3716,14 @@ def _network_panel(network: Dict, org_name: str, subject_ein: str) -> str:
                     counterpart = edge.get("target_name") or edge.get("target_ein") or edge.get("target_key")
                     counterpart_ein = edge.get("target_ein")
                 shared = edge.get("shared_target_name") if direction == "Shared identity" else ""
+                display_direction = direction
+                if (shared and edge.get("target_type") == "contractor" and edge.get("target_name")
+                        and shared.casefold() != edge["target_name"].casefold()):
+                    display_direction = "Contractor names differ"
+                    shared = f"{shared} / {edge['target_name']}"
                 score = "—" if edge.get("confidence") is None else round(_num(edge["confidence"]), 3)
                 indexed_rows.append(
-                    f"<tr><td>{_h(direction)}</td><td>{_h(counterpart)}<div class=\"muted\">{_h(counterpart_ein)}</div></td>"
+                    f"<tr><td>{_h(display_direction)}</td><td>{_h(counterpart)}<div class=\"muted\">{_h(counterpart_ein)}</div></td>"
                     f"<td>{_h(edge.get('edge_type'))}{(f'<div class=\"muted\">via {_h(shared)}</div>' if shared else '')}</td>"
                     f"<td>{_h(edge.get('tax_year'))}</td><td>{_money(edge.get('amount'))}</td>"
                     f"<td>{_h(score)}</td>"

@@ -31,9 +31,11 @@
 # - Otherwise, enhanced mode matches provided EINs to final_resolved_ein.
 # - Shows ALL filings/years with grants (no latest-only compression).
 
-from typing import Iterable, List, Optional, Sequence, Tuple
-from common import connect_ro, normalize_eins
+from typing import Iterable, List, Tuple
+from queries import _filters
+from common import preview_limit
 from queries import _grant_review_query as review_query
+from queries._grant_review_query import open_report as connect_ro
 
 META = {
     "key": "ngo_grants_in",
@@ -62,83 +64,26 @@ BASE_HEADERS = [
     "purpose",
 ]
 
-ENHANCED_AUDIT_HEADERS = [
-    "match_reliability_bucket",
-    "match_needs_spot_check",
-    "grant_id",
-    "reported_recipient_ein",
-    "reported_recipient_name",
-    "reported_recipient_address1",
-    "reported_recipient_address2",
-    "reported_recipient_city",
-    "reported_recipient_state",
-    "reported_recipient_zip",
-    "reported_recipient_country",
-    "final_match_source",
-    "final_confidence",
-    "deterministic_match_status",
-    "deterministic_match_method",
-    "deterministic_confidence",
-    "deterministic_name_score",
-    "deterministic_address_score",
-    "deterministic_warning_flags",
-    "ai_model",
-    "ai_decision",
-    "ai_selected_candidate_id",
-    "ai_confidence",
-    "ai_reason_codes",
-    "ai_explanation",
-    "ai_needs_human_review",
-    "ai_auto_accept",
-    "ai_validation_status",
-    "ai_validation_error",
-]
-
+ENHANCED_AUDIT_HEADERS = review_query.AUDIT_HEADERS
 HEADERS = BASE_HEADERS
 META["headers"] = HEADERS
-
-US_STATES = [
-    "", "AL","AK","AZ","AR","CA","CO","CT","DE","DC","FL","GA","HI","ID","IL","IN","IA",
-    "KS","KY","LA","ME","MD","MA","MI","MN","MS","MO","MT","NE","NV","NH","NJ","NM","NY",
-    "NC","ND","OH","OK","OR","PA","RI","SC","SD","TN","TX","UT","VT","VA","WA","WV","WI","WY"
-]
-
-ENHANCED_REQUIRED_OBJECTS = [
-    "grant_recipient_resolved",
-    "grant_recipient_ai_applied",
-    "grant_recipient_ai_decision",
-    "grant_recipient_resolved_plus_ai_v1",
-]
 
 
 def _val_js(val: str) -> str:
     return repr(val)
 
 
-def _checked(form, key: str, default: bool = False) -> str:
-    f = form or {}
-    val = f.get(key)
-    active = default if val is None else val in (True, "true", "on", "1", "yes", "y")
-    return "checked" if active else ""
-
-
-def _truthy(form, key: str, default: bool = False) -> bool:
-    f = form or {}
-    val = f.get(key)
-    return default if val is None else val in (True, "true", "on", "1", "yes", "y")
-
-
 def render_fields(form) -> str:
     f = form or {}
     val_eins = f.get("ein_list", "")
-    return_all = _checked(f, "return_all")
-    use_resolved = _checked(f, "use_resolved_grants", review_query.reviewed_default(f))
+    return_all = review_query.checked(f, "return_all")
+    use_resolved = review_query.checked(f, "use_resolved_grants", review_query.reviewed_default(f))
     state_val = (f.get("state") or "").upper()
     min_year = str(f.get("min_year") or "")
     max_year = str(f.get("max_year") or "")
 
     state_options = ["<option value=\"\">(All recipient states)</option>"]
-    for s in US_STATES:
+    for s in _filters.US_STATES:
         if not s:
             continue
         sel = " selected" if s == state_val else ""
@@ -305,51 +250,7 @@ SELECT
   gsrc.purpose               AS purpose,
 
   -- Enhanced match audit columns
-  CASE
-    WHEN gsrc.final_match_source = 'ai_adjudicated' THEN 'ai_adjudicated_accepted_spot_check'
-    WHEN gsrc.final_match_source = 'deterministic_rule' THEN 'deterministic_rule_high_confidence'
-    WHEN gsrc.final_match_source LIKE 'reported_ein%' THEN 'reported_ein_based'
-    WHEN gsrc.final_match_source = 'deterministic' AND COALESCE(gsrc.final_confidence,0) >= 0.95 THEN 'deterministic_high_confidence'
-    WHEN gsrc.final_match_source = 'deterministic' THEN 'deterministic_lower_confidence'
-    ELSE COALESCE(gsrc.final_match_source, 'unknown')
-  END AS match_reliability_bucket,
-  CASE
-    WHEN gsrc.final_match_source = 'ai_adjudicated' THEN 'YES'
-    WHEN COALESCE(gsrc.final_confidence,0) < 0.95 THEN 'YES'
-    WHEN COALESCE(gsrc.ai_needs_human_review,0) = 1 THEN 'YES'
-    ELSE 'NO'
-  END AS match_needs_spot_check,
-  gsrc.grant_id                  AS grant_id,
-  gsrc.recipient_reported_ein    AS reported_recipient_ein,
-  gsrc.recipient_reported_name   AS reported_recipient_name,
-  {address1} AS reported_recipient_address1,
-  {address2} AS reported_recipient_address2,
-  gsrc.recipient_city            AS reported_recipient_city,
-  gsrc.recipient_state           AS reported_recipient_state,
-  gsrc.recipient_zip             AS reported_recipient_zip,
-  CASE
-    WHEN NULLIF(TRIM(g.foreign_country_cd),'') IS NOT NULL THEN g.foreign_country_cd
-    WHEN COALESCE(NULLIF(TRIM(g.us_state_abbreviation_cd), ''), NULLIF(TRIM(gsrc.recipient_state), '')) IS NOT NULL THEN 'US'
-    ELSE g.foreign_country_cd
-  END AS reported_recipient_country,
-  gsrc.final_match_source        AS final_match_source,
-  gsrc.final_confidence          AS final_confidence,
-  gsrc.match_status              AS deterministic_match_status,
-  gsrc.match_method              AS deterministic_match_method,
-  gsrc.deterministic_confidence  AS deterministic_confidence,
-  gsrc.name_score                AS deterministic_name_score,
-  gsrc.address_score             AS deterministic_address_score,
-  gsrc.warning_flags             AS deterministic_warning_flags,
-  gsrc.ai_model                  AS ai_model,
-  gsrc.ai_decision               AS ai_decision,
-  gsrc.ai_selected_candidate_id  AS ai_selected_candidate_id,
-  gsrc.ai_confidence             AS ai_confidence,
-  gsrc.ai_reason_codes           AS ai_reason_codes,
-  gsrc.ai_explanation            AS ai_explanation,
-  gsrc.ai_needs_human_review     AS ai_needs_human_review,
-  gsrc.ai_auto_accept            AS ai_auto_accept,
-  gsrc.ai_validation_status      AS ai_validation_status,
-  gsrc.ai_validation_error       AS ai_validation_error{extra}
+  {audit_select}
 FROM gsrc
 JOIN canonical_by_ein_year c ON c.filing_id = gsrc.filing_id
 JOIN returns rf              ON rf.filing_id = c.filing_id
@@ -358,268 +259,42 @@ LEFT JOIN main.grants g      ON g.id = gsrc.grant_id
 ORDER BY recipient_ein, c.tax_year DESC, total_amount DESC, grantor_org_name, grantor_ein
 """
 
-_ENHANCED_ALL_CTE = "WITH gsrc AS (" + review_query.projection() + " {rr_where_clause})\n"
-
-_ENHANCED_TARGETED_CTE = """
-WITH gsrc AS (
-  -- Applied AI/rule matches, searched by selected_ein.
-  SELECT
-    rr.grant_id,
-    rr.filing_id,
-    rr.recipient_reported_ein,
-    rr.recipient_reported_name,
-    rr.recipient_city,
-    rr.recipient_state,
-    rr.recipient_zip,
-    rr.cash_amount,
-    rr.noncash_amount,
-    rr.purpose,
-    aa.selected_ein AS final_resolved_ein,
-    aa.selected_name AS final_resolved_org_name,
-    CASE
-      WHEN aa.model='rule:reported_ein_identity_lookup' THEN 'reported_ein_identity_lookup'
-      WHEN aa.model='rule:reported_ein_address_location' THEN 'reported_ein_address_location'
-      WHEN aa.model='rule:reported_ein_from_filing_unverified' THEN 'reported_ein_from_filing_unverified'
-      WHEN aa.model LIKE 'rule:reported_ein%' THEN 'reported_ein_rule'
-      WHEN aa.model LIKE 'rule:%' THEN 'deterministic_rule'
-      ELSE 'ai_adjudicated'
-    END AS final_match_source,
-    aa.ai_confidence AS final_confidence,
-    rr.match_status,
-    rr.match_method,
-    rr.confidence AS deterministic_confidence,
-    rr.name_score,
-    rr.address_score,
-    rr.warning_flags,
-    aa.model AS ai_model,
-    d.decision AS ai_decision,
-    d.selected_candidate_id AS ai_selected_candidate_id,
-    d.confidence AS ai_confidence,
-    d.reason_codes_json AS ai_reason_codes,
-    d.explanation AS ai_explanation,
-    d.needs_human_review AS ai_needs_human_review,
-    d.auto_accept AS ai_auto_accept,
-    d.validation_status AS ai_validation_status,
-    d.validation_error AS ai_validation_error
-  FROM grant_recipient_ai_applied aa
-  JOIN grant_recipient_resolved rr ON rr.grant_id = aa.grant_id
-  LEFT JOIN grant_recipient_ai_decision d ON d.signature_hash = aa.signature_hash
-  WHERE aa.selected_ein IN ({placeholders})
-  {applied_rr_extra_where}
-
-  UNION ALL
-
-  -- Deterministic matches that were not replaced by an applied AI/rule match.
-  SELECT
-    rr.grant_id,
-    rr.filing_id,
-    rr.recipient_reported_ein,
-    rr.recipient_reported_name,
-    rr.recipient_city,
-    rr.recipient_state,
-    rr.recipient_zip,
-    rr.cash_amount,
-    rr.noncash_amount,
-    rr.purpose,
-    rr.resolved_ein AS final_resolved_ein,
-    rr.resolved_org_name AS final_resolved_org_name,
-    'deterministic' AS final_match_source,
-    rr.confidence AS final_confidence,
-    rr.match_status,
-    rr.match_method,
-    rr.confidence AS deterministic_confidence,
-    rr.name_score,
-    rr.address_score,
-    rr.warning_flags,
-    CAST(NULL AS TEXT) AS ai_model,
-    CAST(NULL AS TEXT) AS ai_decision,
-    CAST(NULL AS TEXT) AS ai_selected_candidate_id,
-    CAST(NULL AS NUMERIC) AS ai_confidence,
-    CAST(NULL AS TEXT) AS ai_reason_codes,
-    CAST(NULL AS TEXT) AS ai_explanation,
-    CAST(NULL AS INTEGER) AS ai_needs_human_review,
-    CAST(NULL AS INTEGER) AS ai_auto_accept,
-    CAST(NULL AS TEXT) AS ai_validation_status,
-    CAST(NULL AS TEXT) AS ai_validation_error
-  FROM grant_recipient_resolved rr
-  LEFT JOIN grant_recipient_ai_applied aa ON aa.grant_id = rr.grant_id
-  WHERE aa.grant_id IS NULL
-    AND rr.resolved_ein IN ({placeholders})
-  {det_rr_extra_where}
-)
-"""
-
-
-def _parse_eins(form) -> List[str]:
-    text = (form or {}).get("ein_list", "")
-    return normalize_eins(text)
-
-
-def _to_int(x) -> Optional[int]:
-    try:
-        return int(x)
-    except Exception:
-        return None
-
-
-def _parse_filters(form) -> Tuple[bool, bool, Optional[str], Optional[int], Optional[int]]:
-    f = form or {}
-    return_all = f.get("return_all") in (True, "true", "on", "1")
-    use_resolved = _truthy(f, "use_resolved_grants", review_query.reviewed_default(f))
-    state = (f.get("state") or "").strip().upper()
-    if state and state not in US_STATES:
-        state = None
-
-    min_year = _to_int(f.get("min_year"))
-    max_year = _to_int(f.get("max_year"))
-    if min_year and not max_year:
-        max_year = min_year
-    elif max_year and not min_year:
-        min_year = max_year
-    if min_year and max_year and min_year > max_year:
-        min_year, max_year = max_year, min_year
-
-    return return_all, use_resolved, (state if state else None), min_year, max_year
-
-
 def headers_for_form(form) -> List[str]:
-    _, use_resolved, _, _, _ = _parse_filters(form)
-    return review_query.report_headers(BASE_HEADERS, ENHANCED_AUDIT_HEADERS, use_resolved)
+    return review_query.report_headers(BASE_HEADERS, ENHANCED_AUDIT_HEADERS, review_query.resolved(form))
 
 
 def export_headers(form) -> List[str]:
     return headers_for_form(form)
 
 
-def _object_exists(conn, name: str) -> bool:
-    row = conn.execute(
-        "SELECT 1 FROM sqlite_master WHERE type IN ('table','view') AND name=? LIMIT 1",
-        (name,),
-    ).fetchone()
-    return bool(row)
-
-
-def _ensure_enhanced_objects(conn) -> None:
-    if review_query.staging():
-        return  # connect_ro verified the release and its projected columns.
-    missing = [name for name in ENHANCED_REQUIRED_OBJECTS if not _object_exists(conn, name)]
-    if missing:
-        raise RuntimeError(
-            "Enhanced grant matching was selected, but required object(s) are missing: "
-            + ", ".join(missing)
-            + ". Run the grant resolver and then `python grant_ai_assist_v1.py apply-decisions --full-refresh`."
-        )
-
-
-def _build_legacy_where(return_all: bool, eins: List[str], state: Optional[str],
-                        min_year: Optional[int], max_year: Optional[int]):
-    g_clauses = []
-    g_params: List = []
-
-    c_clauses = []
-    c_params: List = []
-
-    if not return_all:
-        if not eins:
-            return "WHERE 1=0", [], "", []
-        placeholders = ",".join("?" for _ in eins)
-        g_clauses.append(f"g.recipient_ein IN ({placeholders})")
-        g_params.extend(eins)
-
-    if state:
-        g_clauses.append("g.state = ?")
-        g_params.append(state)
-
-    if (min_year is not None) and (max_year is not None):
-        c_clauses.append("c.tax_year BETWEEN ? AND ?")
-        c_params.extend([min_year, max_year])
-
-    g_where = ("WHERE " + " AND ".join(g_clauses)) if g_clauses else ""
-    c_where = ("WHERE " + " AND ".join(c_clauses)) if c_clauses else ""
-    return g_where, g_params, c_where, c_params
-
-
-def _build_enhanced_sql(return_all: bool, eins: List[str], state: Optional[str],
-                        min_year: Optional[int], max_year: Optional[int], *, reviewed=False) -> Tuple[str, List]:
-    c_clauses = []
-    c_params: List = []
-    if (min_year is not None) and (max_year is not None):
-        c_clauses.append("c.tax_year BETWEEN ? AND ?")
-        c_params.extend([min_year, max_year])
-    c_where = ("WHERE " + " AND ".join(c_clauses)) if c_clauses else ""
-
-    if reviewed:
-        cte, params = review_query.received_cte(return_all, eins, state)
-        return cte + _ENHANCED_SELECT.format(c_where_clause=c_where, **review_query.report_fields("gsrc")), params + c_params
-
-    if return_all:
-        rr_clauses = []
-        rr_params: List = []
-        if state:
-            rr_clauses.append("rr.recipient_state = ?")
-            rr_params.append(state)
-        rr_where = ("WHERE " + " AND ".join(rr_clauses)) if rr_clauses else ""
-        sql = _ENHANCED_ALL_CTE.format(rr_where_clause=rr_where) + _ENHANCED_SELECT.format(c_where_clause=c_where, **review_query.report_fields("gsrc"))
-        return sql, rr_params + c_params
-
-    if not eins:
-        rr_where = "WHERE 1=0"
-        sql = _ENHANCED_ALL_CTE.format(rr_where_clause=rr_where) + _ENHANCED_SELECT.format(c_where_clause=c_where, **review_query.report_fields("gsrc"))
-        return sql, c_params
-
-    placeholders = ",".join("?" for _ in eins)
-    applied_extra = ""
-    det_extra = ""
-    params: List = []
-    params.extend(eins)
-    if state:
-        applied_extra = "AND rr.recipient_state = ?"
-        params.append(state)
-    params.extend(eins)
-    if state:
-        det_extra = "AND rr.recipient_state = ?"
-        params.append(state)
-
-    cte = _ENHANCED_TARGETED_CTE.format(
-        placeholders=placeholders,
-        applied_rr_extra_where=applied_extra,
-        det_rr_extra_where=det_extra,
+def _build_enhanced_sql(return_all, eins, state, min_year, max_year, *, reviewed=False):
+    return review_query.received_sql(
+        _ENHANCED_SELECT, return_all, eins, state, min_year, max_year, alias="gsrc", reviewed=reviewed
     )
-    sql = cte + _ENHANCED_SELECT.format(c_where_clause=c_where, **review_query.report_fields("gsrc"))
-    return sql, params + c_params
 
 
-def _query_legacy(eins: List[str], return_all: bool, state: Optional[str],
-                  min_year: Optional[int], max_year: Optional[int]) -> List[Tuple]:
-    g_where, g_params, c_where, c_params = _build_legacy_where(return_all, eins, state, min_year, max_year)
-    sql = _SQL_LEGACY.format(g_where_clause=g_where, c_where_clause=c_where)
-    conn = connect_ro()
-    cur = conn.execute(sql, g_params + c_params)
-    return cur.fetchall()
+def _rows(form, *, project=True, limit=None):
+    with connect_ro() as conn:
+        return_all, resolved, state, lo, hi = review_query.filters(form)
+        eins = _filters.eins(form)
+        if resolved:
+            review_query.ensure_enhanced_objects(conn)
+            statement = _build_enhanced_sql(return_all, eins, state, lo, hi, reviewed=review_query.exists(conn))
+        else:
+            statement = review_query.received_sql(_SQL_LEGACY, return_all, eins, state, lo, hi)
+        yield from review_query.stream(conn, [statement], BASE_HEADERS, prefix="grantor_",
+                                   recipients=resolved, project=project, limit=limit)
 
 
-def _query_enhanced(eins: List[str], return_all: bool, state: Optional[str],
-                    min_year: Optional[int], max_year: Optional[int]) -> List[Tuple]:
-    conn = connect_ro()
-    _ensure_enhanced_objects(conn)
-    sql, params = _build_enhanced_sql(return_all, eins, state, min_year, max_year, reviewed=review_query.exists(conn))
-    cur = conn.execute(sql, params)
-    return cur.fetchall()
+def profile_rows(ein):
+    # Deep Dive ranks the raw payment labels before completing only its top five.
+    form = {"ein_list": ein, "use_resolved_grants": "on"}
+    return headers_for_form(form), list(_rows(form, project=False))
 
 
 def run(form):
-    eins = _parse_eins(form)
-    return_all, use_resolved, state, min_year, max_year = _parse_filters(form)
-    if use_resolved:
-        rows = _query_enhanced(eins, return_all, state, min_year, max_year)
-    else:
-        rows = _query_legacy(eins, return_all, state, min_year, max_year)
-    return headers_for_form(form), rows
+    return headers_for_form(form), list(_rows(form, limit=preview_limit(form)))
 
 
 def export_rows(form) -> Iterable[Tuple]:
-    eins = _parse_eins(form)
-    return_all, use_resolved, state, min_year, max_year = _parse_filters(form)
-    if use_resolved:
-        return _query_enhanced(eins, return_all, state, min_year, max_year)
-    return _query_legacy(eins, return_all, state, min_year, max_year)
+    return _rows(form)

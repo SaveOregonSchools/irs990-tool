@@ -6,8 +6,9 @@ import sqlite3
 import pytest
 
 import common
+import query_name_index
 from grant_field_stage import FIELDS
-from queries import ask_database, fraud_risk_dashboard, ngo_grants_in, ngo_grants_io, ngo_grants_out
+from queries import people_lookup, ask_database, fraud_risk_dashboard, ngo_grants_in, ngo_grants_io, ngo_grants_out
 from release_bundle import stamp
 
 DONOR, RECIPIENT, OLD = "110000001", "220000002", "330000003"
@@ -19,8 +20,10 @@ def staged(tmp_path, monkeypatch):
     review = tmp_path / "review.db"
     with closing(sqlite3.connect(main)) as db:
         db.executescript("""
+            CREATE TABLE vw_contractors(id INTEGER PRIMARY KEY, filing_id, contractor_name);
             CREATE TABLE returns(filing_id PRIMARY KEY,ein,org_name,dba_name,city,state,zip);
             INSERT INTO returns VALUES('f','110000001','Donor',NULL,'Seattle','WA','98101');
+            ALTER TABLE returns ADD COLUMN tax_year INTEGER DEFAULT 2023;
             CREATE TABLE canonical_by_ein_year(ein,tax_year,filing_id,return_type,return_ts,period_end);
             INSERT INTO canonical_by_ein_year VALUES('110000001',2023,'f','990','2024-01','2023-12');
             CREATE TABLE grants(id INTEGER PRIMARY KEY,filing_id,filer_ein,filer_name,recipient_ein,
@@ -74,6 +77,29 @@ def staged(tmp_path, monkeypatch):
     monkeypatch.setattr(common, "DB_PATH", main)
     monkeypatch.setattr(common, "GRANT_REVIEW_DB_PATH", review)
     yield main, review
+
+
+def test_exact_search_targets_reviewed_payment_ids_and_expires_with_review(staged, monkeypatch, tmp_path):
+    monkeypatch.setattr(query_name_index, "CACHE", tmp_path / "index")
+    form = {"person_name": "Town Arts", "state": "WA", "min_year": "2023"}
+    expected = people_lookup.run(form)
+    assert len(expected[1]) == 2
+    query_name_index.build()
+    assert people_lookup.run(form) == expected
+    with closing(common.connect_ro()) as db:
+        assert query_name_index.attach(db)
+        assert db.execute("SELECT key FROM query_names.recipients WHERE name='TOWN ARTS'").fetchall() == [(3,), (4,)]
+        assert len(db.execute("SELECT * FROM grants_compat_v1 LIMIT 0").description) == 9
+        where = query_name_index.candidate_filter("grants_compat_v1", "t")
+        plan = db.execute("EXPLAIN QUERY PLAN SELECT * FROM temp.grant_search_rows t WHERE " + where,
+                          ("Town Arts",)).fetchall()
+        assert any("SEARCH p USING INTEGER PRIMARY KEY" in row[3] for row in plan)
+    with closing(sqlite3.connect(staged[1])) as db, db:
+        db.execute("UPDATE payment SET recipient_name='New Label' WHERE id=3")
+    with closing(common.connect_ro()) as db:
+        assert not query_name_index.attach(db)
+    assert len(people_lookup.run(form)[1]) == 1
+    assert len(people_lookup.run({"person_name": "New Label"})[1]) == 1
 
 
 @pytest.mark.parametrize("module,mode", [(ngo_grants_in, "received"), (ngo_grants_io, "received"),

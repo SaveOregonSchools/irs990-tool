@@ -223,33 +223,50 @@ predict whether LM-2, LM-3, or LM-4 would have been required. It is labeled
 
 ## OLMS-to-IRS matching
 
-OLMS annual bulk files do not provide EINs. Matching is deterministic and
-explainable:
+OLMS annual bulk files do not provide EINs. The crosswalk builder reads the
+IRS release in one pass. It stores identities that match an OLMS name or
+payment counterparty and keeps different filed locations for the same EIN.
 
-- exact normalized OLMS name plus ZIP5 and a unique EIN is very high confidence;
-- exact normalized name plus city/state and a unique EIN is high confidence;
-- exact name plus state or ambiguous strong candidates remain review rows;
-- fuzzy name alone is never auto-accepted.
+Version 2 uses legal names and explicit DBAs from the same filing and EIN.
+For ambiguous older filings the builder checks the original XML header
+through the source inventory. It skips bare suffixes such as “Inc” as
+stand-alone targets. An unverified first line can lead to review. A legacy
+second line alone cannot establish an alias.
 
-Local numbers are retained during normalization. Affiliation alone is never an
-organization name. Because the main IRS `returns` table may be very large and
-lacks a name index, the builder makes one streaming read-only pass and retains
-only identities whose normalized names occur in OLMS targets. It persists the
-small candidate/audit layer, not a copy of IRS returns.
+Automatic union links require one eligible EIN with an exact normalized name
+and a matching ZIP5 or city and state. The builder also checks a union name
+followed by “Local” and the positive OLMS local number when the designation
+is LU. A district or council number never generates a local name.
 
-Results live in `irs_matches`; `v_accepted_irs_matches` exposes one accepted EIN
-per `F_NUM`. Multiple F_NUMs may legitimately map to the same EIN. Durable
-`accept`, `reject`, and `unmatch` actions live in
-`config/olms_irs_match_overrides.csv` and override automation.
+The audit retains candidates that need a decision. Examples include a parent
+name shared by numbered units, conflicting local numbers, geographic labels,
+ambiguous strong locations and filings marked 501(c)(3) that may identify an
+employer. These checks are conservative review signals. They do not settle an
+organization’s identity. A manual decision can still establish the link.
+
+The OLMS / IRS Match Audit and its CSV retain the matched candidate label
+and show its source, legal name, supporting filing ID and matcher version.
+Older databases show blanks for missing evidence. Rebuilding a staged
+crosswalk applies the new logic. Opening the application does not rewrite an
+existing crosswalk. Compare changes by F_NUM and counterparty ID before
+selecting a new release.
+
+The table `irs_matches` stores decisions and `v_accepted_irs_matches` exposes
+one accepted EIN per `F_NUM`. Multiple F_NUMs may legitimately map to the same
+EIN. Durable `accept`, `reject` and `unmatch` actions in
+`config/olms_irs_match_overrides.csv` take precedence over automation.
 
 ## Counterparties and payments
 
 Only `PAYER_PAYEE_TYPE=1002` payees feed paid-out research. Counterparty IDs are
 deterministic hashes of exact normalized name plus ZIP5, exact normalized name
 plus city/state, or a clearly marked weaker name-only signature. Original
-aliases remain in `counterparty_aliases`. Exact name plus strong location can
-optionally connect a counterparty to a unique IRS EIN; unmatched vendors,
-individuals, and organizations are normal.
+aliases remain in `counterparty_aliases`. An exact legal name plus ZIP5 or
+city and state can connect a counterparty to a unique EIN. DBA-only matches
+require both ZIP5 and city and state. A conflicting EIN with location evidence
+blocks automatic selection. The employer check for unions does not apply to
+payment recipients. A refresh removes unsupported automatic links while
+preserving manual assignments.
 
 The accounting separation is enforced in views:
 

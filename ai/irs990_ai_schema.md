@@ -15,7 +15,9 @@ Generate one SQLite query for the IRS 990 research database.
 - Prefer clear aliases and readable output columns.
 - Use `COALESCE(x,0)` when adding nullable money fields.
 - Use `NULLIF(x,0)` when dividing by a value that could be zero.
-- For name searches, use `UPPER(column) LIKE '%NAME%'`.
+- For a filer, prefer the EIN. For a full name use an indexed first-line prefix and check the complete name in `filer_names`. Keep the prefix short enough to fit on line one.
+- Use `filer_names.org_name` for filer labels and `filer_names.dba_name` for verified aliases. A legacy `returns.dba_name` can be a continuation of line one. Never concatenate those legacy fields.
+- For large rankings, rank filing IDs first. Apply LIMIT before fetching names. Queries can check up to 500 distinct legacy XML headers when the database lacks name evidence.
 - For state filters, use 2-letter uppercase state codes, e.g. `r.state = 'OR'`.
 - Do not invent columns such as `revenue`, `year`, `name`, `expenses`, `assets`, or `grant_amount`. Use the exact approved column names.
 
@@ -25,13 +27,28 @@ Use this for most filing/financial questions:
 
 ```sql
 FROM canonical_by_ein_year c
-JOIN returns r ON r.filing_id = c.filing_id
+JOIN filer_names r ON r.filing_id = c.filing_id
 LEFT JOIN core_hot h ON h.filing_id = c.filing_id
 ```
 
 `canonical_by_ein_year` gives one canonical filing per EIN per tax year. Prefer it when filtering by year or comparing years.
 
 ## Approved tables/views
+
+### filer_names r
+
+One row per filing with the best available legal name, a verified DBA when available, and the raw first line. If the full name cannot be verified, `org_name` retains the first line.
+
+`filing_id`, `ein`, `first_line`, `org_name`, `dba_name`, `return_type`, `tax_year`, `period_end`, `city`, `state`, `zip`, `website`
+
+```sql
+SELECT r.ein, r.org_name, r.tax_year
+FROM filer_names r
+WHERE r.first_line LIKE 'INSTITUTE FOR EDUCATIONAL%'
+  AND r.org_name LIKE 'INSTITUTE FOR EDUCATIONAL LEADERSHIP%'
+ORDER BY r.tax_year DESC
+LIMIT 25;
+```
 
 ### returns r
 
@@ -41,7 +58,7 @@ Columns:
 `filing_id`, `ein`, `org_name`, `dba_name`, `return_type`, `tax_year`, `period_end`, `city`, `state`, `zip`, `website`
 
 Use for:
-organization identity, filer EIN, filer name, filer state/city, filing type.
+Raw filing values when explicitly requested. Prefer `filer_names` for readable organization names.
 
 ### canonical_by_ein_year c
 
@@ -199,7 +216,7 @@ When calculating percentage growth, exclude or protect zero/blank starting value
 
 ### Core financial filters
 
-Use `returns` + `canonical_by_ein_year` + `core_hot`.
+Use `filer_names` + `canonical_by_ein_year` + `core_hot`.
 
 Example:
 
@@ -212,7 +229,7 @@ SELECT
   h.government_grants,
   h.total_revenue
 FROM canonical_by_ein_year c
-JOIN returns r ON r.filing_id = c.filing_id
+JOIN filer_names r ON r.filing_id = c.filing_id
 JOIN core_hot h ON h.filing_id = c.filing_id
 WHERE r.state = 'OR'
   AND c.tax_year = 2022
@@ -233,7 +250,7 @@ WITH rev_2018 AS (
     r.state,
     h.total_revenue AS revenue_2018
   FROM canonical_by_ein_year c
-  JOIN returns r ON r.filing_id = c.filing_id
+  JOIN filer_names r ON r.filing_id = c.filing_id
   JOIN core_hot h ON h.filing_id = c.filing_id
   WHERE c.tax_year = 2018
     AND h.total_revenue IS NOT NULL
@@ -245,7 +262,7 @@ rev_2024 AS (
     r.state,
     h.total_revenue AS revenue_2024
   FROM canonical_by_ein_year c
-  JOIN returns r ON r.filing_id = c.filing_id
+  JOIN filer_names r ON r.filing_id = c.filing_id
   JOIN core_hot h ON h.filing_id = c.filing_id
   WHERE c.tax_year = 2024
     AND h.total_revenue IS NOT NULL
@@ -282,7 +299,7 @@ WITH y1 AS (
     h.net_assets_eoy,
     h.employees_count
   FROM canonical_by_ein_year c
-  JOIN returns r ON r.filing_id = c.filing_id
+  JOIN filer_names r ON r.filing_id = c.filing_id
   JOIN core_hot h ON h.filing_id = c.filing_id
   WHERE c.tax_year = 2018
 ),
@@ -298,7 +315,7 @@ y2 AS (
     h.net_assets_eoy,
     h.employees_count
   FROM canonical_by_ein_year c
-  JOIN returns r ON r.filing_id = c.filing_id
+  JOIN filer_names r ON r.filing_id = c.filing_id
   JOIN core_hot h ON h.filing_id = c.filing_id
   WHERE c.tax_year = 2024
 )
@@ -337,9 +354,9 @@ SELECT
   h.net_assets_eoy,
   h.employees_count
 FROM canonical_by_ein_year c
-JOIN returns r ON r.filing_id = c.filing_id
+JOIN filer_names r ON r.filing_id = c.filing_id
 JOIN core_hot h ON h.filing_id = c.filing_id
-WHERE UPPER(r.org_name) LIKE '%FOUNDATION%'
+WHERE r.ein = '521198450'
 ORDER BY c.tax_year, r.org_name
 LIMIT 500;
 ```
@@ -350,39 +367,25 @@ Use this pattern when the user asks for the latest or most recent filing for eac
 
 ```sql
 WITH ranked AS (
-  SELECT
-    c.ein,
-    r.org_name,
-    r.state,
-    c.tax_year,
-    c.return_type,
-    c.period_end,
-    h.total_revenue,
+  SELECT c.ein, c.filing_id, c.tax_year, c.return_type, c.period_end,
     ROW_NUMBER() OVER (
       PARTITION BY c.ein
       ORDER BY c.tax_year DESC, c.return_ts DESC, c.filing_id DESC
     ) AS rn
   FROM canonical_by_ein_year c
-  JOIN returns r ON r.filing_id = c.filing_id
-  LEFT JOIN core_hot h ON h.filing_id = c.filing_id
 )
-SELECT
-  ein,
-  org_name,
-  state,
-  tax_year,
-  return_type,
-  period_end,
-  total_revenue
-FROM ranked
-WHERE rn = 1
-ORDER BY org_name
+SELECT c.ein, r.org_name, r.state, c.tax_year, c.return_type, c.period_end, h.total_revenue
+FROM ranked c
+JOIN filer_names r ON r.filing_id = c.filing_id
+LEFT JOIN core_hot h ON h.filing_id = c.filing_id
+WHERE c.rn = 1
+ORDER BY c.ein
 LIMIT 500;
 ```
 
 ### Grants paid by an organization
 
-Search the filer/grantor in `returns`.
+Search the filer or grantor in `filer_names`.
 
 ```sql
 SELECT
@@ -395,9 +398,9 @@ SELECT
   COALESCE(g.cash_amount,0) + COALESCE(g.noncash_amount,0) AS total_amount,
   g.purpose
 FROM canonical_by_ein_year c
-JOIN returns r ON r.filing_id = c.filing_id
+JOIN filer_names r ON r.filing_id = c.filing_id
 JOIN grants_compat_v1 g ON g.filing_id = c.filing_id
-WHERE UPPER(r.org_name) LIKE '%THE CONTINGENT%'
+WHERE r.first_line LIKE 'THE CONTINGENT%' AND r.org_name LIKE 'THE CONTINGENT%'
 ORDER BY c.tax_year DESC, total_amount DESC
 LIMIT 500;
 ```
@@ -418,7 +421,7 @@ SELECT
   g.purpose
 FROM grants_compat_v1 g
 JOIN canonical_by_ein_year c ON c.filing_id = g.filing_id
-JOIN returns r ON r.filing_id = g.filing_id
+JOIN filer_names r ON r.filing_id = g.filing_id
 WHERE UPPER(g.recipient_name) LIKE '%OREGON%'
 ORDER BY total_amount DESC
 LIMIT 500;
@@ -432,14 +435,22 @@ SELECT
   r.org_name,
   r.state,
   c.tax_year,
-  vc.contractor_name,
+  CASE
+    WHEN NULLIF(TRIM(vc.business_name_line1_txt),'') IS NULL THEN vc.contractor_name
+    WHEN NULLIF(TRIM(vc.business_name_line2_txt),'') IS NULL
+      OR TRIM(vc.business_name_line1_txt) = TRIM(vc.business_name_line2_txt) COLLATE NOCASE
+    THEN TRIM(vc.business_name_line1_txt)
+    ELSE TRIM(vc.business_name_line1_txt) ||
+      CASE WHEN TRIM(vc.business_name_line1_txt) LIKE '%-' THEN '' ELSE ' ' END ||
+      TRIM(vc.business_name_line2_txt)
+  END AS contractor_name,
   vc.services_desc,
   vc.compensation_amt,
   vc.city,
   vc.region,
   vc.country
 FROM canonical_by_ein_year c
-JOIN returns r ON r.filing_id = c.filing_id
+JOIN filer_names r ON r.filing_id = c.filing_id
 JOIN vw_contractors vc ON vc.filing_id = c.filing_id
 WHERE r.state = 'OR'
   AND c.tax_year = 2023
@@ -460,7 +471,7 @@ SELECT
   o.comp_from_related,
   o.other_compensation
 FROM canonical_by_ein_year c
-JOIN returns r ON r.filing_id = c.filing_id
+JOIN filer_names r ON r.filing_id = c.filing_id
 JOIN officers o ON o.filing_id = c.filing_id
 WHERE UPPER(o.person_name) LIKE '%JANE DOE%'
 ORDER BY c.tax_year DESC, r.org_name
@@ -482,16 +493,16 @@ SELECT
   sr.controlled_organization_ind,
   sr.primary_activities_txt
 FROM canonical_by_ein_year c
-JOIN returns r ON r.filing_id = c.filing_id
+JOIN filer_names r ON r.filing_id = c.filing_id
 JOIN sched_r_related_orgs_expanded sr ON sr.filing_id = c.filing_id
-WHERE UPPER(r.org_name) LIKE '%FOUNDATION%'
+WHERE r.ein = '521198450'
 ORDER BY c.tax_year DESC, related_name
 LIMIT 500;
 ```
 
 ## Interpretation notes
 
-- “Nonprofit,” “organization,” “filer,” or “grantor” usually means `returns`.
+- “Nonprofit,” “organization,” “filer,” or “grantor” usually means `filer_names`.
 - “Recipient,” “grantee,” or “grant received” usually means `grants_compat_v1`.
 - “Revenue” usually means `core_hot.total_revenue`.
 - “Expenses” usually means `core_hot.total_expenses`.
@@ -505,7 +516,7 @@ LIMIT 500;
 - “Contractor,” “vendor,” or “services” usually means `vw_contractors`.
 - “Related org,” “controlled org,” “Schedule R,” or “disregarded entity” usually means `sched_r_related_orgs_expanded`.
 - For years, prefer `canonical_by_ein_year.tax_year`.
-- For filer state, use `returns.state`.
+- For filer state, use `filer_names.state`.
 - For recipient state, use `grants_compat_v1.state`.
 - For return type, use `canonical_by_ein_year.return_type` unless the query is only using `returns`.
 - For period end, use `canonical_by_ein_year.period_end` unless the query is only using `returns`.

@@ -315,6 +315,58 @@ database.
 Query modules are discovered from `queries/` and reloaded when their files
 change. See [Query Module Guide](queries/README.md) for the plugin contract.
 
+### Organization names
+
+Form 990 reports and CSV exports resolve each name against its own filing ID
+and EIN. The importer stores verified corrections and explicit DBAs separately.
+For ambiguous older returns the lookup checks the original XML header through
+the source inventory. If that evidence is missing, the first line remains
+unchanged. An unverified second field never becomes a search alias.
+
+Nonprofit Deep Dive, Fraud & Risk Indicators and Find EINs by Organization Name
+start with the indexed first line, including possible line breaks. The optional
+grant-work index helps find words inside a name and alternate candidates.
+Candidates must match a filing in the active release. The bulk finder keeps
+historical filings, state and year filters, and optional fuzzy matching.
+
+Grant reports preserve the original payee fields and match decisions. Enhanced
+results expand a matching first line using that year's canonical filing and
+keep distinct aliases such as PVJOBS. Contractor and Schedule R names use both
+explicit business-name lines. The risk dashboard checks both contractor lines
+before counting a shared contractor and flags conflicting names in historical
+indexed evidence. Opening the console leaves stored links untouched. The
+[OLMS matching guide](docs/olms.md#olms-to-irs-matching) covers changes made
+when rebuilding the OLMS crosswalk.
+
+Ask Database exposes the read-only `filer_names` view alongside raw `returns`.
+Prefer an EIN or a short `first_line LIKE '...%'` filter before checking
+`org_name`. A single SQL request can verify up to 500 legacy XML headers.
+The three grant reports read full CSV exports in batches. The combined report
+applies its row cap to paid and then received payments before deduplication.
+Removing duplicates uses a private temporary SQLite file keyed on all original
+output fields. A very large export can require extra temporary disk space.
+
+### Optional exact-name index
+
+Run this in the application environment after selecting a new IRS release, or
+with the staged release's matching `IRS_DB_PATH` and `IRS_GRANT_REVIEW_DB_PATH`.
+
+```sh
+python query_name_index.py
+```
+
+The builder reads the selected databases once and publishes a local index in
+`cache/query-names/`. Allow room for the index and temporary sorting files.
+On a release with 22 million reviewed payments the index used about 870 MiB.
+Keep it local. The builder reuses an existing index for the same inputs.
+
+People Lookup uses the index to find exact contractor and recipient names.
+The risk dashboard also uses it for shared contractors. Each query verifies
+candidate rows against the current source. Substring searches retain their
+original behavior. A missing or outdated index falls back to querying the
+source directly. Rebuild on each host after changing either database to
+restore indexed speed.
+
 The **Fraud & Risk Indicators** page can run in local-only or live-source mode.
 Live mode checks the Federal Audit Clearinghouse (FAC), exact-UEI USAspending
 and SAM.gov records reached through FAC, OpenFEC committee candidates, and the
@@ -368,9 +420,9 @@ before running the workflow. It can take many hours.
 | Artifact | Required to run queries? | Notes |
 |---|---:|---|
 | `irs990.db` | Yes | Main application data and final enhanced grant results. |
-| `irs990_sources.db` | Only for XML downloads | Regenerable inventory of the original XML tree. |
-| Original XML tree | Only for XML downloads/updates | Keep outside Git; configure with `IRS_XML_ROOT`. |
-| `grant_matching_work.db` | No | Preserve to continue enhanced matching without rebuilding working tables. |
+| `irs990_sources.db` | Only for XML downloads | Also locates headers for legacy organization names. |
+| Original XML tree | Only for XML downloads/updates | Configure `IRS_XML_ROOT` to verify legacy name continuations. Keep outside Git. |
+| `grant_matching_work.db` | No | Speeds up name searches when the full-text index is available. Preserve for enhanced matching. |
 | `olms.db` | Only for OLMS modules | Rebuildable OLMS sidecar; never commit it. |
 | Unpacked OLMS annual folders | Only for OLMS rebuilds/refreshes | Keep outside Git; configure with `OLMS_DATA_ROOT`. |
 | `eo-bmf/` | No | Required when rebuilding the enhanced identity layer. |
