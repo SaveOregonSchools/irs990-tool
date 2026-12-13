@@ -1,0 +1,56 @@
+<svg xmlns="http://www.w3.org/2000/svg">
+  <symbol id="landmark" viewBox="0 0 24 24">
+    <path d="M2 8 12 3l10 5H2Zm3 3v6m4.5-6v6m5-6v6m4.5-6v6M2 20h20"/>
+  </symbol>
+  <symbol id="check" viewBox="0 0 24 24">
+    <circle cx="12" cy="12" r="9"/><path d="m8 12 2.7 2.8L16 9"/>
+  </symbol>
+  <symbol id="grid" viewBox="0 0 24 24">
+    <rect x="3" y="3" width="7" height="7" rx="1.4"/><rect x="14" y="3" width="7" height="7" rx="1.4"/>
+    <rect x="3" y="14" width="7" height="7" rx="1.4"/><rect x="14" y="14" width="7" height="7" rx="1.4"/>
+  </symbol>
+  <symbol id="list" viewBox="0 0 24 24"><path d="M3 5h1m4 0h13M3 12h1m4 0h13M3 19h1m4 0h13"/></symbol>
+  <symbol id="search" viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="7"/><path d="m16 16 5 5"/></symbol>
+  <symbol id="arrow" viewBox="0 0 24 24"><path d="M5 12h14m-6-6 6 6-6 6"/></symbol>
+  <symbol id="play" viewBox="0 0 24 24"><path d="M6 4.7q0-1.4 1.2-.7l12 7.3q1.2.7 0 1.4l-12 7.3q-1.2.7-1.2-.7Z"/></symbol>
+  <symbol id="download" viewBox="0 0 24 24"><path d="M12 3v12m-5-5 5 5 5-5M3 15v4q0 2 2 2h14q2 0 2-2v-4"/></symbol>
+  <symbol id="lock" viewBox="0 0 24 24"><rect x="4" y="10" width="16" height="11" rx="2"/><path d="M7 10V7a5 5 0 0 1 10 0v3m-5 5v2"/></symbol>
+  <symbol id="module" viewBox="0 0 24 24"><path d="m2 7 10-5 10 5-10 5Zm0 5 10 5 10-5M2 17l10 5 10-5"/></symbol>
+  <symbol id="nonprofit_deep_dive" viewBox="0 0 24 24">
+    <path d="M3 21V5q0-2 2-2h9q2 0 2 2v4m-9-2h1m3 0h1m-5 4h1m-1 4h1M2 21h9"/><circle cx="15.5" cy="15" r="4.5"/><path d="m19 18 3 3"/>
+  </symbol>
+  <symbol id="ngo_ein_by_name" viewBox="0 0 24 24">
+    <circle cx="10.2" cy="10.2" r="7.4"/><path d="m15.7 15.7 5.5 5.5M7 9h6.4m-6.4 3h4"/>
+  </symbol>
+  <symbol id="ngo_grants_io" viewBox="0 0 24 24"><path d="M3 7h17l-4-4m4 14H3l4 4M20 7l-4 4M3 17l4-4"/></symbol>
+  <symbol id="fraud_risk_dashboard" viewBox="0 0 24 24">
+    <path d="M4 5q4 0 8-3 4 3 8 3v6q0 7-8 11-8-4-8-11Zm8 3v4m0 3v.3"/>
+  </symbol>
+  <symbol id="ngo_contractors_out" viewBox="0 0 24 24">
+    <rect x="2.5" y="6.5" width="19" height="14" rx="2"/><path d="M8 6V4q0-1 1-1h6q1 0 1 1v2M3 11q9 4 18 0m-9 1v3"/>
+  </symbol>
+  <symbol id="lobbying_political_activity" viewBox="0 0 24 24">
+    <path d="M3 9h4q6 0 11-5v15q-5-5-11-5H3q-1 0-1-1v-3q0-1 1-1Zm4 0v5m-2 0 2 7h3l-2-7m13-5q2 2.5 0 5"/>
+  </symbol>
+  <symbol id="federal_lobbying" viewBox="0 0 24 24"><path d="M2 21h20M5 17v-5m5 5v-5m4 5v-5m5 5v-5M3 9h18M6 9a6 6 0 0 1 12 0m-6-6V1"/></symbol>
+  <symbol id="ask_database" viewBox="0 0 24 24"><path d="M20 4q2 0 2 2v10q0 2-2 2H9l-6 4V6q0-2 2-2Zm-10 6a2.4 2.4 0 1 1 3.7 2q-1.3.7-1.3 1.4m0 2v.1"/></symbol>
+  <symbol id="ngo_related_orgs_sched_r" viewBox="0 0 24 24">
+    <rect x="9" y="2" width="6" height="6" rx="1.5"/><rect x="2" y="15" width="6" height="6" rx="1.5"/><rect x="16" y="15" width="6" height="6" rx="1.5"/><path d="M12 8v4m-7 3v-3h14v3"/>
+  </symbol>
+  <symbol id="people_lookup_v2" viewBox="0 0 24 24">
+    <circle cx="9" cy="7.5" r="4"/><path d="M2 21a7 7 0 0 1 11-6"/><circle cx="17" cy="16" r="3.5"/><path d="m19.5 18.5 3 3"/>
+  </symbol>
+  <symbol id="ngo_core_data_lookup" viewBox="0 0 24 24"><ellipse cx="12" cy="6" rx="8.5" ry="3.5"/><path d="M3.5 6v12a8.5 3.5 0 0 0 17 0V6m0 6a8.5 3.5 0 0 1-17 0"/></symbol>
+  <symbol id="ngo_grants_in" viewBox="0 0 24 24"><path d="M19 4 5 18m0-11v11h11"/></symbol>
+  <symbol id="ngo_grants_out" viewBox="0 0 24 24"><path d="M5 19 19 5M8 5h11v11"/></symbol>
+  <symbol id="filings_by_eins" viewBox="0 0 24 24"><path d="M5 2h9l5 5v15H5Zm8 0v6h6M9 12h6m-6 4h4"/></symbol>
+  <symbol id="olms_union_deep_dive" viewBox="0 0 24 24"><circle cx="9" cy="8" r="4"/><path d="M2 21a7 7 0 1 1 14 0m0-17a4 4 0 0 1 0 8m2 3q4 1 4 6"/></symbol>
+  <symbol id="olms_filing_compliance" viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="16" rx="2"/><path d="M3 10h18M8 3v4m8-4v4m-7 8 2 2 4-4"/></symbol>
+  <symbol id="olms_grants_paid" viewBox="0 0 24 24"><rect x="2" y="5" width="20" height="14" rx="2"/><circle cx="12" cy="12" r="3.5"/><path d="M5 12h.2m13.6 0h.2"/></symbol>
+  <symbol id="olms_vendors_paid" viewBox="0 0 24 24"><path d="M2 9 5 3h14l3 6a3.3 3.3 0 0 1-6.6 0 3.4 3.4 0 0 1-6.8 0A3.3 3.3 0 0 1 2 9Zm2 3v9h16v-9m-10 9v-6h4v6"/></symbol>
+  <symbol id="olms_counterparty_explorer" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><path d="m16 8-2 6-6 2 2-6Z"/></symbol>
+  <symbol id="olms_irs_match_audit" viewBox="0 0 24 24"><path d="M8 13a5 5 0 0 0 7 0l5-5a4.2 4.2 0 0 0-6-6l-3 3m5 6a5 5 0 0 0-7 0l-5 5a4.2 4.2 0 0 0 6 6l3-3"/></symbol>
+  <symbol id="stats" viewBox="0 0 24 24"><path d="M3 3v18h18M8 16v-5m5 5V4m5 12V8"/></symbol>
+  <symbol id="data_import" viewBox="0 0 24 24"><path d="M12 15V3m-5 5 5-5 5 5M3 15v4q0 2 2 2h14q2 0 2-2v-4"/></symbol>
+  <symbol id="olms_import_audit" viewBox="0 0 24 24"><rect x="5" y="4" width="14" height="18" rx="2"/><rect x="9" y="2" width="6" height="4" rx="1"/><path d="m9 14 2 2 5-5"/></symbol>
+</svg>

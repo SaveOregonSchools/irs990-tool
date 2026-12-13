@@ -212,7 +212,7 @@ class AppPagesAndStatsTests(unittest.TestCase):
         self.assertIn('class="module-group module-group-maintenance"', body)
         self.assertIn("Select a module from the list below", body)
         self.assertIn("Ask a plain-English question involving nonprofit tax data.", body)
-        self.assertIn("Review statistics of what is in this IRS database.", body)
+        self.assertIn("Check coverage, record counts and freshness across the active databases.", body)
         self.assertIn("Fixture Query", body)
         self.assertIn("Runs a fixture query for tests.", body)
         self.assertIn("save-oregon-schools-logo.png", body)
@@ -224,6 +224,52 @@ class AppPagesAndStatsTests(unittest.TestCase):
         self.assertNotIn("Select the module to open", body)
         self.assertNotIn("Choose a research module", body)
         self.assertNotIn("Preview row limit", body)
+
+    def test_directory_links_counts_and_assets_follow_the_installed_modules_and_mount(self):
+        client = app_module.app.test_client()
+        body = client.get("/", environ_overrides={"SCRIPT_NAME": "/irs990"}).get_data(as_text=True)
+        self.assertIn('name="viewport"', body)
+        self.assertIn('href="/irs990/static/console.css"', body)
+        self.assertIn('src="/irs990/static/directory.js"', body)
+        self.assertIn('href="/irs990/static/icons.svg#module"', body)
+        self.assertIn('aria-label="Search modules"', body)
+        self.assertIn('All modules <span>6</span>', body)
+        self.assertIn('IRS 990 <span>4</span>', body)
+        self.assertIn('Data maintenance <span>2</span>', body)
+        self.assertNotIn('data-filter="olms"', body)
+        for key in app_module.REGISTRY:
+            self.assertEqual(body.count(f'href="/irs990/query/{key}"'), 1)
+        for filename in ("console.css", "directory.js", "icons.svg", "cascades.svg"):
+            with client.get("/static/" + filename) as response:
+                self.assertEqual(response.status_code, 200)
+                self.assertTrue(response.data)
+
+    def test_profile_actions_are_unique_and_previous_values_are_escaped(self):
+        from queries import nonprofit_deep_dive, olms_union_deep_dive, fraud_risk_dashboard
+
+        client = app_module.app.test_client()
+        for module in (nonprofit_deep_dive, olms_union_deep_dive, fraud_risk_dashboard):
+            key = module.META["key"]
+            with self.subTest(key=key), patch.dict(app_module.REGISTRY, {key: module}):
+                body = client.get(
+                    "/query/" + key,
+                    query_string={"ein": "123456789", "org_search": 'A & B"><b>test</b>'},
+                ).get_data(as_text=True)
+                self.assertEqual(body.count(f'>{module.RUN_BUTTON_LABEL}</button>'), 1)
+                self.assertEqual(body.count('name="_action" value="search_org"'), 1)
+                self.assertIn('value="123456789"', body)
+                self.assertIn('A &amp; B&quot;&gt;&lt;b&gt;test&lt;/b&gt;', body)
+
+    def test_reviewed_release_keeps_import_read_only(self):
+        client = app_module.app.test_client()
+        with patch.object(app_module.common, "GRANT_REVIEW_DB_PATH", Path("reviewed.db")):
+            response = client.get("/data-import")
+            self.assertEqual(response.status_code, 200)
+            self.assertIn("Read-only release", response.get_data(as_text=True))
+            self.assertNotIn("Start Data Import", response.get_data(as_text=True))
+            with patch.object(app_module.DATA_IMPORT_MANAGER, "start") as start:
+                self.assertEqual(client.post("/data-import", data={"confirm": "on"}).status_code, 403)
+                start.assert_not_called()
 
     def test_home_menu_matches_requested_groups_and_order(self):
         actual = {
@@ -321,6 +367,23 @@ class AppPagesAndStatsTests(unittest.TestCase):
         self.assertIn('href="/irs990/"', body)
         self.assertIn("submittedAction.name = submitter.name", body)
         self.assertIn("submittedAction.value = submitter.value", body)
+
+    def test_result_columns_and_wrapped_names_stay_aligned_with_or_without_sql(self):
+        client = app_module.app.test_client()
+        for key in ("fixture_query", "ask_database"):
+            headers = ["ein", "org_name"]
+            row = ["521198450", "Institute for Educational Leadership"]
+            if key == "ask_database":
+                headers.insert(0, "generated_sql")
+                row.insert(0, "SELECT ein, org_name FROM returns LIMIT 1")
+            with self.subTest(key=key), patch.object(
+                app_module.REGISTRY[key], "run", return_value=(headers, [tuple(row)])
+            ):
+                body = client.post("/query/" + key, data={"_limit": "1"}).get_data(as_text=True)
+                self.assertEqual(body.count('<th scope="col">'), 2)
+                self.assertNotIn(">generated_sql</th>", body)
+                self.assertEqual(body.count("SELECT ein, org_name"), int(key == "ask_database"))
+                self.assertIn('class="org-name" title="Institute for Educational Leadership"', body)
 
     def test_pdf_query_hides_generic_preview_and_csv_controls(self):
         client = app_module.app.test_client()

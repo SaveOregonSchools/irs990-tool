@@ -14,6 +14,7 @@ from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 from common import ReportRows, attach_grant_work_ro, connect_ro, grant_review_cache_key, normalize_eins, request_result
 import query_name_index
 from queries._links import query_url
+from queries._profile_fields import profile_fields
 from queries import _grant_review_query as review_query
 from queries._risk_external import fetch_external_checks
 from queries._risk_network import (
@@ -50,6 +51,7 @@ HIDE_PREVIEW_LIMIT = True
 HIDE_CSV_EXPORT = True
 DISABLE_ROW_LIMIT = True
 PDF_EXPORT = True
+INLINE_RUN_BUTTON = True
 RUN_BUTTON_LABEL = "Analyze EIN"
 
 
@@ -147,33 +149,16 @@ def _attach_optional_sidecar(conn) -> bool:
 
 def render_fields(form) -> str:
     f = form or {}
-    val = f.get("ein", "") or f.get("ein_list", "")
-    org_search = f.get("org_search", "")
     external_mode = f.get("external_mode", "live")
-    return f"""
-    <div class="row risk-search-fields" style="display:flex; gap:16px; flex-wrap:wrap; align-items:flex-end;">
-      <div>
-        <label for="ein"><b>Known EIN:</b></label><br>
-        <input id="ein" name="ein" value="{_h(val)}" placeholder="e.g. 12-3456789" style="width:220px;">
-      </div>
-      <div>
-        <label for="org_search"><b>Find EIN by organization name:</b></label><br>
-        <input id="org_search" name="org_search" value="{_h(org_search)}" placeholder="e.g. Learning Policy" style="width:min(520px, 100%);">
-      </div>
-      <div>
-        <button type="submit" name="_action" value="search_org">Search Name</button>
-      </div>
-      <div>
-        <label for="external_mode"><b>External checks:</b></label><br>
-        <select id="external_mode" name="external_mode" style="min-width:250px;">
-          <option value="live" {'selected' if external_mode == 'live' else ''}>Run configured live APIs</option>
-          <option value="local" {'selected' if external_mode == 'local' else ''}>Local data only</option>
-        </select>
-      </div>
+    return profile_fields(f, RUN_BUTTON_LABEL, "Learning Policy") + f"""
+    <div class="external-checks">
+      <label for="external_mode">External checks</label>
+      <select id="external_mode" name="external_mode">
+        <option value="live" {'selected' if external_mode == 'live' else ''}>Run configured live APIs</option>
+        <option value="local" {'selected' if external_mode == 'local' else ''}>Local data only</option>
+      </select>
+      <p class="note">Live mode checks public federal sources. FAC, SAM, and FEC require API keys. LDA permits anonymous access. Unavailable sources are reported explicitly.</p>
     </div>
-    <p class="note" style="margin:8px 0 0;">
-      Live mode checks public federal sources. FAC, SAM, and FEC require API keys; LDA permits anonymous access. Unavailable sources are reported explicitly.
-    </p>
     """
 
 
@@ -3124,10 +3109,10 @@ def _render_search_results(report: Dict) -> str:
             rendered.append(f"""
             <tr>
               <td>{_h(item.get("org_name"))}</td>
-              <td>{_h(item.get("ein"))}</td>
-              <td>{_h(city_state)}</td>
-              <td>{_h(item.get("tax_year"))}</td>
-              <td>{_h(item.get("return_type"))}</td>
+              <td data-label="EIN">{_h(item.get("ein"))}</td>
+              <td data-label="City, State">{_h(city_state)}</td>
+              <td data-label="Latest Year">{_h(item.get("tax_year"))}</td>
+              <td data-label="Filing Type">{_h(item.get("return_type"))}</td>
               <td>
                 <form method="post" action="{_h(query_url('fraud_risk_dashboard'))}" style="margin:0;">
                   <input type="hidden" name="qkey" value="fraud_risk_dashboard">
@@ -3611,10 +3596,10 @@ def _network_rows(connections: List[Dict], subject_ein: str) -> str:
         rows.append(f"""
         <tr>
           <td>{_h(item.get('name'))}<div class="muted">{_h(item.get('ein'))}</div></td>
-          <td>{_relationship_badges(item.get('relationships') or set())}</td>
-          <td>{_h(year_text)}</td>
-          <td>{''.join(amount_lines)}</td>
-          <td>{evidence}</td>
+          <td data-label="Relationship">{_relationship_badges(item.get('relationships') or set())}</td>
+          <td data-label="Years">{_h(year_text)}</td>
+          <td data-label="Amounts by relationship">{''.join(amount_lines)}</td>
+          <td data-label="Evidence">{evidence}</td>
           <td>{analyze}</td>
         </tr>
         """)
@@ -3781,7 +3766,7 @@ def _network_panel(network: Dict, org_name: str, subject_ein: str) -> str:
           <span style="--legend:#647084">Contractor</span><span style="--legend:#b42318">Multiple signals</span>
         </div>
       </div>
-      <div class="table-scroll"><table class="risk-table network-table">
+      <div class="table-scroll"><table class="risk-table network-table connections">
         <thead><tr><th>Connected entity</th><th>Relationship</th><th>Years</th><th>Amounts by relationship</th><th>Evidence</th><th></th></tr></thead>
         <tbody>{_network_rows(connections, subject_ein)}</tbody>
       </table></div>

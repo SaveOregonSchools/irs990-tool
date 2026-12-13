@@ -1,0 +1,51 @@
+{% macro icon(name) -%}
+  <svg class="icon" aria-hidden="true" focusable="false"><use href="{{ url_for('static', filename='icons.svg') }}#{{ name }}"></use></svg>
+{%- endmacro %}
+{% macro page_heading(key, name) -%}
+  <h1 class="page-heading"><span class="tile-icon" data-icon="{{ key }}">{{ icon(key) }}</span>{{ name }}</h1>
+{%- endmacro %}
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{{ title }}</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='console.css') }}">
+  {% block head %}{% endblock %}
+</head>
+<body{% if qkey in ['ask_database', 'ask_database_v1', 'ask_database_v2'] %} class="ask-db"{% endif %}>
+<a class="skip" href="#main">Skip to content</a>
+<header class="site-header">
+  <div class="wrap masthead">
+    <a class="home-link" href="{{ url_for('home') }}" aria-label="Home">
+      <span class="app-mark">{{ icon('landmark') }}</span>IRS 990 &amp; OLMS
+    </a>
+    {% if grant_review_preview %}<span class="review-status">{{ icon('check') }}Reviewed grants</span>{% endif %}
+    <nav aria-label="Main">
+      <a href="{{ url_for('home') }}"{% if request.endpoint == 'home' %} aria-current="page"{% endif %}>{{ icon('grid') }}Modules</a>
+      <a href="{{ url_for('stats_page') }}"{% if request.endpoint == 'stats_page' %} aria-current="page"{% endif %}>{{ icon('stats') }}Statistics</a>
+      <a href="{{ url_for('data_import_page') }}"{% if request.endpoint == 'data_import_page' %} aria-current="page"{% endif %}>{{ icon('data_import') }}Import data</a>
+      {% if toolbox_home_url %}<a class="toolbox-link" href="{{ toolbox_home_url }}">All tools</a>{% endif %}
+    </nav>
+    <a class="brand-link" href="https://www.saveoregonschools.com" aria-label="Save Oregon Schools website">
+      <img class="brand-logo" src="{{ url_for('static', filename='save-oregon-schools-logo.png') }}" alt="Save Oregon Schools">
+    </a>
+  </div>
+</header>
+<main id="main">
+  {% block banner %}{% endblock %}
+  <div class="wrap workspace">
+    {% block content %}{% endblock %}
+  </div>
+</main>
+<footer class="footer">
+  <div class="wrap">
+    <span>Copyright &copy; {{ year }} Save Oregon Schools, LLC.</span>
+    <a href="https://www.saveoregonschools.com">www.saveoregonschools.com</a>
+    <a href="https://github.com/SaveOregonSchools/irs990-tool">Source code</a>
+    <a href="https://github.com/SaveOregonSchools/irs990-tool/blob/main/LICENSE">AGPLv3 license</a>
+    <a href="https://github.com/SaveOregonSchools/irs990-tool/blob/main/TRADEMARKS.md">Trademark notice</a>
+  </div>
+</footer>
+</body>
+</html>

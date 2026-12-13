@@ -91,8 +91,8 @@ def render_fields(form) -> str:
     state_html = "\n".join(state_options)
 
     return f"""
-    <div class="row" style="display:flex; gap:16px; flex-wrap:wrap;">
-      <div style="flex:1 1 320px;">
+    <div class="row grant-options">
+      <div>
         <label><input type="checkbox" id="return_all" name="return_all" {return_all}>
           <b>Return all Non-Profits</b>
         </label>
@@ -100,8 +100,7 @@ def render_fields(form) -> str:
           If checked, the EIN list is ignored; results are optionally filtered by <b>recipient</b> state and/or tax year.
         </div>
       </div>
-      <div style="flex:0 1 260px;">
-        {review_query.form_note()}
+      <div>
         <label><input type="checkbox" id="use_resolved_grants" name="use_resolved_grants" {use_resolved}>
           <b>Use enhanced grant-recipient matching</b>
         </label>
@@ -109,21 +108,24 @@ def render_fields(form) -> str:
           When checked, searches by <code>final_resolved_ein</code> from <code>grant_recipient_resolved_plus_ai_v1</code>.
           When unchecked, uses the original reported <code>recipient_ein</code> from <code>grants_compat_v1</code>.
         </div>
+        {review_query.form_note()}
       </div>
-      <div style="flex:0 1 220px;">
+    </div>
+    <div class="row grant-filters">
+      <div>
         <label for="state"><b>Recipient state filter</b> (2-letter):</label><br>
-        <select id="state" name="state" style="min-width:200px;">{state_html}</select>
+        <select id="state" name="state">{state_html}</select>
         <div style="color:#666; font-size: 90%; margin-top:4px;">
           Leave blank for all states. In enhanced mode this filters on the recipient location reported in the grant row.
         </div>
       </div>
-      <div style="flex:0 1 160px;">
+      <div>
         <label for="min_year"><b>Min tax year</b>:</label><br>
-        <input id="min_year" name="min_year" type="number" inputmode="numeric" value="{min_year}" placeholder="e.g. 2019" style="width:140px;">
+        <input id="min_year" name="min_year" type="number" inputmode="numeric" value="{min_year}" placeholder="e.g. 2019">
       </div>
-      <div style="flex:0 1 160px;">
+      <div>
         <label for="max_year"><b>Max tax year</b>:</label><br>
-        <input id="max_year" name="max_year" type="number" inputmode="numeric" value="{max_year}" placeholder="e.g. 2023" style="width:140px;">
+        <input id="max_year" name="max_year" type="number" inputmode="numeric" value="{max_year}" placeholder="e.g. 2023">
       </div>
     </div>
 

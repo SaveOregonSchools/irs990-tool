@@ -1,0 +1,89 @@
+{% extends "base.html" %}
+{% block content %}
+{{ page_heading('stats', 'Database Statistics') }}
+<p class="note">Active database files are counted once. Supporting indexes, XML and backup copies are excluded.</p>
+{% if error %}<div class="err">Some cached figures could not be loaded. Check the source statuses below.</div>{% endif %}
+<div class="stats-summary release">
+  <div class="stat-tile"><div class="stat-label">Active files · {{ overview.available }} of {{ overview.expected }}</div>
+    <div class="stat-value">{{ overview.total }}</div></div>
+  {% for item in summary %}
+    <div class="stat-tile"><div class="stat-label">{{ item.label }}</div>
+      <div class="stat-value">{{ item.value }}</div></div>
+  {% endfor %}
+</div>
+{% macro sources(files) %}
+  {% for file in files %}
+    <section class="stats-source">
+      <div>
+        <h4>{{ file.name }} {{ file.batch }}</h4>
+        {% if file.size %}<b>{{ file.size }}</b>{% endif %}
+        {% if file.warning %}<strong class="stats-alert">{{ file.warning }}</strong>{% endif %}
+        {% for label, date in file.dates.items() %}
+          <div class="note" title="{{ date or '' }}">{{ label }} · {{ date[:10] if date else 'Unknown' }}</div>
+        {% endfor %}
+      </div>
+      <div class="stats-figures">
+        {% for label, value in file.metrics.items() %}
+          <div><span>{{ label|replace('_',' ') }}</span><b>{{ '{:,}'.format(value) if value is number else value }}</b></div>
+        {% endfor %}
+        {% if file.sources %}
+        <div class="stats-screening"><table>
+          <thead><tr><th>Source</th><th>Source date</th><th>Retrieved</th><th>Records</th><th>Status</th></tr></thead>
+          <tbody>{% for title, date, retrieved, records, complete in file.sources %}
+          <tr><td>{{ title }}</td><td>{{ date or 'Unknown' }}</td><td>{{ retrieved[:10] if retrieved else 'Unknown' }}</td>
+            <td>{{ '{:,}'.format(records) }}</td><td>{{ 'Complete' if complete else 'Incomplete' }}</td></tr>
+          {% endfor %}</tbody>
+        </table></div>
+        {% endif %}
+      </div>
+    </section>
+  {% endfor %}
+{% endmacro %}
+<h3>Database coverage</h3>
+<p class="note">Selected filer-years use one filing per EIN and tax year. The reviewed network replaces the base grant edges.
+OLMS decisions count each organization once. Screening counts can include the same entity in multiple sources.</p>
+<div class="surface coverage">{{ sources(overview.files) }}</div>
+<h3>Supporting files</h3>
+<p class="note">Acquisition receipts describe preflight checks. Inventory and receipt counts alone cannot establish XML availability.</p>
+<div class="surface coverage">{{ sources(overview.support) }}</div>
+{% if rows %}
+  <details class="stats-technical"><summary>Technical details and cached breakdowns</summary>
+  {% if updated_at %}<p class="note">Cached statistics last refreshed for {{ 'reviewed payments' if grant_review_preview else 'IRS filings' }} · {{ updated_at }}</p>{% endif %}
+  <p class="note">Historical byte counts below describe individual files at refresh. Use the active file total above for current sizes.</p>
+  <div class="stats-table-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th>Section</th>
+          <th>Metric</th>
+          <th>Bucket</th>
+          <th>Count</th>
+          <th>Signatures</th>
+          <th>Grants</th>
+          <th>Total Amount</th>
+          <th>% Grants</th>
+          <th>% Section</th>
+          <th>Notes</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for r in rows %}
+          <tr>
+            <td>{{ r.section }}</td>
+            <td>{{ r.metric }}</td>
+            <td>{{ r.bucket }}</td>
+            <td>{{ r.count_fmt }}</td>
+            <td>{{ r.signatures_fmt }}</td>
+            <td>{{ r.grants_represented_fmt }}</td>
+            <td>{{ r.total_amount_fmt }}</td>
+            <td>{{ r.pct_of_grants_fmt }}</td>
+            <td>{{ r.pct_of_section_fmt }}</td>
+            <td title="{{ r.notes|e }}">{{ r.notes }}</td>
+          </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  </details>
+{% endif %}
+{% endblock %}
