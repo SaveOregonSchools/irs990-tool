@@ -555,9 +555,13 @@ The current append logic prevents future duplicate loads, but it does not remove
 
 After appending new filings, the script rebuilds `canonical_by_ein_year`. If a newly loaded filing is more recent for an EIN/tax year, it may become the canonical filing used by query modules.
 
-### Web statistics cache is separate
+### Database Statistics
 
-The database build script does not refresh the Flask app's cached Database Statistics page. After a rebuild or append, run this if you want the web stats page to reflect the latest database contents:
+The page reads the files selected by the application. The active size counts each physical database once. Separate sections cover the XML inventory, acquisition receipts and optional search indexes. The reviewed network replaces the base grant layer. OLMS totals give each organization a single outcome, with accepted links taking precedence over alternatives.
+
+Run `python release_statistics.py` in the application environment after selecting an existing set of files or installing a search index. This reads the databases in read-only mode and atomically stores additional counts under `cache/release-statistics`. Release rehearsal prepares these counts for new files automatically. If the staging runtime has a separate application directory, prepare the cache again on the deployment host. A changed file gets a new cache key. Rollback can reuse the original counts. Missing counts and incompatible sources appear as warnings.
+
+For **unsealed staging databases only**, refresh the original filing metrics before sealing the release. This legacy command writes to the selected database.
 
 ```powershell
 python refresh_data_stats.py --db db/irs990.db

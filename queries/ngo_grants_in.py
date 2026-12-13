@@ -289,7 +289,7 @@ def _rows(form, *, project=True, limit=None):
 def profile_rows(ein):
     # Deep Dive ranks the raw payment labels before completing only its top five.
     form = {"ein_list": ein, "use_resolved_grants": "on"}
-    return headers_for_form(form), list(_rows(form, project=False))
+    return headers_for_form(form), _rows(form, project=False)
 
 
 def run(form):

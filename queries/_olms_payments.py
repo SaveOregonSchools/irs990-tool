@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from typing import List, Tuple
 
+from olms import PAYEE_SELECT
+
 from queries._olms_common import (
     add_like, clean_ein, fnums, h, mode_select, scope_clause, scope_select,
     to_float, where_sql, year_filters,
@@ -75,6 +77,37 @@ def render_fields(form, *, grants: bool) -> str:
     """
 
 
+def scoped_payees(*, party=False, transactions=False):
+    """Choose the indexed starting point without changing the broad payment views.
+
+    latest_rpt_id is an untyped MAX in older releases. Both IDs store integers.
+    Unary + removes the other column's affinity so SQLite can seek the period
+    index. CROSS JOIN keeps the selective key ahead of the payee history.
+    """
+    if party:
+        source = """
+            FROM counterparty_assignments ca
+            CROSS JOIN payer_payee pp ON pp.row_id=ca.payer_payee_row_id
+            CROSS JOIN filing_periods fp ON fp.latest_rpt_id=+pp.rpt_id
+            JOIN filings f ON f.rpt_id=pp.rpt_id"""
+    else:
+        source = """
+            FROM filings f
+            CROSS JOIN filing_periods fp ON fp.latest_rpt_id=+f.rpt_id
+            CROSS JOIN payer_payee pp ON pp.rpt_id=f.rpt_id
+            LEFT JOIN counterparty_assignments ca ON ca.payer_payee_row_id=pp.row_id"""
+    payees = PAYEE_SELECT + source + """
+        JOIN organizations o ON o.f_num=f.f_num
+        LEFT JOIN counterparties cp ON cp.counterparty_id=ca.counterparty_id
+        LEFT JOIN erds_codes ec ON ec.code_type='DISBURSEMENT_CODE' AND ec.code=pp.rcpt_disb_type
+        WHERE pp.payer_payee_type=1002"""
+    if not transactions:
+        return f"({payees})"
+    return f"""(SELECT p.*, d.date AS transaction_date, d.amount AS transaction_amount, d.purpose
+                FROM ({payees}) p CROSS JOIN disbursements_general d
+                ON d.rpt_id=p.rpt_id AND d.payer_payee_id=p.payer_payee_id)"""
+
+
 def build_sql(form, *, grants: bool) -> Tuple[str, List[object]]:
     form = form or {}
     transaction = (form.get("mode") or "summary") == "transactions"
@@ -107,6 +140,12 @@ def build_sql(form, *, grants: bool) -> Tuple[str, List[object]]:
     if union_ein:
         clauses.append("um.candidate_ein=?")
         params.append(union_ein)
+    if numbers or union_ein:
+        view = scoped_payees(transactions=transaction)
+        clauses.append("p.disbursement_code=503" if grants else "p.disbursement_code<>503")
+        if not numbers:
+            clauses.append("p.f_num IN (SELECT f_num FROM v_accepted_irs_matches WHERE candidate_ein=?)")
+            params.append(union_ein)
     add_like(clauses, params, "p.payee_name", form.get("payee_name", ""))
     recipient_ein = clean_ein(form.get("recipient_ein", ""))
     if recipient_ein:

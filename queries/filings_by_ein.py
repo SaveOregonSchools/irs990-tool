@@ -1,8 +1,9 @@
 # queries/filings_by_eins.py
 from typing import List, Iterable, Tuple
-from queries import _org_names
 from queries import _filters
-from common import connect_ro, preview_limit, select_rows
+from queries._rows import open_report as connect_ro
+from queries import _rows
+from common import preview_limit
 
 META = {
     "key": "filings_by_eins",
@@ -41,24 +42,22 @@ _SQL_TEMPLATE = """
     ORDER BY c.ein, c.tax_year DESC, c.filing_id
 """
 
-def _query(eins: List[str], *, limit=None) -> List[Tuple]:
-    if not eins:
-        return []
-    rows: List[Tuple] = []
-    conn = connect_ro()
-    CHUNK = 300  # stay under SQLite’s parameter limit
-    for i in range(0, len(eins), CHUNK):
-        chunk = eins[i:i+CHUNK]
-        placeholders = ",".join("?" for _ in chunk)
-        sql = _SQL_TEMPLATE.format(placeholders=placeholders)
-        rows.extend(select_rows(conn, sql, chunk, limit, offset=len(rows)))
-    return _org_names.project_rows(conn, HEADERS, rows)
-
-def run(form):
+def _query(form, *, limit=None):
     eins = _filters.eins(form)
-    rows = _query(eins, limit=preview_limit(form))
-    return HEADERS, rows
+    if not eins:
+        return
+
+    def statements():
+        for subset in _rows.subsets(False, eins):
+            yield _SQL_TEMPLATE.format(placeholders=",".join("?" for _ in subset)), subset
+
+    with connect_ro() as conn:
+        yield from _rows.stream(conn, statements(), HEADERS, limit=limit, prefix="")
+
+
+def run(form) -> Tuple[List[str], List[Tuple]]:
+    return HEADERS, list(_query(form, limit=preview_limit(form)))
+
 
 def export_rows(form) -> Iterable[Tuple]:
-    eins = _filters.eins(form)
-    return _query(eins)
+    return _query(form)

@@ -2,8 +2,9 @@ from typing import List, Tuple, Iterable, Optional
 from flask import has_request_context, request
 
 import common
-from queries import _filters, _org_names
-from common import connect_ro, preview_limit, select_rows
+from queries import _filters, _rows
+from queries._rows import open_report as connect_ro
+from common import preview_limit
 
 META = {
     "key": "ngo_core_data_lookup",
@@ -515,8 +516,7 @@ FROM (
         END AS dues_assessments_ind,
 
         c.filing_id
-    FROM canonical_by_ein_year c
-    LEFT JOIN returns r ON r.filing_id = c.filing_id
+    {{filing_source}}
     LEFT JOIN return_header_all rha ON rha.filing_id = c.filing_id
     LEFT JOIN core_hot h ON h.filing_id = c.filing_id
     LEFT JOIN irs990_root f990 ON f990.filing_id = c.filing_id
@@ -530,22 +530,22 @@ FROM (
 ) t
 """
 
-def _query(return_all: bool, eins: List[str], state: Optional[str], min_year: Optional[int], max_year: Optional[int], *, limit=None) -> List[Tuple]:
-    conn = connect_ro()
-    where_sql, base_params = _filters.filing_where(return_all, eins, state, min_year, max_year, core=True)
-    sql = _SQL_SELECT + "\n" + where_sql + "\nORDER BY t.ein, t.tax_year DESC, t.filing_id"
-    rows = select_rows(conn, sql, base_params, limit)
-    return _org_names.project_rows(conn, HEADERS, rows)
-
-def run(form):
-    return_all, state, min_year, max_year = _filters.basic(form)
+def _query(form, *, limit=None):
+    return_all, state, lo, hi = _filters.basic(form)
     eins = _filters.eins(form)
-    return HEADERS, _query(return_all, eins, state, min_year, max_year, limit=preview_limit(form))
+    with connect_ro() as conn:
+        source, prior = _filters.filing_source(conn, state, lo, hi, targeted=not return_all, optional=True)
+        where, params = _filters.filing_where(return_all, eins, state, lo, hi, core=True)
+        sql = _SQL_SELECT.format(filing_source=source) + "\n" + where + "\nORDER BY t.ein, t.tax_year DESC, t.filing_id"
+        yield from _rows.stream(conn, [(sql, prior + params)], HEADERS, limit=limit, prefix="")
+
+
+def run(form) -> Tuple[List[str], List[Tuple]]:
+    return HEADERS, list(_query(form, limit=preview_limit(form)))
+
 
 def export_rows(form) -> Iterable[Tuple]:
-    return_all, state, min_year, max_year = _filters.basic(form)
-    eins = _filters.eins(form)
-    return _query(return_all, eins, state, min_year, max_year)
+    return _query(form)
 
 
 def timeline(ein):

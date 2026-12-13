@@ -3,6 +3,7 @@ import importlib
 import pkgutil
 import io
 import csv
+from flask import stream_with_context
 import os
 import tempfile
 import traceback
@@ -11,6 +12,7 @@ import zipfile
 from pathlib import Path
 from common import DB_PATH, OLMS_DB_PATH, connect_olms_ro, connect_ro
 import common
+import release_statistics
 from data_import import ImportManager, ImportOptions, PROJECT_ROOT
 from datetime import datetime
 
@@ -300,6 +302,20 @@ BASE_CSS = """
   .stat-label { color: var(--muted); font-size: 13px; }
   .stat-value { font-size: 22px; font-weight: 750; margin-top: 4px; }
   .stats-table-wrap { overflow:auto; max-height: 62vh; border: 1px solid var(--border); }
+  .stats-summary.release { grid-template-columns:repeat(auto-fit,minmax(min(100%,245px),1fr)); }
+  .stats-source { display:grid; grid-template-columns:minmax(195px,24%) minmax(0,1fr);
+    gap:18px; border-top:1px solid var(--border); padding:16px 0; font-size:14px; }
+  .stats-source h4 { margin:0 0 6px; font-size:16px; overflow-wrap:anywhere; }
+  .stats-source .note { margin-top:4px; font-size:13px; }
+  .stats-alert { display:block; color:#963d0f; margin:6px 0; }
+  .stats-figures { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,250px),1fr));
+    align-content:start; gap:6px 24px; }
+  .stats-figures > div:not(.stats-screening) { display:flex; justify-content:space-between;
+    flex-wrap:wrap; gap:4px; background:#f5f8fb; padding:6px 9px; }
+  .stats-screening { grid-column:1/-1; overflow:auto; }
+  .stats-screening td:first-child { white-space:normal; }
+  .stats-technical summary { cursor:pointer; font-weight:bold; padding:12px 0; }
+  @media(max-width:700px) { .stats-source { grid-template-columns:minmax(0,1fr); } }
   .note { color: var(--muted); }
   @media (max-width: 900px) {
     .module-columns { grid-template-columns: 1fr; }
@@ -903,27 +919,55 @@ DATA_IMPORT_HTML = LAYOUT_START + """
 
 STATS_HTML = LAYOUT_START + """
 <h2>Database Statistics</h2>
-
-{% if error %}
-  <div class="err"><b>Error:</b>\n{{ error }}</div>
-{% endif %}
-
-{% if updated_at %}
-  <p class="note">Cached statistics last refreshed: <b>{{ updated_at }}</b></p>
-{% else %}
-  <p class="note">Cached statistics have not been generated yet. Run <code>python refresh_data_stats.py</code> or the enhanced grant batch workflow.</p>
-{% endif %}
-
-<div class="stats-summary">
+<p class="note">Active database files are counted once. Supporting indexes, XML and backup copies are excluded.</p>
+{% if error %}<div class="err">Some cached figures could not be loaded. Check the source statuses below.</div>{% endif %}
+<div class="stats-summary release">
+  <div class="stat-tile"><div class="stat-label">Active files · {{ overview.available }} of {{ overview.expected }}</div>
+    <div class="stat-value">{{ overview.total }}</div></div>
   {% for item in summary %}
-    <div class="stat-tile">
-      <div class="stat-label">{{ item.label }}</div>
-      <div class="stat-value">{{ item.value }}</div>
-    </div>
+    <div class="stat-tile"><div class="stat-label">{{ item.label }}</div>
+      <div class="stat-value">{{ item.value }}</div></div>
   {% endfor %}
 </div>
-
+{% macro sources(files) %}
+  {% for file in files %}
+    <section class="stats-source">
+      <div>
+        <h4>{{ file.name }} {{ file.batch }}</h4>
+        {% if file.size %}<b>{{ file.size }}</b>{% endif %}
+        {% if file.warning %}<strong class="stats-alert">{{ file.warning }}</strong>{% endif %}
+        {% for label, date in file.dates.items() %}
+          <div class="note" title="{{ date or '' }}">{{ label }} · {{ date[:10] if date else 'Unknown' }}</div>
+        {% endfor %}
+      </div>
+      <div class="stats-figures">
+        {% for label, value in file.metrics.items() %}
+          <div><span>{{ label|replace('_',' ') }}</span><b>{{ '{:,}'.format(value) if value is number else value }}</b></div>
+        {% endfor %}
+        {% if file.sources %}
+        <div class="stats-screening"><table>
+          <thead><tr><th>Source</th><th>Source date</th><th>Retrieved</th><th>Records</th><th>Status</th></tr></thead>
+          <tbody>{% for title, date, retrieved, records, complete in file.sources %}
+          <tr><td>{{ title }}</td><td>{{ date or 'Unknown' }}</td><td>{{ retrieved[:10] if retrieved else 'Unknown' }}</td>
+            <td>{{ '{:,}'.format(records) }}</td><td>{{ 'Complete' if complete else 'Incomplete' }}</td></tr>
+          {% endfor %}</tbody>
+        </table></div>
+        {% endif %}
+      </div>
+    </section>
+  {% endfor %}
+{% endmacro %}
+<h3>Database coverage</h3>
+<p class="note">Selected filer-years use one filing per EIN and tax year. The reviewed network replaces the base grant edges.
+OLMS decisions count each organization once. Screening counts can include the same entity in multiple sources.</p>
+{{ sources(overview.files) }}
+<h3>Supporting files</h3>
+<p class="note">Acquisition receipts describe preflight checks. Inventory and receipt counts alone cannot establish XML availability.</p>
+{{ sources(overview.support) }}
 {% if rows %}
+  <details class="stats-technical"><summary>Technical details and cached breakdowns</summary>
+  {% if updated_at %}<p class="note">Cached statistics last refreshed for {{ 'reviewed payments' if grant_review_preview else 'IRS filings' }} · {{ updated_at }}</p>{% endif %}
+  <p class="note">Historical byte counts below describe individual files at refresh. Use the active file total above for current sizes.</p>
   <div class="stats-table-wrap">
     <table>
       <thead>
@@ -958,6 +1002,7 @@ STATS_HTML = LAYOUT_START + """
       </tbody>
     </table>
   </div>
+  </details>
 {% endif %}
 """ + LAYOUT_END
 
@@ -1131,17 +1176,6 @@ def _fmt_pct(value):
         return str(value)
 
 
-def _fmt_bytes(value):
-    try:
-        size = float(value or 0)
-    except Exception:
-        return ""
-    units = ["bytes", "KB", "MB", "GB", "TB"]
-    idx = 0
-    while size >= 1024 and idx < len(units) - 1:
-        size /= 1024
-        idx += 1
-    return f"{size:,.1f} {units[idx]}" if idx else f"{int(size):,} {units[idx]}"
 
 
 def _row_value(rows, section, metric, bucket=""):
@@ -1158,11 +1192,6 @@ def _read_stats_cache():
     error = None
     conn = None
 
-    try:
-        db_size = DB_PATH.stat().st_size if DB_PATH.exists() else 0
-        summary.append({"label": "Database File", "value": _fmt_bytes(db_size)})
-    except Exception:
-        pass
 
     try:
         conn = connect_ro()
@@ -1229,7 +1258,6 @@ def _read_stats_cache():
     olms_conn = None
     if OLMS_DB_PATH.exists():
         try:
-            summary.append({"label": "OLMS Database File", "value": _fmt_bytes(OLMS_DB_PATH.stat().st_size)})
             olms_conn = connect_olms_ro()
             cache_exists = olms_conn.execute(
                 "SELECT 1 FROM sqlite_master WHERE type='table' AND name='olms_stats_cache'"
@@ -1265,8 +1293,6 @@ def _read_stats_cache():
                         summary.append({"label": "OLMS Reports", "value": _fmt_int(value)})
                     elif metric == "potential_missing_filings" and not bucket:
                         summary.append({"label": "Potential Missing LM Filings", "value": _fmt_int(value)})
-                if not updated_at and olms_stat_rows:
-                    updated_at = olms_stat_rows[-1][4]
         except Exception:
             olms_error = traceback.format_exc()
             error = (error + "\n" if error else "") + olms_error
@@ -1303,10 +1329,16 @@ def query_page(qkey):
 @app.route("/stats", methods=["GET"])
 def stats_page():
     summary, rows, updated_at, error = _read_stats_cache()
+    overview = release_statistics.overview(release_statistics.configured(DB_PATH, OLMS_DB_PATH))
+    for file in overview["files"]:
+        if file["name"] == "Federal Audit Clearinghouse" and not file["warning"]:
+            reports = sum(n for label, n in file["metrics"].items() if label.startswith("Reports "))
+            summary.append({"label": "Federal Audit Reports", "value": _fmt_int(reports)})
     return render_template_string(
         STATS_HTML,
         **_template_context(
             title="IRS 990 - Database Statistics",
+            overview=overview,
             qkey=None,
             summary=summary,
             rows=rows,
@@ -1452,17 +1484,31 @@ def export():
     if qkey not in REGISTRY:
         return "Unknown query key.", 400
 
+    module = REGISTRY[qkey]
+
+    @stream_with_context
     def generate():
-        if hasattr(REGISTRY[qkey], "export_headers"):
-            headers = REGISTRY[qkey].export_headers(form)
-        else:
-            headers = getattr(REGISTRY[qkey], "HEADERS", REGISTRY[qkey].META.get("headers"))
-        yield ",".join(headers) + "\r\n"
-        for row in REGISTRY[qkey].export_rows(form):
-            buf = io.StringIO(newline="")
+        headers = (module.export_headers(form) if hasattr(module, "export_headers")
+                   else getattr(module, "HEADERS", module.META.get("headers")))
+        with io.StringIO(newline="") as buf:
             writer = csv.writer(buf, lineterminator="\r\n")
-            writer.writerow(row)
+            writer.writerow(headers)
             yield buf.getvalue()
+            buf.seek(0)
+            buf.truncate()
+            rows = iter(module.export_rows(form))
+            try:
+                for row in rows:
+                    writer.writerow(row)
+                    if buf.tell() >= 65536:
+                        yield buf.getvalue()
+                        buf.seek(0)
+                        buf.truncate()
+                if buf.tell():
+                    yield buf.getvalue()
+            finally:
+                if hasattr(rows, "close"):
+                    rows.close()
 
     ts = datetime.now().strftime("%m-%d-%Y_%H%M")
     base = REGISTRY[qkey].META.get("key", qkey)

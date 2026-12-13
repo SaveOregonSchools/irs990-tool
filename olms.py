@@ -2019,17 +2019,7 @@ def _score_irs_candidates(conn, org_rows, overrides_path, match_counterparties, 
     conn.row_factory = None
 
 
-def create_payment_views(conn: sqlite3.Connection) -> None:
-    conn.executescript(
-        """
-        DROP VIEW IF EXISTS v_vendor_transactions;
-        DROP VIEW IF EXISTS v_vendor_payments_summary;
-        DROP VIEW IF EXISTS v_grant_transactions;
-        DROP VIEW IF EXISTS v_grants_paid_summary;
-        DROP VIEW IF EXISTS v_payment_transactions;
-        DROP VIEW IF EXISTS v_payment_payees;
-
-        CREATE VIEW v_payment_payees AS
+PAYEE_SELECT = """
         SELECT pp.row_id AS payer_payee_row_id,
                f.f_num, o.display_name AS union_name, o.affiliation, o.state AS union_state,
                fp.period_start, fp.period_end, fp.latest_form_type AS form_type,
@@ -2046,6 +2036,21 @@ def create_payment_views(conn: sqlite3.Connection) -> None:
                pp.city AS payee_city, pp.state AS payee_state, pp.zip AS payee_zip,
                pp.type_or_class, pp.itemized AS itemized_amount,
                pp.non_itemized AS non_itemized_amount, pp.total AS total_amount
+"""
+
+
+def create_payment_views(conn: sqlite3.Connection) -> None:
+    conn.executescript(
+        f"""
+        DROP VIEW IF EXISTS v_vendor_transactions;
+        DROP VIEW IF EXISTS v_vendor_payments_summary;
+        DROP VIEW IF EXISTS v_grant_transactions;
+        DROP VIEW IF EXISTS v_grants_paid_summary;
+        DROP VIEW IF EXISTS v_payment_transactions;
+        DROP VIEW IF EXISTS v_payment_payees;
+
+        CREATE VIEW v_payment_payees AS
+        {PAYEE_SELECT}
         FROM payer_payee pp
         JOIN filing_periods fp ON fp.latest_rpt_id=pp.rpt_id
         JOIN filings f ON f.rpt_id=fp.latest_rpt_id
@@ -2095,6 +2100,7 @@ def build_stats_cache(conn: sqlite3.Connection, as_of_date: str) -> None:
         ("form_count", "LM-2", "SELECT COUNT(*) FROM filings WHERE UPPER(form_type)='LM-2'", ""),
         ("form_count", "LM-3", "SELECT COUNT(*) FROM filings WHERE UPPER(form_type)='LM-3'", ""),
         ("form_count", "LM-4", "SELECT COUNT(*) FROM filings WHERE UPPER(form_type)='LM-4'", ""),
+        ("form_count", "LM-5", "SELECT COUNT(*) FROM filings WHERE UPPER(form_type)='LM-5'", ""),
         ("affiliation_count", "NEA", "SELECT COUNT(*) FROM organizations WHERE UPPER(affiliation)='NEA'", "Unique F_NUMs"),
         ("affiliation_count", "AFT", "SELECT COUNT(*) FROM organizations WHERE UPPER(affiliation)='AFT'", "Unique F_NUMs"),
         ("likely_education", "", "SELECT COUNT(*) FROM organizations WHERE education_scope IN ('likely_education','education_or_mixed','manual_include')", ""),

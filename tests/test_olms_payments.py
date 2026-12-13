@@ -37,6 +37,25 @@ class OlmsPaymentViewTests(unittest.TestCase):
     def tearDown(self):
         self.conn.close()
 
+    def test_selective_queries_match_views_and_ignore_replaced_reports(self):
+        from queries._olms_payments import scoped_payees
+        self.conn.executescript("""
+            INSERT INTO filings VALUES (9,1);
+            INSERT INTO payer_payee SELECT 3,7,1002,503,name,po_box,street,city,state,zip,type_or_class,
+                1,2,3,9 FROM payer_payee WHERE row_id=1;
+            INSERT INTO counterparty_assignments VALUES (3,'cp1');
+            INSERT INTO disbursements_general VALUES (2,'2024-10-01',400,'Old grant',7,9);
+        """)
+        for party, selector in [(True, "counterparty_id='cp1'"), (False, "f_num=1")]:
+            for transactions in (False, True):
+                projection = "total_amount,transaction_amount,purpose" if transactions else "total_amount"
+                base = "v_payment_transactions" if transactions else "v_payment_payees"
+                optimized = scoped_payees(party=party, transactions=transactions)
+                def select(source):
+                    return self.conn.execute(f"SELECT {projection} FROM {source} WHERE {selector}").fetchall()
+                self.assertEqual(select(base), select(optimized))
+                self.assertEqual(len(select(optimized)), 1)
+
     def test_summary_and_transactions_remain_separate_and_payers_are_excluded(self):
         summary = self.conn.execute(
             "SELECT itemized_amount,non_itemized_amount,total_amount FROM v_grants_paid_summary"

@@ -190,14 +190,26 @@ def preview_limit(form):
         return 500
 
 
-def select_rows(conn, sql, params, limit=None, *, offset=0):
-    """Bound an ordered plugin query before resolving names for the preview."""
-    if limit is not None:
-        if offset >= limit:
-            return []
-        sql += "\nLIMIT ?"
-        params = [*params, limit - offset]
-    return conn.execute(sql, params).fetchall()
+class ReportRows(list):
+    """Keep detail available to a direct run/render pair without global state."""
+
+    def __init__(self, rows, report, key):
+        super().__init__(rows)
+        self.report = report
+        self.key = key
+
+
+def request_result(scope, key, build):
+    """Share a computed report only with consumers in this HTTP request."""
+    from flask import has_request_context, request
+    if not has_request_context():
+        return build()
+    cache = request.environ.setdefault("irs990.query_results", {})
+    if (scope, key) not in cache:
+        cache[scope, key] = build()
+    return cache[scope, key]
+
+
 
 
 def normalize_eins(text: str):

@@ -4,7 +4,9 @@
 
 from typing import List, Tuple, Iterable, Optional
 from queries import _filters
-from common import connect_ro
+from queries._rows import open_report as connect_ro
+from queries import _rows
+from common import preview_limit
 from queries._org_names import business_name_sql
 
 META = {
@@ -95,8 +97,7 @@ def render_fields(form) -> str:
 _SQL_BASE = """
 WITH candidates AS (
   SELECT c.ein, c.tax_year, c.filing_id
-  FROM canonical_by_ein_year c
-  JOIN returns r ON r.filing_id = c.filing_id
+  {filing_source}
   {where_clause}
 ),
 sr AS (
@@ -288,44 +289,28 @@ def _build_where_for_candidates(eins, state, min_year, max_year):
     return _filters.filing_where(bool(state and not eins), eins, state, min_year, max_year)
 
 
-def _query(eins: List[str], state: Optional[str],
-           min_year: Optional[int], max_year: Optional[int],
-           include_unrelated: bool) -> List[Tuple]:
-    conn = connect_ro()
-    rows: List[Tuple] = []
-
+def _query(form, *, limit=None):
+    state, lo, hi, include_unrelated = _parse_filters(form)
+    eins = _filters.eins(form)
     sr_filter = "" if include_unrelated else "\nWHERE sr.relationship_category <> 'Unrelated Taxable Partnership'"
+    with connect_ro() as conn:
+        source, prior = _filters.filing_source(conn, state, lo, hi, targeted=bool(eins))
 
-    def _run_one(ein_subset: Optional[List[str]]):
-        where_clause, params = _build_where_for_candidates(
-            [] if ein_subset is None else ein_subset,
-            state, min_year, max_year
-        )
-        sql = _SQL_BASE.format(
-            where_clause=("\n" + where_clause if where_clause else ""),
-            sr_where_clause=sr_filter,
-            related_name=business_name_sql("sr.related_name_line1", "sr.related_name_line2"),
-        )
-        cur = conn.execute(sql, params)
-        return cur.fetchall()
+        def statements():
+            for subset in _rows.subsets(not eins, eins):
+                where, params = _build_where_for_candidates(subset, state, lo, hi)
+                sql = _SQL_BASE.format(
+                    filing_source=source, where_clause=where, sr_where_clause=sr_filter,
+                    related_name=business_name_sql("sr.related_name_line1", "sr.related_name_line2"),
+                )
+                yield sql, prior + params
 
-    if eins:
-        # Chunk EIN lists to keep parameter lists reasonable
-        CHUNK = 300
-        for i in range(0, len(eins), CHUNK):
-            rows.extend(_run_one(eins[i:i+CHUNK]))
-    else:
-        # State-only (and/or year) filter
-        rows = _run_one(None)
+        yield from _rows.stream(conn, statements(), HEADERS, project=False, limit=limit)
 
-    return rows
 
 def run(form) -> Tuple[List[str], List[Tuple]]:
-    state, min_year, max_year, include_unrelated = _parse_filters(form)
-    eins = _filters.eins(form)
-    return HEADERS, _query(eins, state, min_year, max_year, include_unrelated)
+    return HEADERS, list(_query(form, limit=preview_limit(form)))
+
 
 def export_rows(form) -> Iterable[Tuple]:
-    state, min_year, max_year, include_unrelated = _parse_filters(form)
-    eins = _filters.eins(form)
-    return _query(eins, state, min_year, max_year, include_unrelated)
+    return _query(form)

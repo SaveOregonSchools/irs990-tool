@@ -2,7 +2,8 @@ from __future__ import annotations
 
 from typing import Dict, Iterable, List, Tuple
 
-from common import connect_olms_ro
+from common import connect_olms_ro, request_result
+from queries._olms_payments import scoped_payees
 from queries._links import query_url
 from queries._olms_common import clean_ein, h, iter_query, preview_limit
 
@@ -19,8 +20,6 @@ HEADERS = [
 ]
 META["headers"] = HEADERS
 
-_LAST_KEY = None
-_LAST_REPORT = None
 
 
 def render_fields(form) -> str:
@@ -42,6 +41,17 @@ def _key(form):
     return tuple(str(form.get(k, "")) for k in ("counterparty_id", "name", "city", "state", "ein", "_action"))
 
 
+
+
+_PAYER_ROWS = f"""
+    SELECT counterparty_id,union_name,f_num,affiliation,period_end,
+           disbursement_category,total_amount,itemized_amount,non_itemized_amount,
+           type_or_class,rpt_id
+    FROM {scoped_payees(party=True)} WHERE counterparty_id=?
+    ORDER BY period_end DESC,total_amount DESC,union_name
+"""
+
+
 def _search(form) -> List[Tuple]:
     form = form or {}
     clauses = []
@@ -49,8 +59,8 @@ def _search(form) -> List[Tuple]:
     name = (form.get("name") or "").strip().upper()
     if name:
         clauses.append(
-            "(UPPER(cp.canonical_name) LIKE ? OR EXISTS (SELECT 1 FROM counterparty_aliases a "
-            "WHERE a.counterparty_id=cp.counterparty_id AND UPPER(a.alias) LIKE ?))"
+            "(UPPER(cp.canonical_name) LIKE ? OR cp.counterparty_id IN "
+            "(SELECT a.counterparty_id FROM counterparty_aliases a WHERE UPPER(a.alias) LIKE ?))"
         )
         params.extend([f"%{name}%", f"%{name}%"])
     city = (form.get("city") or "").strip().upper()
@@ -71,16 +81,21 @@ def _search(form) -> List[Tuple]:
     try:
         return conn.execute(
             f"""
+            WITH candidates AS MATERIALIZED (
+                SELECT * FROM counterparties cp WHERE {' AND '.join(clauses)}
+            ), amounts AS (
+                SELECT p.counterparty_id,SUM(p.total_amount) AS total,COUNT(DISTINCT p.f_num) AS unions,
+                       MIN(p.period_end) AS first_period, MAX(p.period_end) AS last_period
+                FROM candidates c CROSS JOIN {scoped_payees(party=True)} p
+                  ON p.counterparty_id=c.counterparty_id
+                GROUP BY p.counterparty_id
+            )
             SELECT cp.counterparty_id,cp.canonical_name,cp.city,cp.state,cp.zip5,
                    cp.matched_ein,cp.identity_strength,cp.occurrence_count,
-                   COALESCE(SUM(p.total_amount),0),COUNT(DISTINCT p.f_num),
-                   MIN(p.period_end),MAX(p.period_end)
-            FROM counterparties cp
-            LEFT JOIN v_payment_payees p USING(counterparty_id)
-            WHERE {' AND '.join(clauses)}
-            GROUP BY cp.counterparty_id
+                   COALESCE(a.total,0),COALESCE(a.unions,0),a.first_period,a.last_period
+            FROM candidates cp LEFT JOIN amounts a USING(counterparty_id)
             ORDER BY CASE WHEN UPPER(cp.canonical_name)=? THEN 0 ELSE 1 END,
-                     SUM(p.total_amount) DESC,cp.canonical_name
+                     a.total DESC,cp.canonical_name
             LIMIT 100
             """,
             params + [name],
@@ -106,32 +121,26 @@ def _build_report(form, row_limit=None) -> Dict:
             (cp_id,),
         ).fetchall()
         totals = conn.execute(
-            """
+            f"""
             SELECT COALESCE(SUM(total_amount),0),COUNT(DISTINCT f_num),MIN(period_end),MAX(period_end),
                    COALESCE(SUM(CASE WHEN disbursement_code=503 THEN total_amount ELSE 0 END),0),
                    COALESCE(SUM(CASE WHEN disbursement_code=502 THEN total_amount ELSE 0 END),0),
                    COALESCE(SUM(CASE WHEN disbursement_code=501 THEN total_amount ELSE 0 END),0),
                    COALESCE(SUM(CASE WHEN disbursement_code IN (504,505,506) THEN total_amount ELSE 0 END),0)
-            FROM v_payment_payees WHERE counterparty_id=?
+            FROM {scoped_payees(party=True)} WHERE counterparty_id=?
             """,
             (cp_id,),
         ).fetchone()
-        payer_sql = """
-            SELECT counterparty_id,union_name,f_num,affiliation,period_end,
-                   disbursement_category,total_amount,itemized_amount,non_itemized_amount,
-                   type_or_class,rpt_id
-            FROM v_payment_payees WHERE counterparty_id=?
-            ORDER BY period_end DESC,total_amount DESC,union_name
-            """
+        payer_sql = _PAYER_ROWS
         payer_params = [cp_id]
         if row_limit is not None:
             payer_sql += " LIMIT ?"
             payer_params.append(int(row_limit))
         payer_rows = conn.execute(payer_sql, payer_params).fetchall()
         transactions = conn.execute(
-            """
+            f"""
             SELECT transaction_date,union_name,purpose,transaction_amount,disbursement_category
-            FROM v_payment_transactions WHERE counterparty_id=?
+            FROM {scoped_payees(party=True, transactions=True)} WHERE counterparty_id=?
             ORDER BY transaction_date DESC,transaction_amount DESC LIMIT 250
             """,
             (cp_id,),
@@ -141,11 +150,13 @@ def _build_report(form, row_limit=None) -> Dict:
         conn.close()
 
 
-def run(form):
-    global _LAST_KEY, _LAST_REPORT
+def _report(form):
     limit = preview_limit(form)
-    report = _build_report(form, limit)
-    _LAST_KEY, _LAST_REPORT = _key(form), report
+    return request_result(__name__, (_key(form), limit), lambda: _build_report(form, limit))
+
+
+def run(form):
+    report = _report(form)
     return HEADERS, report.get("rows", [])
 
 
@@ -153,16 +164,7 @@ def export_rows(form) -> Iterable[Tuple]:
     cp_id = ((form or {}).get("counterparty_id") or "").strip()
     if not cp_id:
         return []
-    return iter_query(
-        """
-        SELECT counterparty_id,union_name,f_num,affiliation,period_end,
-               disbursement_category,total_amount,itemized_amount,non_itemized_amount,
-               type_or_class,rpt_id
-        FROM v_payment_payees WHERE counterparty_id=?
-        ORDER BY period_end DESC,total_amount DESC,union_name
-        """,
-        [cp_id],
-    )
+    return iter_query(_PAYER_ROWS, [cp_id])
 
 
 def _money(value) -> str:
@@ -173,7 +175,7 @@ def _money(value) -> str:
 
 
 def render_results(form, headers, rows) -> str:
-    report = _LAST_REPORT if _LAST_KEY == _key(form) and _LAST_REPORT is not None else _build_report(form, preview_limit(form))
+    report = _report(form)
     if report.get("error"):
         return f'<div class="err">{h(report["error"])}</div>'
     if "search_results" in report:
