@@ -188,7 +188,7 @@ def render_results(form, headers, rows) -> str:
             f"<td>{h(r[7])}</td><td>{_money(r[8])}</td><td>{h(r[9])}</td><td>{h(r[10])} - {h(r[11])}</td></tr>"
             for r in search
         )
-        return f"<h3>Counterparty candidates</h3><table><thead><tr><th>Name</th><th>Location</th><th>Matched EIN</th><th>Identity strength</th><th>Occurrences</th><th>Reported total</th><th>Paying unions</th><th>Observed periods</th></tr></thead><tbody>{body}</tbody></table>"
+        return f"<h3>Counterparty candidates</h3><div class='report-table'><table><thead><tr><th>Name</th><th>Location</th><th>Matched EIN</th><th>Identity strength</th><th>Occurrences</th><th>Reported total</th><th>Paying unions</th><th>Observed periods</th></tr></thead><tbody>{body}</tbody></table></div>"
     party, totals = report["party"], report["totals"]
     aliases = "; ".join(f"{a[0]} ({a[1]}, {a[2]} {a[3]})" for a in report["aliases"][:20])
     payer_body = "".join(
@@ -215,7 +215,7 @@ def render_results(form, headers, rows) -> str:
       </div>
       <p class="note">Annual summary totals are not added to the itemized transactions below.</p>
       <h3>Paying unions - annual payee summary</h3>
-      <table><thead><tr><th>Union</th><th>F_NUM</th><th>Affiliation</th><th>Period</th><th>Category</th><th>Total</th><th>Itemized</th><th>Non-itemized</th><th>Type/class</th></tr></thead><tbody>{payer_body}</tbody></table>
+      <div class='report-table'><table><thead><tr><th>Union</th><th>F_NUM</th><th>Affiliation</th><th>Period</th><th>Category</th><th>Total</th><th>Itemized</th><th>Non-itemized</th><th>Type/class</th></tr></thead><tbody>{payer_body}</tbody></table></div>
       <h3>Itemized transactions (up to 250)</h3>
-      <table><thead><tr><th>Date</th><th>Union</th><th>Purpose</th><th>Amount</th><th>Category</th></tr></thead><tbody>{tx_body}</tbody></table>
+      <div class='report-table'><table><thead><tr><th>Date</th><th>Union</th><th>Purpose</th><th>Amount</th><th>Category</th></tr></thead><tbody>{tx_body}</tbody></table></div>
     """

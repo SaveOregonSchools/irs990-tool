@@ -10,6 +10,7 @@ from queries import _filing_sources as sources, _org_names, _org_search
 from queries._org_names import _object_exists
 from queries import ngo_core_data, ngo_grants_in, ngo_grants_out
 from queries._links import query_url
+from queries._profile_fields import profile_fields
 
 
 META = {
@@ -47,6 +48,7 @@ DISABLE_ROW_LIMIT = True
 PDF_EXPORT = True
 DOWNLOAD_FILINGS = True
 EXPORTS_REQUIRE_RESULTS = True
+INLINE_RUN_BUTTON = True
 RUN_BUTTON_LABEL = "Open EIN"
 
 
@@ -92,24 +94,7 @@ def _clean_ein_text(ein: str) -> str:
 
 
 def render_fields(form) -> str:
-    f = form or {}
-    val = f.get("ein", "") or f.get("ein_list", "")
-    org_search = f.get("org_search", "")
-    return f"""
-    <div class="row deep-search-fields" style="display:flex; gap:16px; flex-wrap:wrap; align-items:flex-end;">
-      <div>
-        <label for="ein"><b>Known EIN:</b></label><br>
-        <input id="ein" name="ein" value="{_h(val)}" placeholder="e.g. 12-3456789" style="width:220px;">
-      </div>
-      <div>
-        <label for="org_search"><b>Find EIN by organization name:</b></label><br>
-        <input id="org_search" name="org_search" value="{_h(org_search)}" placeholder="e.g. Oregon Community Foundation" style="width:min(520px, 100%);">
-      </div>
-      <div>
-        <button type="submit" name="_action" value="search_org">Search Name</button>
-      </div>
-    </div>
-    """
+    return profile_fields(form or {}, RUN_BUTTON_LABEL, "Oregon Community Foundation")
 
 
 def _parse_ein(form) -> Optional[str]:
@@ -832,10 +817,10 @@ def _render_search_results(report: Dict) -> str:
             rendered.append(f"""
             <tr>
               <td>{_h(item.get("org_name"))}</td>
-              <td>{ein}</td>
-              <td>{_h(city_state)}</td>
-              <td>{_h(item.get("tax_year"))}</td>
-              <td>{_h(item.get("return_type"))}</td>
+              <td data-label="EIN">{ein}</td>
+              <td data-label="City, State">{_h(city_state)}</td>
+              <td data-label="Latest Year">{_h(item.get("tax_year"))}</td>
+              <td data-label="Filing Type">{_h(item.get("return_type"))}</td>
               <td>
                 <form method="post" action="{_h(query_url('nonprofit_deep_dive'))}" style="margin:0;">
                   <input type="hidden" name="qkey" value="nonprofit_deep_dive">

@@ -1,0 +1,147 @@
+{% extends "base.html" %}
+{% block content %}
+<div class="query-title">
+  {{ page_heading(module_icon, heading) }}
+  <form class="switch-query" method="post" action="{{ url_for('select') }}">
+    <label for="qkey">Switch module</label>
+
+    <select name="qkey" id="qkey"
+            onchange="this.form.submit()">
+      {% for key, mod in query_options %}
+        <option value="{{ key }}" {% if key == qkey %}selected{% endif %}>{{ mod.META["name"] }}</option>
+      {% endfor %}
+    </select>
+    <noscript><button>Open</button></noscript>
+  </form>
+</div>
+
+{% if qkey %}
+  <p class="query-intro">{{ registry[qkey].META.get("description","") }}</p>
+
+  <form class="surface query-form" data-module="{{ qkey }}" method="post" action="{{ url_for('query_page', qkey=qkey) }}" onsubmit="return showRunningMessage(event, this);">
+    <input type="hidden" name="qkey" value="{{ qkey }}">
+    <div class="fields">
+      {{ registry[qkey].render_fields(form or {}) | safe }}
+    </div>
+    <div class="toolbar actions">
+      {% if not hide_preview_limit %}
+        <label class="limit">Preview row limit
+          <input type="number" name="_limit" value="{{ (form or {}).get('_limit','500') }}" min="1">
+        </label>
+      {% endif %}
+      {% if not inline_run_button %}
+        <button type="submit">{{ icon('play') }}{{ run_button_label }}</button>
+      {% endif %}
+      {% if pdf_export %}
+        {% if export_controls_visible %}
+          <button class="secondary" formaction="{{ url_for('export_pdf') }}" formmethod="post" formtarget="_blank">{{ icon('download') }}Export PDF</button>
+        {% endif %}
+      {% elif not hide_csv_export %}
+        <button class="secondary" formaction="{{ url_for('export') }}" formmethod="post">{{ icon('download') }}Export CSV (full result)</button>
+      {% endif %}
+      {% if download_filings and export_controls_visible %}
+        <span class="download-controls">
+          <button class="secondary" formaction="{{ url_for('download_filings') }}" formmethod="post">{{ icon('download') }}Download Filings</button>
+          <span class="help-icon" tabindex="0" role="img"
+                aria-label="Downloads a ZIP containing the XML versions of all displayed tax filings."
+                title="This will zip the XML versions of all displayed tax filings and begin a download.">?</span>
+        </span>
+      {% endif %}
+    </div>
+
+    <div class="running-msg" role="status">
+      Running query. Please wait...
+    </div>
+  </form>
+
+  {% if error %}
+    <div class="err" role="alert"><b>Error</b>
+{{ error }}</div>
+  {% endif %}
+
+  {% if headers and rows is not none %}
+    {% set name_headers = ['org_name', 'dba_name', 'filer_org_name', 'latest_filer_org_name',
+      'filer_dba_name', 'grantor_org_name', 'grantor_dba_name', 'grantor_name', 'filer_name',
+      'recipient_name', 'reported_recipient_name', 'effective_recipient_name', 'contractor_name',
+      'related_name', 'search_name', 'client_name', 'registrant_name',
+      'olms_name', 'irs_name', 'irs_legal_name'] %}
+    {% if custom_results_html %}
+      <div class="report">{{ custom_results_html | safe }}</div>
+
+    {% else %}
+      {% set offset = 1 if headers[0] == 'generated_sql' and rows|length else 0 %}
+      {% if offset %}
+        <h3>Generated SQL</h3>
+        <div class="sql-box">{{ rows[0][0] }}</div>
+      {% endif %}
+      <div class="preview-summary">
+        <h2>Query results</h2>
+        <span>{{ rows|length }} {{ 'row' if rows|length == 1 else 'rows' }} in preview &middot; Limit {{ (form or {}).get('_limit','500') }}</span>
+      </div>
+      <div class="result-grid" tabindex="0" role="region" aria-label="Query results">
+        <table>
+          <thead><tr>{% for h in headers[offset:] %}<th scope="col">{{ h }}</th>{% endfor %}</tr></thead>
+          <tbody>
+            {% for r in rows %}
+              <tr>
+                {% for v in r[offset:] %}
+                  <td{% if headers[loop.index0 + offset] in name_headers %} class="org-name"{% endif %} title="{{ v|e }}">{{ v }}</td>
+                {% endfor %}
+              </tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+    {% endif %}
+  {% endif %}
+
+{% endif %}
+<script>
+  // A name search must stay explicit even with a previously opened EIN in the form.
+  document.querySelector('.profile-fields #org_search')?.addEventListener('keydown', event => {
+    if (event.key === 'Enter' && !event.isComposing) {
+      event.preventDefault();
+      const form = event.target.form;
+      form.requestSubmit(form.querySelector('[value="search_org"]'));
+    }
+  });
+
+  function showRunningMessage(event, form) {
+    document.body.classList.add("is-running");
+
+    const submitter = event.submitter;
+    // Disabled controls are omitted from submitted form data. Preserve the
+    // clicked button's action before disabling buttons so modules can tell a
+    // name search from their primary action.
+    if (submitter && submitter.name) {
+      const submittedAction = document.createElement("input");
+      submittedAction.type = "hidden";
+      submittedAction.name = submitter.name;
+      submittedAction.value = submitter.value;
+      form.appendChild(submittedAction);
+    }
+    const submitAction = submitter ? submitter.getAttribute("formaction") : "";
+    const isExport = submitAction === "{{ url_for('export') }}" ||
+      submitAction === "{{ url_for('export_pdf') }}" ||
+      submitAction === "{{ url_for('download_filings') }}";
+
+    const buttons = form.querySelectorAll("button");
+    buttons.forEach(function(btn) {
+      btn.disabled = true;
+    });
+
+    // Export-style actions usually complete outside this page,
+    // so re-enable the UI after a short delay.
+    if (isExport) {
+      setTimeout(function() {
+        document.body.classList.remove("is-running");
+        buttons.forEach(function(btn) {
+          btn.disabled = false;
+        });
+      }, 1500);
+    }
+
+    return true;
+  }
+</script>
+{% endblock %}

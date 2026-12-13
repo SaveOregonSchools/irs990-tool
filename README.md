@@ -168,6 +168,12 @@ python app.py
 Windows users can also run `Launch IRS 990 Tool.ps1`. Open the URL printed in the
 terminal, normally `http://127.0.0.1:5000`.
 
+Use the Modules page to filter by source or search module names and descriptions.
+Press `/` to focus search and Enter to open the first match. The grid and list
+buttons save the layout preference in this browser. All module links work without
+JavaScript. Deploy `templates/` and `static/` alongside `app.py`, including when
+the application is mounted under a URL prefix.
+
 `python app.py` starts Flask's development server. A shared Linux deployment
 should import `app:app` through a production WSGI server and place it behind the
 same private proxy, VPN, or authentication layer used for other internal tools.
@@ -461,7 +467,8 @@ production database.
 
 | Path | Purpose |
 |---|---|
-| `app.py` | Flask application, page shell, exports, statistics, and filing ZIP downloads. |
+| `app.py` | Flask application, exports, statistics, and filing ZIP downloads. |
+| `templates/`, `static/` | Shared page layout, module directory, report controls, styles, scripts and artwork. |
 | `common.py` | Environment loading, data paths, read-only SQLite connections, and EIN normalization. |
 | `queries/` | Research modules and plugin documentation. |
 | `rebuild_irs990_slim_clean.py` | Full database rebuild, append, and preflight entry point. |

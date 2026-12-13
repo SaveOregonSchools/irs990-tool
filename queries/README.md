@@ -42,6 +42,11 @@ Modules can also declare UI capabilities such as `PDF_EXPORT`,
 `EXPORTS_REQUIRE_RESULTS`. A filing-download module implements
 `filing_xml_paths(form)` and returns validated local `Path` objects.
 
+The default run button appears in the action bar alongside exports. Set
+`INLINE_RUN_BUTTON = True` only when `render_fields(form)` includes the
+primary submit button. The profile reports use `_profile_fields.profile_fields`
+to place actions beside the identifier and organization-name inputs.
+
 Use `export_headers()` when the CSV export should omit helper columns that are useful in the preview UI, such as a generated SQL column.
 
 ---

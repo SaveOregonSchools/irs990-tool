@@ -83,19 +83,22 @@ def render_fields(form) -> str:
         return "\n".join(opts)
 
     return f"""
-    <div class="row" style="display:flex; gap:16px; flex-wrap:wrap;">
-      <div style="flex:1 1 320px;">
+    <div class="row grant-options">
+      <div>
         <label><input type="checkbox" id="return_all" name="return_all" {return_all}>
           <b>Return all Non-Profits</b>
         </label>
         <div style="color:#666; font-size: 90%; margin-top:4px;">
           If checked, the EIN list is ignored. Use the state/year filters below.
         </div>
+        <label><input type="checkbox" id="dedupe" name="dedupe" {dedupe_checked}>
+          <b>Remove duplicate rows</b> (default)
+        </label>
       </div>
 
-      <div style="flex:0 1 220px;">
+      <div>
         <label for="mode"><b>Show grants</b>:</label><br>
-        <select id="mode" name="mode" style="min-width:200px;">
+        <select id="mode" name="mode">
           <option value="paid"{_sel("paid")}>Paid (grants issued by filer EINs)</option>
           <option value="received"{_sel("received")}>Received (grants received by recipient EINs)</option>
           <option value="both"{_sel("both")}>Both</option>
@@ -103,46 +106,42 @@ def render_fields(form) -> str:
         <div style="color:#666; font-size: 90%; margin-top:4px;">Applies to how EINs are matched.</div>
       </div>
 
-      <div style="flex:0 1 260px;">
-        {review_query.form_note()}
+      <div>
         <label><input type="checkbox" id="use_resolved_grants" name="use_resolved_grants" {use_resolved}>
           <b>Use enhanced grant-recipient matching</b>
         </label>
         <div style="color:#666; font-size: 90%; margin-top:4px;">
           Received mode searches by final resolved recipient EIN; paid mode displays resolved recipient identity.
         </div>
+        {review_query.form_note()}
+      </div>
+    </div>
+    <div class="row grant-filters">
+
+      <div>
+        <label for="filer_state"><b>Filer state</b> (paid)</label><br>
+        <select id="filer_state" name="filer_state">{_state_options(filer_state_val)}</select>
       </div>
 
-      <div style="flex:0 1 180px;">
-        <label for="filer_state"><b>Filer state</b> (Paid mode):</label><br>
-        <select id="filer_state" name="filer_state" style="min-width:160px;">{_state_options(filer_state_val)}</select>
+      <div>
+        <label for="recipient_state"><b>Recipient state</b> (received)</label><br>
+        <select id="recipient_state" name="recipient_state">{_state_options(recipient_state_val)}</select>
       </div>
 
-      <div style="flex:0 1 200px;">
-        <label for="recipient_state"><b>Recipient state</b> (Received mode):</label><br>
-        <select id="recipient_state" name="recipient_state" style="min-width:180px;">{_state_options(recipient_state_val)}</select>
-      </div>
-
-      <div style="flex:0 1 140px;">
+      <div>
         <label for="min_year"><b>Min tax year</b>:</label><br>
-        <input id="min_year" name="min_year" type="number" inputmode="numeric" value="{min_year}" placeholder="e.g. 2019" style="width:120px;">
+        <input id="min_year" name="min_year" type="number" inputmode="numeric" value="{min_year}" placeholder="e.g. 2019">
       </div>
 
-      <div style="flex:0 1 140px;">
+      <div>
         <label for="max_year"><b>Max tax year</b>:</label><br>
-        <input id="max_year" name="max_year" type="number" inputmode="numeric" value="{max_year}" placeholder="e.g. 2023" style="width:120px;">
+        <input id="max_year" name="max_year" type="number" inputmode="numeric" value="{max_year}" placeholder="e.g. 2023">
       </div>
 
-      <div style="flex:0 1 180px;">
+      <div>
         <label for="max_rows"><b>Max rows</b>:</label><br>
-        <input id="max_rows" name="max_rows" type="number" inputmode="numeric" value="{max_rows_val}" style="width:160px;">
-        <div style="color:#666; font-size: 90%; margin-top:4px;">Default {DEFAULT_MAX_ROWS:,} (Excel-ish limit).</div>
-      </div>
-
-      <div style="flex:0 1 240px; align-self:flex-end;">
-        <label><input type="checkbox" id="dedupe" name="dedupe" {dedupe_checked}>
-          <b>Remove duplicate rows</b> (default)
-        </label>
+        <input id="max_rows" name="max_rows" type="number" inputmode="numeric" value="{max_rows_val}">
+        <div style="color:#666; font-size: 90%; margin-top:4px;">Default {DEFAULT_MAX_ROWS:,} rows.</div>
       </div>
     </div>
 

@@ -6,6 +6,7 @@ from typing import Dict, Iterable, List, Optional, Tuple
 from common import connect_olms_ro, request_result
 from queries._olms_payments import scoped_payees
 from queries._links import query_url
+from queries._profile_fields import profile_fields
 from queries._olms_common import clean_ein, fnums, h
 
 
@@ -24,23 +25,13 @@ META["headers"] = HEADERS
 HIDE_PREVIEW_LIMIT = True
 HIDE_CSV_EXPORT = True
 DISABLE_ROW_LIMIT = True
+INLINE_RUN_BUTTON = True
 RUN_BUTTON_LABEL = "Open Union"
 
 
 
 def render_fields(form) -> str:
-    form = form or {}
-    return f"""
-    <div class="row" style="display:flex;gap:14px;flex-wrap:wrap;align-items:flex-end">
-      <div><label><b>OLMS file number:</b></label><br>
-        <input name="f_num" value="{h(form.get('f_num',''))}" placeholder="e.g. 123456"></div>
-      <div><label><b>Matched IRS EIN:</b></label><br>
-        <input name="ein" value="{h(form.get('ein',''))}" placeholder="e.g. 12-3456789"></div>
-      <div style="min-width:320px"><label><b>Organization name:</b></label><br>
-        <input name="org_search" value="{h(form.get('org_search',''))}" style="width:100%" placeholder="e.g. Oregon Education Association"></div>
-      <div><button name="_action" value="search_org">Search Name</button></div>
-    </div>
-    """
+    return profile_fields(form or {}, RUN_BUTTON_LABEL, "Oregon Education Association", union=True)
 
 
 def _cache_key(form) -> Tuple[str, str, str, str]:
@@ -237,7 +228,7 @@ def _render_search(report: Dict) -> str:
         f"<td>{h(row[5])}</td><td>{h(row[6])}</td></tr>"
         for row in rows
     )
-    return f"<h3>Union candidates</h3><table><thead><tr><th>F_NUM</th><th>Name</th><th>Affiliation</th><th>Location</th><th>Latest period</th><th>Matched EIN</th></tr></thead><tbody>{body}</tbody></table>"
+    return f"<h3>Union candidates</h3><div class='report-table'><table><thead><tr><th>F_NUM</th><th>Name</th><th>Affiliation</th><th>Location</th><th>Latest period</th><th>Matched EIN</th></tr></thead><tbody>{body}</tbody></table></div>"
 
 
 def render_results(form, headers, rows) -> str:
@@ -253,7 +244,7 @@ def render_results(form, headers, rows) -> str:
         if ein else "Unmatched"
     )
     summary = f"""
-      <div style="border:1px solid #d8dde6;padding:14px;border-radius:7px;margin:12px 0">
+      <div class="surface">
         <h2 style="margin-top:0">{h(org.get('display_name'))}</h2>
         <p><b>OLMS F_NUM:</b> {h(org.get('f_num'))} &nbsp; <b>Affiliation:</b> {h(org.get('affiliation'))}
         &nbsp; <b>Location:</b> {h(org.get('city'))}, {h(org.get('state'))}</p>
@@ -290,11 +281,11 @@ def render_results(form, headers, rows) -> str:
     return summary + f"""
       <p class="note"><b>Based on OLMS data loaded as of {h(data_as_of)}.</b> Potential missing filings are conservative research flags, not legal conclusions.</p>
       <h3>Financial and membership trends</h3>
-      <table><thead><tr><th>Period end</th><th>Form</th><th>Members</th><th>Receipts</th><th>Disbursements</th><th>Assets</th><th>Liabilities</th><th>Regular dues</th></tr></thead><tbody>{trend_rows}</tbody></table>
+      <div class='report-table'><table><thead><tr><th>Period end</th><th>Form</th><th>Members</th><th>Receipts</th><th>Disbursements</th><th>Assets</th><th>Liabilities</th><th>Regular dues</th></tr></thead><tbody>{trend_rows}</tbody></table></div>
       <h3>Filing history</h3>
-      <table><thead><tr><th>Period</th><th>Form</th><th>Original received</th><th>Due</th><th>Status</th><th>Days late</th><th>Amendments</th><th>Latest received</th><th>Hardship</th><th>RPT_ID</th></tr></thead><tbody>{history_rows}</tbody></table>
+      <div class='report-table'><table><thead><tr><th>Period</th><th>Form</th><th>Original received</th><th>Due</th><th>Status</th><th>Days late</th><th>Amendments</th><th>Latest received</th><th>Hardship</th><th>RPT_ID</th></tr></thead><tbody>{history_rows}</tbody></table></div>
       <h3>Potential gaps / current expectation</h3>
-      <table><thead><tr><th>Expected period end</th><th>Due</th><th>Status</th><th>Days overdue</th><th>Reason</th></tr></thead><tbody>{missing_rows}</tbody></table>
+      <div class='report-table'><table><thead><tr><th>Expected period end</th><th>Due</th><th>Status</th><th>Days overdue</th><th>Reason</th></tr></thead><tbody>{missing_rows}</tbody></table></div>
       <h3>Per-year research highlights (latest amendments)</h3>
-      <table><thead><tr><th>Period</th><th>Top grants/contributions</th><th>Top vendors/payees</th><th>Top officers/employees</th></tr></thead><tbody>{''.join(research)}</tbody></table>
+      <div class='report-table'><table><thead><tr><th>Period</th><th>Top grants/contributions</th><th>Top vendors/payees</th><th>Top officers/employees</th></tr></thead><tbody>{''.join(research)}</tbody></table></div>
     """

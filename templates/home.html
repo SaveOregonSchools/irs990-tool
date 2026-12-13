@@ -1,0 +1,58 @@
+{% extends "base.html" %}
+{% block head %}
+  <script defer src="{{ url_for('static', filename='directory.js') }}"></script>
+{% endblock %}
+{% block banner %}
+  <div class="panorama">
+    <div class="wrap">
+      <h1>Research Console</h1>
+      <div class="search-box" role="search" hidden>
+        {{ icon('search') }}
+        <input type="search" id="module-search" aria-label="Search modules" placeholder="Search modules by name or keyword" autocomplete="off" aria-keyshortcuts="/">
+        <kbd aria-hidden="true">/</kbd>
+      </div>
+      <noscript>Select a module from the list below.</noscript>
+    </div>
+  </div>
+{% endblock %}
+{% block content %}
+<div class="directory-controls" hidden>
+  <div role="group" aria-label="Filter modules" class="filters">
+    {% for key, label in [('all', 'All modules'), ('irs', 'IRS 990'), ('olms', 'Labor / OLMS'), ('maintenance', 'Data maintenance')] if counts.get(key) %}
+      <button type="button" data-filter="{{ key }}" aria-pressed="{{ 'true' if key == 'all' else 'false' }}">
+        {{ label }} <span>{{ counts[key] }}</span>
+      </button>
+    {% endfor %}
+  </div>
+  <div role="group" aria-label="Display" class="layout-switch">
+    {% for mode in ['grid', 'list'] %}
+      <button type="button" data-view="{{ mode }}" aria-label="{{ mode|capitalize }} view" title="{{ mode|capitalize }} view" aria-pressed="{{ 'true' if mode == 'grid' else 'false' }}">{{ icon(mode) }}</button>
+    {% endfor %}
+  </div>
+</div>
+<p role="status" class="sr-only" id="match-count"></p>
+<div class="module-columns">
+  {% for section in home_sections %}
+    <section class="module-group module-group-{{ section.group }}" data-group="{{ section.group }}">
+      <h2>{{ section.title }}</h2>
+      <div class="module-list">
+        {% for item in section.entries %}
+          <a class="module-link" href="{{ item.href }}">
+            <span class="tile-icon" data-icon="{{ item.icon }}">{{ icon(item.icon) }}</span>
+            <span class="module-copy">
+              <strong>{{ item.label }}</strong>
+              <span class="description">{{ item.description }}</span>
+            </span>
+            {{ icon('arrow') }}
+          </a>
+        {% endfor %}
+      </div>
+    </section>
+  {% endfor %}
+</div>
+<div class="empty-state" hidden>
+  {{ icon('search') }}
+  <h2>No matching modules</h2>
+  <button type="button" class="secondary" id="reset-directory">Show all modules</button>
+</div>
+{% endblock %}
