@@ -1,6 +1,7 @@
 """Resolve legal names by filing. Never infer a continuation from the legacy DBA field."""
 import sqlite3
 from contextlib import ExitStack, closing
+from itertools import islice
 from pathlib import Path
 from typing import NamedTuple
 from xml.etree import ElementTree as ET
@@ -59,14 +60,14 @@ def _form_alias(stream, first):
     return None
 
 
-def _xml_org_name(inventory, filing_id, ein, first_line, *, main_db=None, include_body=False):
+def _xml_org_name(inventory, filing_id, ein, first_line, *, main_db=None, include_body=False, records=None):
     """Verify the filer before resolving a legacy continuation or an explicit DBA."""
     from grant_pilot_headers import _read_header, _text
     from rebuild_irs990_slim_clean import filer_matching_names
 
     try:
         path = sources.preferred_inventory_source(
-            sources.inventory_rows(inventory, filing_id), filing_id, main_db=main_db
+            records if records is not None else sources.inventory_rows(inventory, filing_id), filing_id, main_db=main_db
         )
         if not path or path.stem != filing_id or path.suffix.lower() != ".xml":
             return None
@@ -165,21 +166,34 @@ class NameLookup:
         """Open the inventory lazily, at most once for the entire result batch."""
         with ExitStack() as stack:
             inventory = None
-            for fid, ein, first, second, legal, alias, *fields in rows:
-                if fid and not legal and first and second:
-                    if fid not in self._headers:
-                        if inventory is None:
-                            inventory = self._inventory(stack)
-                        if len(self._headers) >= 4096:
-                            self._headers.clear()
-                        self._headers[fid] = (_xml_org_name(inventory, fid, ein, first, main_db=self.conn)
-                                              if inventory else None)
-                    if self._headers[fid]:
-                        legal, alias = self._headers[fid]
-                if first and second and first.strip().casefold() == second.strip().casefold():
-                    if legal and legal.casefold() == f"{first} {second}".casefold():
-                        legal = first
-                yield (FiledName(fid, ein, first, legal or first, alias or None, bool(legal)), *fields)
+            rows = iter(rows)
+            while batch := list(islice(rows, 300)):
+                required = [fid for fid, _, first, second, legal, *_ in batch
+                            if fid and not legal and first and second and fid not in self._headers]
+                if required and inventory is None:
+                    inventory = self._inventory(stack)
+                groups = {}
+                if required and inventory:
+                    try:
+                        groups = sources.inventory_groups(inventory, required)
+                    except sqlite3.Error:
+                        # Retry the individual checks so one unreadable record
+                        # cannot suppress another filing's verified legal name.
+                        pass
+                for fid, ein, first, second, legal, alias, *fields in batch:
+                    if fid and not legal and first and second:
+                        if fid not in self._headers:
+                            if len(self._headers) >= 4096:
+                                self._headers.clear()
+                            self._headers[fid] = _xml_org_name(
+                                inventory, fid, ein, first, main_db=self.conn, records=groups.get(fid)
+                            ) if inventory else None
+                        if self._headers[fid]:
+                            legal, alias = self._headers[fid]
+                    if first and second and first.strip().casefold() == second.strip().casefold():
+                        if legal and legal.casefold() == f"{first} {second}".casefold():
+                            legal = first
+                    yield (FiledName(fid, ein, first, legal or first, alias or None, bool(legal)), *fields)
 
     def by_filing(self, filing_ids):
         if not self.available:

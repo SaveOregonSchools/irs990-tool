@@ -7,20 +7,20 @@ import textwrap
 import urllib.parse
 import xml.etree.ElementTree as ET
 from collections import defaultdict
+from contextlib import closing
 from datetime import date
 from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 
-from common import attach_grant_work_ro, connect_ro, grant_review_cache_key, normalize_eins
+from common import ReportRows, attach_grant_work_ro, connect_ro, grant_review_cache_key, normalize_eins, request_result
 import query_name_index
 from queries._links import query_url
 from queries import _grant_review_query as review_query
 from queries._risk_external import fetch_external_checks
 from queries._risk_network import (
-    available as risk_network_available,
     network_for_ein,
     risk_network_path,
 )
-from queries._risk_screening import lookup_irs_status, lookup_name_candidates
+from queries._risk_screening import ScreeningBatch, lookup_irs_status, lookup_name_candidates
 from queries import ngo_core_data
 from queries import _filing_sources as sources, _org_names, _org_search
 
@@ -52,8 +52,6 @@ DISABLE_ROW_LIMIT = True
 PDF_EXPORT = True
 RUN_BUTTON_LABEL = "Analyze EIN"
 
-_LAST_KEY = None
-_LAST_REPORT = None
 
 
 def _h(value) -> str:
@@ -569,7 +567,7 @@ def _grant_detail_consistency(conn, years: List[Dict]) -> Dict[int, Dict]:
     return results
 
 
-def _grant_indicators(conn, years: List[Dict]) -> List[Dict]:
+def _grant_indicators(conn, years: List[Dict], *, detail_consistency=None) -> List[Dict]:
     if not _object_exists(conn, "grants_compat_v1"):
         return []
     by_year = {int(row.get("tax_year") or 0): row for row in years}
@@ -615,7 +613,8 @@ def _grant_indicators(conn, years: List[Dict]) -> List[Dict]:
     ORDER BY y.tax_year DESC
     """
     indicators = []
-    detail_consistency = _grant_detail_consistency(conn, years)
+    if detail_consistency is None:
+        detail_consistency = _grant_detail_consistency(conn, years)
     for tax_year, summary in detail_consistency.items():
         if not summary.get("material_mismatch"):
             continue
@@ -1979,32 +1978,46 @@ def _shared_people_network(conn, ein: str, connections: Dict[str, Dict]) -> Dict
             candidate["query_keys"].add(_text(raw_key))
             candidate["subject_roles"].add(role_label)
 
+    # Preserve the per-name 11-organization cap. Each branch can stop at
+    # the cap and uses the existing UPPER(name) index. Batch the branches
+    # per source and skip detail joins where no other filer was found.
     shared_keys: Set[str] = set()
+    degrees = {key: set() for key in candidates}
+    matched = defaultdict(list)
+    for people, name_col, role in sources:
+        queries, values = [], []
+        for key, candidate in candidates.items():
+            if len(degrees[key]) > 10:
+                continue
+            names = sorted(candidate["query_keys"])
+            placeholders = ",".join("?" for _ in names)
+            queries.append(f"""
+                SELECT ?, ein FROM (
+                    SELECT c.ein FROM {people} p
+                    JOIN {canonical} c ON c.filing_id=p.filing_id
+                    WHERE UPPER(p.{name_col}) IN ({placeholders}) AND c.ein<>?
+                    GROUP BY c.ein LIMIT 11
+                )""")
+            values.extend([key, *names, ein])
+        if not queries:
+            break
+        found = set()
+        for key, other_ein in conn.execute(" UNION ALL ".join(queries), values):
+            degrees[key].add(_text(other_ein))
+            found.add(key)
+        for key in found:
+            matched[key].append((people, name_col, role))
+
     suppressed_hubs = 0
     for person_key, candidate in candidates.items():
-        query_keys = sorted(candidate["query_keys"])
-        placeholders = ",".join("?" for _ in query_keys)
-        other_eins: Set[str] = set()
-        for people, name_col, _role_label in sources:
-            degree_sql = f"""
-            SELECT c.ein
-            FROM {people} p
-            JOIN {canonical} c ON c.filing_id = p.filing_id
-            WHERE UPPER(p.{name_col}) IN ({placeholders}) AND c.ein <> ?
-            GROUP BY c.ein
-            LIMIT 11
-            """
-            other_eins.update(
-                _text(row[0]) for row in conn.execute(degree_sql, [*query_keys, ein])
-            )
-            if len(other_eins) > 10:
-                break
-        if len(other_eins) > 10:
+        if len(degrees[person_key]) > 10:
             suppressed_hubs += 1
             continue
+        query_keys = sorted(candidate["query_keys"])
+        placeholders = ",".join("?" for _ in query_keys)
 
         subject_roles = ", ".join(sorted(candidate["subject_roles"]))
-        for people, name_col, role_label in sources:
+        for people, name_col, role_label in matched[person_key]:
             other_sql = f"""
             SELECT c.ein, MAX(r.org_name), COUNT(DISTINCT c.tax_year), MAX(c.tax_year), MAX(p.{name_col})
             FROM {people} p
@@ -2360,10 +2373,11 @@ def _connection_scored_relationships(item: Dict) -> Set[str]:
     return item.get("relationships") or set()
 
 
-def _build_network(conn, ein: str, years: List[Dict]) -> Dict:
+def _build_network(conn, ein: str, years: List[Dict], *, grant_consistency=None) -> Dict:
     connections: Dict[str, Dict] = {}
     metrics = {}
-    grant_consistency = _grant_detail_consistency(conn, years)
+    if grant_consistency is None:
+        grant_consistency = _grant_detail_consistency(conn, years)
     contaminated_years = {
         int(year) for year, summary in grant_consistency.items() if summary.get("inflated")
     }
@@ -2655,9 +2669,14 @@ def _recent_people_for_screening(conn, years: List[Dict], limit: int = 8) -> Lis
 
 
 def _load_public_screening(conn, ein: str, years: List[Dict]) -> Dict:
+    with closing(ScreeningBatch()) as batch:
+        return _screen_subjects(conn, ein, years, batch)
+
+
+def _screen_subjects(conn, ein, years, batch):
     latest = years[0] if years else {}
     try:
-        irs = lookup_irs_status(ein)
+        irs = lookup_irs_status(ein, batch=batch)
     except Exception:
         irs = {"available": False, "results": [], "coverage": [], "error": "IRS screening lookup failed."}
     try:
@@ -2666,7 +2685,7 @@ def _load_public_screening(conn, ein: str, years: List[Dict]) -> Dict:
             city=latest.get("city") or "",
             region=latest.get("state") or "",
             country="US",
-            entity_type="organization",
+            entity_type="organization", batch=batch,
             limit=12,
         )
     except Exception:
@@ -2678,7 +2697,7 @@ def _load_public_screening(conn, ein: str, years: List[Dict]) -> Dict:
             try:
                 result = lookup_name_candidates(
                     person.get("name") or "",
-                    entity_type="individual",
+                    entity_type="individual", batch=batch,
                     limit=6,
                 )
             except Exception:
@@ -2802,7 +2821,9 @@ def _load_indexed_network(ein: str, years: List[Dict]) -> Dict:
     path = risk_network_path()
     base = {"available": False, "path": str(path), "outgoing": [], "incoming": [], "shared_neighbors": [], "sources": [], "build": {}}
     try:
-        if not risk_network_available():
+        # network_for_ein checks bindings, completion, schema and source
+        # freshness on the connection that actually reads the edges.
+        if not path.is_file():
             base["error"] = "Indexed network sidecar is not installed or has not completed a build."
             return base
         tax_years = [int(row.get("tax_year")) for row in years if row.get("tax_year") not in (None, "")]
@@ -2875,7 +2896,9 @@ def _build_local_analysis(years: List[Dict]) -> Dict:
         ein = _text(years[0].get("ein")) if years else ""
         bmf = _load_bmf_profile(conn, ein, years) if ein else {"available": False, "matched": False}
         governance = _load_governance_xml(ein, years) if ein else {"available": False, "records": []}
-        network = _build_network(conn, ein, years) if ein else {"connections": [], "paths": [], "metrics": {}}
+        consistency = _grant_detail_consistency(conn, years)
+        network = (_build_network(conn, ein, years, grant_consistency=consistency)
+                   if ein else {"connections": [], "paths": [], "metrics": {}})
         indexed_network = _load_indexed_network(ein, years) if ein else {"available": False}
         network["indexed"] = indexed_network
         _complete_network_names(conn, network)
@@ -2884,7 +2907,7 @@ def _build_local_analysis(years: List[Dict]) -> Dict:
         indicators.extend(_financial_indicators(years, bmf))
         indicators.extend(_filing_status_indicators(years))
         indicators.extend(_compensation_indicators(conn, years))
-        indicators.extend(_grant_indicators(conn, years))
+        indicators.extend(_grant_indicators(conn, years, detail_consistency=consistency))
         indicators.extend(_grant_identity_indicators(conn, years))
         indicators.extend(_contractor_indicators(conn, years))
         indicators.extend(_related_org_indicators(conn, years))
@@ -3075,16 +3098,17 @@ def _cache_key(form) -> str:
     return release + f"action:search|name:{name}|external:{external_mode}"
 
 
+def _report(form):
+    return request_result(__name__, _cache_key(form), lambda: _build_report(form))
+
+
 def run(form):
-    global _LAST_KEY, _LAST_REPORT
-    report = _build_report(form)
-    _LAST_KEY = _cache_key(form)
-    _LAST_REPORT = report
-    return HEADERS, _rows_from_report(report)
+    report = _report(form)
+    return HEADERS, ReportRows(_rows_from_report(report), report, _cache_key(form))
 
 
 def export_rows(form) -> Iterable[Tuple]:
-    return _rows_from_report(_build_report(form))
+    return _rows_from_report(_report(form))
 
 
 def _render_search_results(report: Dict) -> str:
@@ -4559,8 +4583,7 @@ def _render_report(report: Dict, print_mode: bool = False) -> str:
 
 
 def render_results(form, headers, rows) -> str:
-    key = _cache_key(form)
-    report = _LAST_REPORT if key == _LAST_KEY and _LAST_REPORT is not None else _build_report(form)
+    report = rows.report if isinstance(rows, ReportRows) and rows.key == _cache_key(form) else _report(form)
     if "search_results" in report:
         return _render_search_results(report)
     if report.get("error"):
@@ -4569,7 +4592,7 @@ def render_results(form, headers, rows) -> str:
 
 
 def render_pdf_export(form) -> str:
-    report = _build_report(form)
+    report = _report(form)
     if report.get("error"):
         body = f'<div class="err"><b>{_h(report["error"])}</b></div>'
     elif "search_results" in report:

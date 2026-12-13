@@ -16,10 +16,15 @@ from datetime import datetime, timezone
 from difflib import SequenceMatcher
 from typing import Any, Mapping
 
+from queries._pending import PendingLookups
+
+_PENDING = PendingLookups()
+
 try:
-    from fac_bulk import lookup_fac_by_ein as _lookup_offline_fac
+    from fac_bulk import DEFAULT_FAC_DB_PATH, lookup_fac_by_ein as _lookup_offline_fac
 except ImportError:  # pragma: no cover - permits isolated query-module reuse
     _lookup_offline_fac = None
+    DEFAULT_FAC_DB_PATH = None
 
 
 _USER_AGENT = "irs990-tool-risk-dashboard/1.0"
@@ -402,7 +407,13 @@ def _status(status: str, reason: str = "") -> dict[str, Any]:
 
 def _config_fingerprint(environ: Mapping[str, str]) -> str:
     # The digest prevents credentials from becoming cache keys or appearing in repr/debug output.
+    try:
+        info = DEFAULT_FAC_DB_PATH.stat()
+        revision = str((info.st_dev, info.st_ino, info.st_mtime_ns, info.st_size))
+    except (OSError, AttributeError):
+        revision = "unavailable"
     values = (
+        revision,
         environ.get("FAC_API_KEY") or environ.get("API_GOV_KEY") or "",
         environ.get("SAM_API_KEY") or "",
         environ.get("FEC_API_KEY") or "",
@@ -423,7 +434,7 @@ def _cache_get(key: tuple[str, str, str, str, str]) -> dict[str, Any] | None:
         if expires_at <= now:
             _CACHE.pop(key, None)
             return None
-        return copy.deepcopy(value)
+        return value
 
 
 def _cache_put(key: tuple[str, str, str, str, str], value: dict[str, Any]) -> None:
@@ -1657,9 +1668,22 @@ def fetch_external_checks(
         normalized_mode,
         _config_fingerprint(env),
     )
-    cached = _cache_get(cache_key)
-    if cached is not None:
-        return cached
+
+    def load():
+        cached = _cache_get(cache_key)
+        if cached is not None:
+            return cached
+        result = _fetch_sources(normalized_ein, normalized_name, normalized_state, normalized_mode,
+                                env, opener, bounded_timeout)
+        _cache_put(cache_key, result)
+        return result
+
+    # The owner and all waiting requests get independent nested result data.
+    return copy.deepcopy(_PENDING.run((cache_key, bounded_timeout, id(opener)), load))
+
+
+def _fetch_sources(normalized_ein, normalized_name, normalized_state, normalized_mode,
+                   env, opener, bounded_timeout):
 
     fetched_at = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
     if normalized_mode == "local":
@@ -1744,8 +1768,7 @@ def fetch_external_checks(
         "sources": _build_sources(results),
         **results,
     }
-    _cache_put(cache_key, result)
-    return copy.deepcopy(result)
+    return result
 
 
 __all__ = ["fetch_external_checks"]

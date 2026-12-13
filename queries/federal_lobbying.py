@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import hashlib
 import html
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 import re
@@ -18,6 +20,7 @@ from typing import Dict, Iterable, List, Mapping, Sequence, Tuple
 from flask import has_request_context, url_for
 
 from queries._org_names import NameLookup
+from queries._pending import PendingLookups
 from common import connect_ro, normalize_eins
 from queries._links import query_url
 
@@ -54,6 +57,9 @@ DISABLE_ROW_LIMIT = True
 EXPORTS_REQUIRE_RESULTS = True
 RUN_BUTTON_LABEL = "Find LDA.gov Matches"
 
+_PENDING = PendingLookups()
+# One bounded pool per process. Each role still paginates sequentially.
+_ROLES = ThreadPoolExecutor(max_workers=2, thread_name_prefix="lda-search")
 _LDA_BASE_URL = "https://lda.gov/api/v1/"
 _REGISTRANTS_URL = _LDA_BASE_URL + "registrants/"
 _CLIENTS_URL = _LDA_BASE_URL + "clients/"
@@ -407,16 +413,15 @@ def _find_matches(candidates: Sequence[str]) -> List[Tuple]:
     for source_name in candidates:
         rows: List[Tuple] = []
         seen = set()
-        registrants = _fetch_collection(
-            _REGISTRANTS_URL,
-            {"registrant_name": source_name},
-            max_results=_MAX_MATCHES_PER_ROLE,
-        )
-        clients = _fetch_collection(
-            _CLIENTS_URL,
-            {"client_name": source_name},
-            max_results=_MAX_MATCHES_PER_ROLE,
-        )
+        jobs = [
+            _ROLES.submit(_fetch_collection, endpoint, {field: source_name}, max_results=_MAX_MATCHES_PER_ROLE)
+            for endpoint, field in ((_REGISTRANTS_URL, "registrant_name"), (_CLIENTS_URL, "client_name"))
+        ]
+        try:
+            registrants, clients = (job.result() for job in jobs)
+        finally:
+            for job in jobs:
+                job.cancel()
 
         for role, items in (("registrant", registrants), ("client", clients)):
             for item in items:
@@ -558,25 +563,29 @@ def _cache_put(cache_key: str, rows: Sequence[Tuple]) -> None:
             _CACHE.popitem(last=False)
 
 
+def _cached_lookup(key, load):
+    token = _request_headers().get("Authorization", "")
+    key = hashlib.sha256(token.encode()).hexdigest() + ":" + key
+
+    def fetch():
+        rows = _cache_get(key)
+        if rows is None:
+            rows = load()
+            _cache_put(key, rows)
+        return rows
+
+    return list(_PENDING.run(key, fetch))
+
+
 def run(form):
     if (form or {}).get("action") == "load_filings":
         role, entity_id, selected_name = _parse_selected_match(form)
-        cache_key = f"filings:{role}:{entity_id}:{_name_key(selected_name)}"
-        cached = _cache_get(cache_key)
-        if cached is not None:
-            return HEADERS, cached
-        rows = _filings_for_match(role, entity_id, selected_name)
-        _cache_put(cache_key, rows)
-        return HEADERS, rows
+        key = f"filings:{role}:{entity_id}:{_name_key(selected_name)}"
+        return HEADERS, _cached_lookup(key, lambda: _filings_for_match(role, entity_id, selected_name))
 
     _ein, candidates = _parse_search(form)
-    cache_key = "matches:" + "\x1f".join(_name_key(name) for name in candidates)
-    cached = _cache_get(cache_key)
-    if cached is not None:
-        return MATCH_HEADERS, cached
-    rows = _find_matches(candidates)
-    _cache_put(cache_key, rows)
-    return MATCH_HEADERS, rows
+    key = "matches:" + json.dumps([_name_key(name) or name.casefold() for name in candidates])
+    return MATCH_HEADERS, _cached_lookup(key, lambda: _find_matches(candidates))
 
 
 def export_rows(form) -> Iterable[Tuple]:

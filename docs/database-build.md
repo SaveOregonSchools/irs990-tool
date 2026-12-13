@@ -569,6 +569,12 @@ python refresh_data_stats.py --db db/irs990.db
 
 The enhanced grant matching batch runs this refresh automatically after rebuilding the grant matching layer.
 
+### Optional partial-name index
+
+After building the exact-name index with `python query_name_index.py`, run `python query_substring_index.py` in the same environment. This requires SQLite FTS5 with the trigram tokenizer. It stores distinct uppercase spellings in a local database under `cache/query-substrings`. The app checks both source files and the exact index before attaching it read-only. Database Statistics shows the index size and spelling count.
+
+Contains searches with at least three consecutive literal characters use these spellings as candidates. The original LIKE condition rechecks each row. A source that hits the row cap uses the original selection to preserve the same subset. Short searches and installations without a matching index use the existing path. Keep these local databases out of version control.
+
 ### Avoid active writers while rebuilding
 
 Close DB Browser write transactions and other scripts before running a rebuild or append. Read-only app connections are usually fine, but active write locks can cause failures.

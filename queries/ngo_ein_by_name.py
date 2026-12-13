@@ -8,11 +8,15 @@
 #
 from typing import List, Tuple, Iterable, Optional
 from queries import _filters
-from common import connect_ro, grant_review_cache_key
+import common
+from release_bundle import stamp
+from queries._rows import open_report as connect_ro
+from flask import has_request_context, request
+from functools import lru_cache
 from queries._org_search import FilingSearch
 import re
 from difflib import SequenceMatcher
-from datetime import datetime  # <- add this import at the top with the others
+from datetime import datetime
 
 META = {
     "key": "ngo_ein_by_name",
@@ -72,13 +76,13 @@ def _strip_trailing_suffixes(toks: List[str]) -> List[str]:
         i -= 1
     return toks[:i]
 
-# --- simple 1-entry cache so export doesn't re-run the query ---
-_LAST_KEY = None
-_LAST_ROWS = None
-_LAST_STATUS = "idle"   # <-- NEW: human-readable status string for the UI
+# An atomic pair keeps export identity and immutable rows together. Avoid
+# retaining very large results between requests.
+_LAST_RESULT = None
 
-def _ts():
-    return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+def _status():
+    return request.environ.get("irs990.name_status", "idle") if has_request_context() else "idle"
 
 def _cache_key_from_parsed(parsed_tuple):
     """
@@ -90,8 +94,12 @@ def _cache_key_from_parsed(parsed_tuple):
 
     # We key on everything that affects results (not on order of names parsing internals).
     # Tuple elements must be hashable; convert names list to a tuple.
+    try:
+        release = common.grant_review_cache_key() or tuple(stamp(common.DB_PATH))
+    except (OSError, ValueError):
+        release = None
     return (
-        "v6", grant_review_cache_key(),
+        "v7", release,
         tuple(names),
         state, min_year, max_year, bool(include_alt), bool(distinct_ein),
         int(max_hits_per_name), int(max_total_rows), bool(fuzzy_enabled), float(fuzzy_threshold)
@@ -278,7 +286,7 @@ def render_fields(form) -> str:
         border:1px solid #e5e7eb;
         border-radius:6px;
         padding:6px 10px;">
-        <b>Status:</b> {_html(globals().get("_LAST_STATUS", "idle"))}
+        <b>Status:</b> {_html(_status())}
       </div>
     </div>
     """
@@ -309,12 +317,17 @@ def _simple_pass(name: str, rows, include_alt: bool, distinct_ein: bool, max_hit
 def _fuzzy_pass(name: str, rows, include_alt: bool, distinct_ein: bool, max_hits: int, threshold: float):
     hits = []
     seen_ein = set()
+
+    @lru_cache(maxsize=2048)
+    def score_for(label):
+        return _fuzzy_score(name, label)
+
     for (ein, org_name, st, web, yr, fid, dba, ico) in rows:
-        score = _fuzzy_score(name, org_name)
+        score = score_for(org_name)
         if include_alt and dba:
-            score = max(score, _fuzzy_score(name, dba))
+            score = max(score, score_for(dba))
         if include_alt and ico:
-            score = max(score, _fuzzy_score(name, ico))
+            score = max(score, score_for(ico))
         if score < threshold:
             continue
         if distinct_ein and ein in seen_ein:
@@ -329,10 +342,24 @@ def _compute_rows(parsed):
     (names, state, min_year, max_year, include_alt, distinct_ein,
      max_hits_per_name, max_total_rows, _max_names, fuzzy_enabled, fuzzy_threshold) = parsed
 
-    search = FilingSearch(connect_ro(), state, min_year, max_year)
+    with connect_ro() as conn:
+        search = FilingSearch(conn, state, min_year, max_year)
+        return _matches(search, names, include_alt, distinct_ein, max_hits_per_name, max_total_rows,
+                        fuzzy_enabled, fuzzy_threshold)
+
+
+def _matches(search, names, include_alt, distinct_ein, max_hits_per_name, max_total_rows,
+             fuzzy_enabled, fuzzy_threshold):
+    resolved = {}
     out = []
 
     for name in names:
+        key = _WS.sub(" ", name).upper()
+        if key in resolved:
+            out.extend((name, *row[1:]) for row in resolved[key])
+            if len(out) >= max_total_rows and not fuzzy_enabled:
+                break
+            continue
         forms = _canon_forms(name)
         if not forms:
             continue
@@ -345,6 +372,7 @@ def _compute_rows(parsed):
             cand = search.candidates(name, core, limit, alternates=include_alt, fuzzy=True)
             rows = _fuzzy_pass(name, cand, include_alt, distinct_ein, max_hits_per_name, fuzzy_threshold)
 
+        resolved[key] = rows
         out.extend(rows)
         if len(out) >= max_total_rows and not fuzzy_enabled:
             break
@@ -355,34 +383,20 @@ def _compute_rows(parsed):
 
 
 def run(form):
+    global _LAST_RESULT
     parsed = _parse(form)
+    key = _cache_key_from_parsed(parsed)
     rows = _compute_rows(parsed)
-
-    # update cache
-    global _LAST_KEY, _LAST_ROWS, _LAST_STATUS
-    _LAST_KEY = _cache_key_from_parsed(parsed)
-    _LAST_ROWS = rows
-    _LAST_STATUS = f"Ran at {_ts()} • {len(rows)} row(s) • cache primed"
-
+    _LAST_RESULT = (key, tuple(rows)) if key[1] and len(rows) <= 5000 else None
+    if has_request_context():
+        request.environ["irs990.name_status"] = f"Ran at {datetime.now():%Y-%m-%d %H:%M:%S} · {len(rows):,} rows"
     return HEADERS, rows
 
 
 def export_rows(form):
-    global _LAST_KEY, _LAST_ROWS, _LAST_STATUS
     parsed = _parse(form)
-    key_now = _cache_key_from_parsed(parsed)
-
-    # If the form hasn't changed since run(), reuse results instantly.
-    if _LAST_KEY == key_now and _LAST_ROWS is not None:
-        _LAST_STATUS = f"Exported from cache at {_ts()} • {len(_LAST_ROWS)} row(s)"
-        for r in _LAST_ROWS:
-            yield r
-        return
-
-    # Otherwise, compute (and refresh the cache) just once.
-    rows = _compute_rows(parsed)
-    _LAST_KEY = key_now
-    _LAST_ROWS = rows
-    _LAST_STATUS = f"Export recomputed at {_ts()} • {len(rows)} row(s)"
-    for r in rows:
-        yield r
+    cached = _LAST_RESULT
+    if cached and cached[0] == _cache_key_from_parsed(parsed):
+        yield from cached[1]
+    else:
+        yield from _compute_rows(parsed)
