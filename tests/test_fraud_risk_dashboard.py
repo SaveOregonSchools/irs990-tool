@@ -270,7 +270,6 @@ class FraudRiskDashboardTests(unittest.TestCase):
         self.orig_external = mod.fetch_external_checks
         self.orig_lookup_irs = mod.lookup_irs_status
         self.orig_lookup_names = mod.lookup_name_candidates
-        self.orig_network_available = mod.risk_network_available
         self.orig_network_for_ein = mod.network_for_ein
         self.orig_network_path = mod.risk_network_path
         self.open_connections = []
@@ -296,7 +295,7 @@ class FraudRiskDashboardTests(unittest.TestCase):
         mod.lookup_name_candidates = lambda *args, **kwargs: {
             "available": False, "results": [], "coverage": [], "error": "fixture has no screening sidecar"
         }
-        mod.risk_network_available = lambda *args, **kwargs: False
+        mod.risk_network_path = lambda: Path(self.temp_dir.name) / "risk_network.db"
         ngo_core_data.run = lambda form: (
             ngo_core_data.HEADERS,
             [
@@ -326,7 +325,6 @@ class FraudRiskDashboardTests(unittest.TestCase):
         mod.fetch_external_checks = self.orig_external
         mod.lookup_irs_status = self.orig_lookup_irs
         mod.lookup_name_candidates = self.orig_lookup_names
-        mod.risk_network_available = self.orig_network_available
         mod.network_for_ein = self.orig_network_for_ein
         mod.risk_network_path = self.orig_network_path
         for conn in self.open_connections:
@@ -1707,8 +1705,7 @@ class FraudRiskDashboardTests(unittest.TestCase):
         self.assertEqual(mod._risk_score(indicators), 0)
 
     def test_indexed_network_sidecar_is_loaded_and_rendered_with_provenance(self):
-        mod.risk_network_available = lambda *args, **kwargs: True
-        mod.risk_network_path = lambda *args, **kwargs: Path(self.temp_dir.name) / "risk_network.db"
+        mod.risk_network_path().touch()
         mod.network_for_ein = lambda *args, **kwargs: {
             "ein": "111111111",
             "build": {"build_status": "complete", "completed_at": "2026-08-14T12:00:00Z"},

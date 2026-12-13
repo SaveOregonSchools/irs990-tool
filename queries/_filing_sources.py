@@ -6,7 +6,7 @@ from contextlib import closing, nullcontext
 from pathlib import Path, PurePosixPath
 from typing import Optional
 
-from common import configured_xml_root, connect_ro
+from common import configured_xml_root, connect_ro, request_result
 
 
 DEFAULT_INVENTORY = Path(
@@ -40,7 +40,7 @@ def _path_key(value: object) -> str:
 
 
 def _resolved_inventory_source(relative_path: object, legacy_source_file: object) -> Optional[Path]:
-    xml_root = configured_xml_root()
+    xml_root = request_result(__name__, os.getenv("IRS_XML_ROOT"), configured_xml_root)
     if xml_root:
         try:
             relative = _portable_relative_path(relative_path)
@@ -123,7 +123,7 @@ def preferred_inventory_source(rows, filing_id: str, *, main_db=None) -> Optiona
         relative_path = row[2]
         source_path = _resolved_inventory_source(relative_path, row[3])
         quarantine_status = row[6]
-        if quarantine_status or source_path is None or not source_path.is_file():
+        if quarantine_status or source_path is None:
             continue
         source_key = _path_key(relative_path)
         keep_key = _path_key(row[5])
@@ -151,14 +151,22 @@ def open_inventory():
     return sqlite3.connect(SOURCE_INVENTORY_DB_PATH.as_uri() + "?mode=ro&immutable=1", uri=True)
 
 
+def inventory_groups(inventory, filing_ids):
+    """Retain every duplicate and quarantine record for the requested IDs."""
+    keys = {fid: object_id_from_filing_id(fid) for fid in filing_ids}
+    by_object = {key: [] for key in keys.values()}
+    if by_object:
+        placeholders = ",".join("?" for _ in by_object)
+        for row in inventory.execute(f"""
+            SELECT filing_id, object_id, relative_path, source_file,
+                   duplicate_status, keep_source_file, quarantine_status
+            FROM source_files
+            WHERE object_id IN ({placeholders})
+            ORDER BY source_file COLLATE NOCASE
+        """, list(by_object)):
+            by_object.setdefault(str(row[1]), []).append(row)
+    return {fid: by_object[key] for fid, key in keys.items()}
+
+
 def inventory_rows(inventory, filing_id: str):
-    return inventory.execute(
-        """
-        SELECT filing_id, object_id, relative_path, source_file,
-               duplicate_status, keep_source_file, quarantine_status
-        FROM source_files
-        WHERE object_id = ?
-        ORDER BY source_file COLLATE NOCASE
-        """,
-        [object_id_from_filing_id(filing_id)],
-    ).fetchall()
+    return inventory_groups(inventory, [filing_id])[filing_id]

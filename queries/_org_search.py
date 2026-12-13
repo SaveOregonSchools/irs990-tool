@@ -204,6 +204,7 @@ class FilingSearch:
             self.params.extend((min_year, max_year))
         self._aliases = None
         self._has_alias_index = False
+        self._prefix_rows = None
 
     def _select(self, source, where, params, limit):
         fields = ["r.state", "r.website", "r.tax_year", "r.in_care_of_name"]
@@ -288,10 +289,18 @@ class FilingSearch:
             ampersand = core.replace(" and ", " & ")
             variants.extend((ampersand, "the " + ampersand))
         where, params = _prefix_clause(name, phrase, variants)
-        rows = {r[0]: r for r in self._select(self.source, where, params, limit)}
-        if alternates:
-            rows.update((r[0], r) for r in self._alternates(core, limit))
+        # A fuzzy fallback extends the same prefix and alternate candidates.
+        # Retain only the most recent set within this submitted list.
+        key = (tuple(params), core, alternates, limit)
+        if self._prefix_rows is not None and self._prefix_rows[0] == key:
+            rows = self._prefix_rows[1]
+        else:
+            rows = {r[0]: r for r in self._select(self.source, where, params, limit)}
+            if alternates:
+                rows.update((r[0], r) for r in self._alternates(core, limit))
+            self._prefix_rows = key, rows
         if fuzzy:
+            rows = rows.copy()
             # A typo in a long token must not exclude the filing before scoring.
             stem = tokens[0][:max(2, len(tokens[0]) - 2)]
             for row in self._select(self.source, "r.org_name LIKE ? OR r.org_name LIKE ?",

@@ -10,9 +10,11 @@
 
 from typing import List, Tuple, Iterable, Optional
 import query_name_index
+import query_substring_index
+from queries._rows import open_report as connect_ro
 from queries import _org_names
 from queries import _filters
-from common import connect_ro, preview_limit
+from common import preview_limit
 
 META = {
     "key": "people_lookup_v2",
@@ -369,7 +371,7 @@ def _returns_source(state: Optional[str], min_year: Optional[int], max_year: Opt
 
 def _query_table(conn, table: str, hit_col: str, label: str, detail_key: str,
                  person: str, fuzzy: bool, state: Optional[str],
-                 min_year: Optional[int], max_year: Optional[int], max_rows: int) -> List[Tuple]:
+                 min_year: Optional[int], max_year: Optional[int], max_rows: int, candidates=None) -> List[Tuple]:
     if not _exists(conn, table):
         return []
     if not _has_col(conn, table, "filing_id"):
@@ -380,10 +382,21 @@ def _query_table(conn, table: str, hit_col: str, label: str, detail_key: str,
     hit = _org_names.contractor_sql(conn, "t") if table == "vw_contractors" else f"t.{hit_col}"
     pred = _name_pred(hit, fuzzy)
     person_param = f"%{person}%" if fuzzy else person
-    indexed = (not fuzzy and table in ("grants_compat_v1", "vw_contractors")
-               and query_name_index.attach(conn))
-    if indexed:
+    indexed = table in ("grants_compat_v1", "vw_contractors") and (
+        candidates is not None or (not fuzzy and query_name_index.attach(conn)))
+    extra = []
+    if candidates is not None:
+        terms, value = candidates
+        extra.append(value)
+        if indexed:
+            target = "contractors" if table == "vw_contractors" else "recipients"
+            key = "id" if table == "vw_contractors" else query_name_index.recipient_key()
+            pred += f" AND t.{key} IN (SELECT key FROM query_names.{target} WHERE name IN ({terms}))"
+        else:
+            pred += f" AND UPPER({hit}) IN ({terms})"
+    elif indexed:
         pred += " AND " + query_name_index.candidate_filter(table, "t")
+        extra.append(person)
 
     returns_sql, returns_params, returns_filtered = _returns_source(
         state,
@@ -419,17 +432,25 @@ def _query_table(conn, table: str, hit_col: str, label: str, detail_key: str,
     WHERE {pred}
     LIMIT ?
     """
-    params = [label] + returns_params + [person_param] + ([person] if indexed else []) + [max_rows]
-    return conn.execute(sql, params).fetchall()
+    cap = max_rows + 1 if candidates is not None and max_rows > 0 else max_rows
+    params = [label] + returns_params + [person_param, *extra, cap]
+    rows = conn.execute(sql, params).fetchall()
+    if candidates is not None and 0 < max_rows < len(rows):
+        # A capped source has no explicit order. Preserve its original subset.
+        return _query_table(conn, table, hit_col, label, detail_key, person, fuzzy, state,
+                            min_year, max_year, max_rows)
+    return rows
 
 def _query_in_care_of(conn, person: str, fuzzy: bool, state: Optional[str],
-                      min_year: Optional[int], max_year: Optional[int], max_rows: int) -> List[Tuple]:
+                      min_year: Optional[int], max_year: Optional[int], max_rows: int, candidates=None) -> List[Tuple]:
     if not _exists(conn, "returns"):
         return []
     if not _has_col(conn, "returns", "in_care_of_name"):
         return []
 
     pred = _name_pred("r.in_care_of_name", fuzzy)
+    if candidates is not None:
+        pred += f" AND UPPER(r.in_care_of_name) IN ({candidates[0]})"
     person_param = f"%{person}%" if fuzzy else person
 
     returns_sql, returns_params, _ = _returns_source(
@@ -456,8 +477,12 @@ def _query_in_care_of(conn, person: str, fuzzy: bool, state: Optional[str],
     WHERE {pred}
     LIMIT ?
     """
-    params = returns_params + [person_param, max_rows]
-    return conn.execute(sql, params).fetchall()
+    cap = max_rows + 1 if candidates is not None and max_rows > 0 else max_rows
+    params = returns_params + [person_param] + ([candidates[1]] if candidates is not None else []) + [cap]
+    rows = conn.execute(sql, params).fetchall()
+    if candidates is not None and 0 < max_rows < len(rows):
+        return _query_in_care_of(conn, person, fuzzy, state, min_year, max_year, max_rows)
+    return rows
 
 def _dedupe_keep_first(rows: List[Tuple]) -> List[Tuple]:
     seen = set()
@@ -475,18 +500,25 @@ def _run_query(form, *, limit=None) -> List[Tuple]:
     if not person:
         return []
 
-    conn = connect_ro()
+    with connect_ro() as conn:
+        candidates = query_substring_index.candidates(conn, person) if fuzzy else None
+        if candidates is not None and candidates[1] == "[]":
+            return []
+        return _search_sources(conn, person, fuzzy, state, min_year, max_year, max_rows, limit, candidates)
+
+
+def _search_sources(conn, person, fuzzy, state, min_year, max_year, max_rows, limit, candidates):
     all_rows: List[Tuple] = []
 
     # direct returns "in care of" path
-    all_rows.extend(_query_in_care_of(conn, person, fuzzy, state, min_year, max_year, max_rows))
+    all_rows.extend(_query_in_care_of(conn, person, fuzzy, state, min_year, max_year, max_rows, candidates))
 
     # curated sources
     remaining = max_rows
     for table, hit_col, label, detail_key in CURATED:
         if remaining <= 0:
             break
-        rows = _query_table(conn, table, hit_col, label, detail_key, person, fuzzy, state, min_year, max_year, remaining)
+        rows = _query_table(conn, table, hit_col, label, detail_key, person, fuzzy, state, min_year, max_year, remaining, candidates)
         all_rows.extend(rows)
         remaining = max_rows - len(all_rows)
 

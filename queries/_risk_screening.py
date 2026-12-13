@@ -115,11 +115,37 @@ def _addresses(
     return [dict(row) for row in rows]
 
 
+class ScreeningBatch:
+    """Share one read-only snapshot across the names in one report."""
+
+    def __init__(self):
+        self._connections = {}
+        self._coverage = {}
+
+    def connection(self, path):
+        if path not in self._connections:
+            self._connections[path] = _connect_readonly(path)
+        return self._connections[path]
+
+    def coverage(self, conn, datasets):
+        key = (conn, tuple(datasets))
+        if key not in self._coverage:
+            self._coverage[key] = _coverage(conn, datasets)
+        return [dict(row) for row in self._coverage[key]]
+
+    def close(self):
+        for conn in self._connections.values():
+            conn.close()
+        self._connections.clear()
+        self._coverage.clear()
+
+
 def lookup_irs_status(
     ein: object,
     *,
     db_path: Optional[Path] = None,
     limit: int = 25,
+    batch: Optional[ScreeningBatch] = None,
 ) -> dict[str, Any]:
     """Return exact-EIN Pub. 78 and automatic-revocation records."""
 
@@ -140,9 +166,9 @@ def lookup_irs_status(
         return response
 
     try:
-        conn = _connect_readonly(path)
+        conn = batch.connection(path) if batch else _connect_readonly(path)
         try:
-            response["coverage"] = _coverage(conn, _IRS_DATASETS)
+            response["coverage"] = (batch.coverage if batch else _coverage)(conn, _IRS_DATASETS)
             rows = conn.execute(
                 """
                 SELECT
@@ -209,7 +235,8 @@ def lookup_irs_status(
             response["candidate_only"] = False
             return response
         finally:
-            conn.close()
+            if batch is None:
+                conn.close()
     except sqlite3.Error:
         response["error"] = "Public-screening sidecar could not be read."
         return response
@@ -305,6 +332,7 @@ def lookup_name_candidates(
     entity_type: object = "",
     db_path: Optional[Path] = None,
     limit: int = 15,
+    batch: Optional[ScreeningBatch] = None,
 ) -> dict[str, Any]:
     """Return conservative OFAC/HHS name candidates with location evidence.
 
@@ -344,9 +372,9 @@ def lookup_name_candidates(
 
     result_limit = _limit(limit, _MAX_NAME_RESULTS)
     try:
-        conn = _connect_readonly(path)
+        conn = batch.connection(path) if batch else _connect_readonly(path)
         try:
-            response["coverage"] = _coverage(conn, _NAME_DATASETS)
+            response["coverage"] = (batch.coverage if batch else _coverage)(conn, _NAME_DATASETS)
             type_sql = ""
             parameters: list[Any] = [normalized]
             if requested_type:
@@ -451,7 +479,8 @@ def lookup_name_candidates(
             response["available"] = bool(response["coverage"])
             return response
         finally:
-            conn.close()
+            if batch is None:
+                conn.close()
     except sqlite3.Error:
         response["error"] = "Public-screening sidecar could not be read."
         return response

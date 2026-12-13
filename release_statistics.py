@@ -8,6 +8,7 @@ from pathlib import Path
 
 import common
 import query_name_index
+import query_substring_index
 import release_bundle as bundle
 
 CACHE = common.APP_ROOT / "cache" / "release-statistics"
@@ -17,7 +18,7 @@ NAMES = {
     "graph": "Risk network", "fac": "Federal Audit Clearinghouse",
     "screening": "Screening datasets", "olms": "Labor organizations",
     "inventory": "XML inventory", "index": "Exact-name index",
-    "receipt": "XML acquisition",
+    "substrings": "Partial-name index", "receipt": "XML acquisition",
 }
 # Identifiers are constants. No table or column names come from request data.
 COUNTS = {
@@ -44,12 +45,14 @@ def configured(main=None, olms=None):
         paths.update(grant_review=common.GRANT_REVIEW_DB_PATH,
                      base_graph=os.getenv("IRS_BASE_GRAPH_DB_PATH"))
     paths["inventory"] = _filing_sources.SOURCE_INVENTORY_DB_PATH
-    paths["index"] = None
+    paths["index"] = paths["substrings"] = None
     try:
         if paths["main"] == common.DB_PATH:
             with closing(common.connect_ro()) as db:
                 if query_name_index.attach(db):
                     paths["index"] = query_name_index._path(query_name_index._identity(db))
+                    if query_substring_index.attach(db):
+                        paths["substrings"] = query_substring_index._path(query_substring_index._identity(db))
     except (OSError, ValueError, sqlite3.Error, RuntimeError):
         pass
     root = os.getenv("IRS_XML_ACQUISITION_ROOT")
@@ -213,6 +216,8 @@ def _details(db, role, entry, paths):
                 m[label] = value
             if metric == "irs_high_confidence_matches":
                 dates["Matching"] = when
+    elif role == "substrings":
+        m["Distinct indexed spellings"] = db.execute("SELECT terms FROM metadata").fetchone()[0]
     elif role == "inventory":
         dates["Scanned"] = dict(db.execute("SELECT key,value FROM scan_meta")).get("last_scanned_at")
     elif role == "receipt":
@@ -235,7 +240,7 @@ def overview(paths):
         active = role in bundle.ENV or role in bundle.FIELD_ENV
         (entries if active else support).append(item)
         if path is None or not path.is_file():
-            item["warning"] = "Fallback search" if role == "index" else "Unavailable"
+            item["warning"] = "Fallback search" if role in ("index", "substrings") else "Unavailable"
             continue
         try:
             stamp = bundle.stamp(path)
