@@ -3,7 +3,8 @@ from __future__ import annotations
 from collections import defaultdict
 from typing import Dict, Iterable, List, Optional, Tuple
 
-from common import connect_olms_ro
+from common import connect_olms_ro, request_result
+from queries._olms_payments import scoped_payees
 from queries._links import query_url
 from queries._olms_common import clean_ein, fnums, h
 
@@ -25,8 +26,6 @@ HIDE_CSV_EXPORT = True
 DISABLE_ROW_LIMIT = True
 RUN_BUTTON_LABEL = "Open Union"
 
-_LAST_KEY = None
-_LAST_REPORT = None
 
 
 def render_fields(form) -> str:
@@ -92,24 +91,25 @@ def _search(name: str) -> List[Tuple]:
         conn.close()
 
 
-def _top_by_period(conn, view: str, f_num: int, amount_column: str) -> Dict[str, List[Tuple]]:
+
+
+def _top_by_period(conn, f_num: int, *, grants: bool) -> Dict[str, List[Tuple]]:
     result: Dict[str, List[Tuple]] = defaultdict(list)
-    rows = conn.execute(
-        f"""
-        SELECT period_end,payee_name,{amount_column},disbursement_category,type_or_class
-        FROM {view}
-        WHERE f_num=?
-        ORDER BY period_end DESC,{amount_column} DESC,payee_name
-        """,
-        (f_num,),
-    )
-    for row in rows:
-        if len(result[row[0]]) < 5:
-            result[row[0]].append(row[1:])
+    category = "=503" if grants else "<>503"
+    for row in conn.execute(f"""
+        WITH ranked AS (
+          SELECT period_end,payee_name,total_amount,disbursement_category,type_or_class,
+                 row_number() OVER (PARTITION BY period_end
+                     ORDER BY total_amount DESC,payee_name,payer_payee_row_id) AS position
+          FROM {scoped_payees()} WHERE f_num=? AND disbursement_code{category}
+        )
+        SELECT period_end,payee_name,total_amount,disbursement_category,type_or_class
+        FROM ranked WHERE position<=5 ORDER BY period_end DESC,position""", (f_num,)):
+        result[row[0]].append(row[1:])
     return result
 
 
-def _build_report(form) -> Dict:
+def _build_report(form, *, trends_only=False) -> Dict:
     form = form or {}
     name = (form.get("org_search") or "").strip()
     selected = _selected_fnum(form)
@@ -157,6 +157,8 @@ def _build_report(form) -> Dict:
             """,
             (selected,),
         ).fetchall()
+        if trends_only:
+            return {"rows": [tuple(row[:9]) for row in trends]}
         history = conn.execute(
             """
             SELECT period_start,period_end,latest_form_type,initial_receive_date,due_date,
@@ -175,8 +177,8 @@ def _build_report(form) -> Dict:
             """,
             (selected,),
         ).fetchall()
-        grants = _top_by_period(conn, "v_grants_paid_summary", selected, "total_amount")
-        vendors = _top_by_period(conn, "v_vendor_payments_summary", selected, "total_amount")
+        grants = _top_by_period(conn, selected, grants=True)
+        vendors = _top_by_period(conn, selected, grants=False)
         officers: Dict[str, List[Tuple]] = defaultdict(list)
         for row in conn.execute(
             """
@@ -203,16 +205,17 @@ def _build_report(form) -> Dict:
         conn.close()
 
 
+def _report(form):
+    return request_result(__name__, _cache_key(form), lambda: _build_report(form))
+
+
 def run(form):
-    global _LAST_KEY, _LAST_REPORT
-    report = _build_report(form)
-    _LAST_KEY = _cache_key(form)
-    _LAST_REPORT = report
+    report = _report(form)
     return HEADERS, report.get("rows", [])
 
 
 def export_rows(form) -> Iterable[Tuple]:
-    return _build_report(form).get("rows", [])
+    return _build_report(form, trends_only=True).get("rows", [])
 
 
 def _money(value) -> str:
@@ -238,7 +241,7 @@ def _render_search(report: Dict) -> str:
 
 
 def render_results(form, headers, rows) -> str:
-    report = _LAST_REPORT if _LAST_KEY == _cache_key(form) and _LAST_REPORT is not None else _build_report(form)
+    report = _report(form)
     if "search_results" in report:
         return _render_search(report)
     if report.get("error"):

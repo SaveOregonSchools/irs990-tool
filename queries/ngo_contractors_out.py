@@ -13,7 +13,9 @@
 from typing import List, Tuple, Iterable, Optional
 from queries import _org_names
 from queries import _filters
-from common import connect_ro, preview_limit, select_rows
+from queries._rows import open_report as connect_ro
+from queries import _rows
+from common import preview_limit
 
 META = {
     "key": "ngo_contractors_out",
@@ -115,8 +117,7 @@ WITH candidates AS (
     c.return_type,
     c.return_ts,
     c.period_end
-  FROM canonical_by_ein_year c
-  JOIN returns r ON r.filing_id = c.filing_id
+  {filing_source}
   {where_clause}
 ),
 candidates_with_contractors AS (
@@ -155,35 +156,24 @@ JOIN vw_contractors vc
 ORDER BY rf.ein, c.tax_year DESC, vc.compensation_amt DESC, contractor_name
 """
 
-def _query(return_all: bool, eins: List[str], state: Optional[str], min_year: Optional[int], max_year: Optional[int], *, limit=None) -> List[Tuple]:
-    conn = connect_ro()
-    rows: List[Tuple] = []
+def _query(form, *, limit=None):
+    return_all, state, lo, hi = _filters.basic(form)
+    eins = [] if return_all else _filters.eins(form)
+    with connect_ro() as conn:
+        source, prior = _filters.filing_source(conn, state, lo, hi, targeted=not return_all)
+        contractor = _org_names.contractor_sql(conn, "vc")
 
-    def _run_one(ein_subset: Optional[List[str]]):
-        where_clause, params = _filters.filing_where(
-            return_all if ein_subset is None else False,
-            [] if ein_subset is None else ein_subset,
-            state, min_year, max_year,
-        )
-        sql = _SQL_BASE.format(where_clause=("\n" + where_clause if where_clause else ""),
-                               contractor=_org_names.contractor_sql(conn, "vc"))
-        return select_rows(conn, sql, params, limit, offset=len(rows))
+        def statements():
+            for subset in _rows.subsets(return_all, eins):
+                where, params = _filters.filing_where(return_all, subset, state, lo, hi)
+                yield _SQL_BASE.format(filing_source=source, where_clause=where, contractor=contractor), prior + params
 
-    if not return_all:
-        CHUNK = 300
-        for i in range(0, len(eins), CHUNK):
-            rows.extend(_run_one(eins[i:i+CHUNK]))
-    else:
-        rows = _run_one(None)
+        yield from _rows.stream(conn, statements(), HEADERS, limit=limit)
 
-    return _org_names.project_rows(conn, HEADERS, rows, prefix="filer_")
 
 def run(form) -> Tuple[List[str], List[Tuple]]:
-    return_all, state, min_year, max_year = _filters.basic(form)
-    eins = [] if return_all else _filters.eins(form)
-    return HEADERS, _query(return_all, eins, state, min_year, max_year, limit=preview_limit(form))
+    return HEADERS, list(_query(form, limit=preview_limit(form)))
+
 
 def export_rows(form) -> Iterable[Tuple]:
-    return_all, state, min_year, max_year = _filters.basic(form)
-    eins = [] if return_all else _filters.eins(form)
-    return _query(return_all, eins, state, min_year, max_year)
+    return _query(form)

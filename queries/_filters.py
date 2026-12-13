@@ -66,3 +66,21 @@ def filing_where(return_all, eins, state, min_year, max_year, *, core=False):
         return "WHERE 1=0", []
     clauses, params = filing_clauses([] if return_all else eins, state, min_year, max_year, core=core)
     return ("WHERE " + " AND ".join(clauses) if clauses else ""), params
+
+
+def filing_source(conn, state, lo, hi, *, targeted=False, optional=False):
+    """Narrow statewide queries on the raw index, then check canonical IDs and years.
+
+    The importer selects the canonical year from the same returns row. Older
+    databases without the state/year index retain the original filing join.
+    The caller still applies the normal bound filters, including canonical year.
+    """
+    if state and not targeted and lo is not None and hi is not None and conn.execute(
+        "SELECT 1 FROM main.sqlite_schema WHERE type='index' AND tbl_name='returns' "
+        "AND name='idx_returns_state_year'"
+    ).fetchone():
+        return ("FROM returns r INDEXED BY idx_returns_state_year "
+                "CROSS JOIN canonical_by_ein_year c ON c.filing_id=r.filing_id "
+                "AND r.tax_year BETWEEN ? AND ?", [lo, hi])
+    join = "LEFT JOIN" if optional else "JOIN"
+    return f"FROM canonical_by_ein_year c {join} returns r ON r.filing_id = c.filing_id", []

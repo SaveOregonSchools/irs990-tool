@@ -141,8 +141,7 @@ WITH candidates AS (
     c.return_type,
     c.return_ts,
     c.period_end
-  FROM canonical_by_ein_year c
-  JOIN returns r ON r.filing_id = c.filing_id
+  {filing_source}
   {where_clause}
 ),
 candidates_with_grants AS (
@@ -187,8 +186,7 @@ WITH candidates AS (
     c.return_type,
     c.return_ts,
     c.period_end
-  FROM canonical_by_ein_year c
-  JOIN returns r ON r.filing_id = c.filing_id
+  {filing_source}
   {where_clause}
 ),
 candidate_grants AS (
@@ -259,10 +257,13 @@ def _rows(form, *, project=True, limit=None):
             if review_query.exists(conn):
                 template = _SQL_ENHANCED_TEMPLATE.replace("{grant_source}", review_query.projection(paid=True, reviewed=True))
 
+        source, prior = _filters.filing_source(conn, state, lo, hi, targeted=not return_all)
+
         def statements():
             for subset in review_query.subsets(return_all, _filters.eins(form)):
                 where, params = _filters.filing_where(return_all, subset, state, lo, hi)
-                yield template.format(where_clause=where, audit_select=review_query.audit_select("gsrc")), params
+                yield template.format(filing_source=source, where_clause=where,
+                                      audit_select=review_query.audit_select("gsrc")), prior + params
 
         yield from review_query.stream(conn, statements(), BASE_HEADERS, recipients=resolved, project=project, limit=limit)
 
@@ -270,7 +271,7 @@ def _rows(form, *, project=True, limit=None):
 def profile_rows(ein):
     # Deep Dive ranks the raw payment labels before completing only its top five.
     form = {"ein_list": ein, "use_resolved_grants": "on"}
-    return headers_for_form(form), list(_rows(form, project=False))
+    return headers_for_form(form), _rows(form, project=False)
 
 
 def run(form):

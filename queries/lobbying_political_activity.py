@@ -1,8 +1,9 @@
 from typing import Iterable, List, Optional, Tuple
 
-from queries import _org_names
 from queries import _filters
-from common import connect_ro, preview_limit, select_rows
+from queries._rows import open_report as connect_ro
+from queries import _rows
+from common import preview_limit
 
 
 META = {
@@ -366,8 +367,7 @@ SELECT
   sc.non_deductible_lbbyng_pltcl_tot_amt,
   sc.aggregate_reported_dues_ntc_amt,
   sc.carried_over_amt
-FROM canonical_by_ein_year c
-JOIN returns r ON r.filing_id = c.filing_id
+{filing_source}
 LEFT JOIN irs990_root f990 ON f990.filing_id = c.filing_id
 LEFT JOIN irs990_ez_root ez ON ez.filing_id = c.filing_id
 LEFT JOIN irs990_pf_root pf ON pf.filing_id = c.filing_id
@@ -463,7 +463,7 @@ _SQL = _SQL.format(
     proxy_dues_expr=_PROXY_DUES_EXPR,
     pf_flags_expr=_PF_FLAGS_EXPR,
     calculated_lobbying_expr=_CALCULATED_LOBBYING_EXPENSE_EXPR,
-    where_clause="{where_clause}",
+    filing_source="{filing_source}", where_clause="{where_clause}",
 )
 
 
@@ -531,44 +531,22 @@ def _build_where(
     return "WHERE " + " AND ".join(f"({c})" for c in clauses), params
 
 
-def _query(
-    eins: List[str],
-    return_all: bool,
-    state: Optional[str],
-    min_year: Optional[int],
-    max_year: Optional[int],
-    activity_mode: str,
-    min_amount: Optional[float],
-    *, limit=None,
-) -> List[Tuple]:
-    conn = connect_ro()
-    rows: List[Tuple] = []
+def _query(form, *, limit=None):
+    eins, return_all, state, lo, hi, mode, amount = _parse_filters(form)
+    with connect_ro() as conn:
+        source, prior = _filters.filing_source(conn, state, lo, hi, targeted=bool(eins))
 
-    def _run_one(ein_subset: List[str]) -> List[Tuple]:
-        where_clause, params = _build_where(
-            ein_subset,
-            return_all,
-            state,
-            min_year,
-            max_year,
-            activity_mode,
-            min_amount,
-        )
-        return select_rows(conn, _SQL.format(where_clause=where_clause), params, limit, offset=len(rows))
+        def statements():
+            for subset in _rows.subsets(not eins, eins):
+                where, params = _build_where(subset, return_all, state, lo, hi, mode, amount)
+                yield _SQL.format(filing_source=source, where_clause=where), prior + params
 
-    if eins:
-        chunk = 300
-        for i in range(0, len(eins), chunk):
-            rows.extend(_run_one(eins[i:i + chunk]))
-    else:
-        rows = _run_one([])
-
-    return _org_names.project_rows(conn, HEADERS, rows)
+        yield from _rows.stream(conn, statements(), HEADERS, limit=limit, prefix="")
 
 
 def run(form) -> Tuple[List[str], List[Tuple]]:
-    return HEADERS, _query(*_parse_filters(form), limit=preview_limit(form))
+    return HEADERS, list(_query(form, limit=preview_limit(form)))
 
 
 def export_rows(form) -> Iterable[Tuple]:
-    return _query(*_parse_filters(form))
+    return _query(form)

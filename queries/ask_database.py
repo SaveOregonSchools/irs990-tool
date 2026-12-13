@@ -19,6 +19,8 @@
 
 from typing import Iterable, Tuple, List
 from contextlib import closing
+from collections import OrderedDict
+from threading import Lock
 from pathlib import Path
 import os
 import json
@@ -70,9 +72,10 @@ OLLAMA_ENDPOINTS = _env_list(
 OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "").strip()
 
 
-_LAST_CACHE_KEY = None
-_LAST_HEADERS = None
-_LAST_ROWS = None
+# Only the generated statement survives a request, so exporting can repeat
+# the displayed query without retaining rows or asking the model again.
+_GENERATED = OrderedDict()
+_SQL_LOCK = Lock()
 
 APPROVED_TABLES = {
     "returns",
@@ -777,13 +780,13 @@ def _validate_sql(sql: str) -> Tuple[bool, str]:
     return True, "SQL passed validation."
 
 
-def _run_sql_preview(sql: str) -> Tuple[List[str], List[Tuple]]:
+def _run_sql_preview(sql: str, limit=None) -> Tuple[List[str], List[Tuple]]:
     names = any(table == "filer_names" for table, _ in _extract_table_refs(sql))
     with closing(connect_ro(with_filer_names=True) if names else connect_ro()) as conn:
         try:
             cur = conn.execute(sql)
             headers = [d[0] for d in cur.description] if cur.description else []
-            return headers, cur.fetchall()
+            return headers, cur.fetchall() if limit is None else cur.fetchmany(limit)
         except sqlite3.OperationalError as exc:
             if names and "user-defined function raised exception" in str(exc):
                 raise ValueError(
@@ -886,7 +889,7 @@ def _repair_or_return_validation_error(question: str, generated: str, validation
     return "ok", repaired, note
 
 
-def _generate_and_run(question: str, model: str, complexity: str = "standard") -> Tuple[List[str], List[Tuple]]:
+def _generate_and_run(question: str, model: str, complexity: str = "standard", *, limit=None) -> Tuple[List[str], List[Tuple]]:
     status, generated = _call_ollama(question, model, complexity)
 
     if status != "ok":
@@ -906,7 +909,7 @@ def _generate_and_run(question: str, model: str, complexity: str = "standard") -
         generated = repaired_or_error
 
     try:
-        result_headers, result_rows = _run_sql_preview(generated)
+        result_headers, result_rows = _run_sql_preview(generated, limit)
         final_sql = generated
         repair_note = locals().get("repair_note", "")
     except Exception as e:
@@ -946,7 +949,7 @@ def _generate_and_run(question: str, model: str, complexity: str = "standard") -
             ]
 
         try:
-            result_headers, result_rows = _run_sql_preview(repaired)
+            result_headers, result_rows = _run_sql_preview(repaired, limit)
             final_sql = repaired
             repair_note = (
                 "-- NOTE: The original generated SQL failed and was repaired once.\n"
@@ -992,7 +995,7 @@ def _cache_key(form) -> tuple:
     )
 
 
-def _run_manual_sql(sql: str) -> Tuple[List[str], List[Tuple]]:
+def _run_manual_sql(sql: str, limit=None) -> Tuple[List[str], List[Tuple]]:
     sql = (sql or "").strip()
 
     if not sql:
@@ -1003,7 +1006,7 @@ def _run_manual_sql(sql: str) -> Tuple[List[str], List[Tuple]]:
         return HEADERS, [("", "validation_error", message + "\n\nSQL:\n" + sql)]
 
     try:
-        result_headers, result_rows = _run_sql_preview(sql)
+        result_headers, result_rows = _run_sql_preview(sql, limit)
     except Exception as e:
         return HEADERS, [("", "sql_error", f"{type(e).__name__}: {e}\n\nSQL:\n{sql}")]
 
@@ -1015,9 +1018,7 @@ def _run_manual_sql(sql: str) -> Tuple[List[str], List[Tuple]]:
     return headers, [(sql, *row) for row in result_rows]
 
 
-def run(form):
-    global _LAST_CACHE_KEY, _LAST_HEADERS, _LAST_ROWS
-
+def _evaluate(form, limit, *, exporting):
     f = form or {}
     sql_mode = f.get("sql_mode", "generate")
     question = (f.get("question", "") or "").strip()
@@ -1028,11 +1029,15 @@ def run(form):
 
     key = _cache_key(form)
 
-    if _LAST_CACHE_KEY == key and _LAST_HEADERS is not None and _LAST_ROWS is not None:
-        return _LAST_HEADERS, _LAST_ROWS
+    if exporting and sql_mode != "manual" and not generate_only:
+        with _SQL_LOCK:
+            saved = _GENERATED.get(key)
+        if saved:
+            # Revalidate on export, including model-repaired SQL.
+            return _run_manual_sql(saved)
 
     if sql_mode == "manual":
-        headers, rows = _run_manual_sql(manual_sql)
+        headers, rows = _run_manual_sql(manual_sql, limit)
     else:
         if not question:
             headers, rows = HEADERS, [("", "error", "Please enter a question.")]
@@ -1047,44 +1052,33 @@ def run(form):
         elif generate_only:
             headers, rows = _generate_only(question, model, complexity)
         else:
-            headers, rows = _generate_and_run(question, model, complexity)
-
-    _LAST_CACHE_KEY = key
-    _LAST_HEADERS = headers
-    _LAST_ROWS = rows
-
+            headers, rows = _generate_and_run(question, model, complexity, limit=limit)
+            if headers and headers[0] == "generated_sql":
+                with _SQL_LOCK:
+                    _GENERATED[key] = rows[0][0]
+                    _GENERATED.move_to_end(key)
+                    if len(_GENERATED) > 16:
+                        _GENERATED.popitem(last=False)
     return headers, rows
-    
-    
+
+
+def _result(form, *, exporting=False):
+    limit = None if exporting else common.preview_limit(form)
+    key = (_cache_key(form), limit, exporting)
+    return common.request_result(__name__, key, lambda: _evaluate(form, limit, exporting=exporting))
+
+
+def run(form):
+    return _result(form)
+
+
 def export_headers(form):
-    global _LAST_CACHE_KEY, _LAST_HEADERS, _LAST_ROWS
+    headers, _ = _result(form, exporting=True)
+    return headers[1:] if headers and headers[0] == "generated_sql" else headers
 
-    key = _cache_key(form)
-
-    if _LAST_CACHE_KEY == key and _LAST_HEADERS is not None:
-        headers = _LAST_HEADERS
-    else:
-        headers, rows = run(form)
-
-    # Do not export the generated SQL helper column.
-    if headers and len(headers) > 0 and headers[0] == "generated_sql":
-        return headers[1:]
-
-    return headers
 
 def export_rows(form) -> Iterable[Tuple]:
-    global _LAST_CACHE_KEY, _LAST_HEADERS, _LAST_ROWS
-
-    key = _cache_key(form)
-
-    if _LAST_CACHE_KEY == key and _LAST_ROWS is not None:
-        rows = _LAST_ROWS
-        headers = _LAST_HEADERS
-    else:
-        headers, rows = run(form)
-
-    # Do not export the generated SQL helper column.
-    if headers and len(headers) > 0 and headers[0] == "generated_sql":
-        return [tuple(row[1:]) for row in rows]
-
+    headers, rows = _result(form, exporting=True)
+    if headers and headers[0] == "generated_sql":
+        return (row[1:] for row in rows)
     return rows

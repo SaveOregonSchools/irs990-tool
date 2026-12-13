@@ -5,6 +5,7 @@ from pathlib import Path
 from typing import Dict, Iterable, List, Optional, Tuple
 
 from common import connect_ro, grant_review_cache_key, normalize_eins
+from common import ReportRows, request_result
 from queries import _filing_sources as sources, _org_names, _org_search
 from queries._org_names import _object_exists
 from queries import ngo_core_data, ngo_grants_in, ngo_grants_out
@@ -48,8 +49,6 @@ DOWNLOAD_FILINGS = True
 EXPORTS_REQUIRE_RESULTS = True
 RUN_BUTTON_LABEL = "Open EIN"
 
-_LAST_KEY = None
-_LAST_REPORT = None
 
 
 def _h(value) -> str:
@@ -491,20 +490,22 @@ def _build_report(form) -> Dict:
 
 def _cache_key(form) -> str:
     ein = _clean_ein_text((form or {}).get("ein", "") or (form or {}).get("ein_list", ""))
+    if (form or {}).get("_action") == "search_org":
+        ein = ""
     return grant_review_cache_key() + (ein or "search:" + _org_name_search(form).casefold())
 
 
+def _report(form):
+    return request_result(__name__, _cache_key(form), lambda: _build_report(form))
+
+
 def run(form):
-    global _LAST_KEY, _LAST_REPORT
-    key = _cache_key(form)
-    report = _build_report(form)
-    _LAST_KEY = key
-    _LAST_REPORT = report
-    return HEADERS, _rows_from_report(report)
+    report = _report(form)
+    return HEADERS, ReportRows(_rows_from_report(report), report, _cache_key(form))
 
 
 def export_rows(form) -> Iterable[Tuple]:
-    return _rows_from_report(_build_report(form))
+    return _rows_from_report(_report(form))
 
 
 def _compact_money(value) -> str:
@@ -987,8 +988,7 @@ def _render_report(report: Dict, print_mode: bool = False) -> str:
 
 
 def render_results(form, headers, rows) -> str:
-    key = _cache_key(form)
-    report = _LAST_REPORT if key == _LAST_KEY and _LAST_REPORT is not None else _build_report(form)
+    report = rows.report if isinstance(rows, ReportRows) and rows.key == _cache_key(form) else _report(form)
     if "search_results" in report:
         return _render_search_results(report)
     if report.get("error"):
@@ -997,7 +997,7 @@ def render_results(form, headers, rows) -> str:
 
 
 def render_pdf_export(form) -> str:
-    report = _build_report(form)
+    report = _report(form)
     if report.get("error"):
         body = f'<div class="err"><b>{_h(report["error"])}</b></div>'
     else:

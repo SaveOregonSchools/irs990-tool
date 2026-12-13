@@ -173,7 +173,10 @@ def verify_dashboard_counts(conn):
         require(totals and visible.get("total_grants") == totals[0]
                 and visible.get("enhanced_grant_outcomes") == totals[1],
                 "Reviewed dashboard counts differ from the verified payment release")
-        return dict(filings=conn.execute("SELECT count(*) FROM returns").fetchone()[0], grants=totals[0])
+        filings = conn.execute("SELECT count(*) FROM returns").fetchone()[0]
+        cached = conn.execute("SELECT count FROM app_data_stats WHERE section='filings' AND metric='total_filings'").fetchone()
+        require(cached and cached[0] == filings, "Dashboard filing count differs from selected release")
+        return dict(filings=filings, grants=totals[0])
     raw = dict(
         filings=conn.execute("SELECT count(*) FROM returns").fetchone()[0],
         grants=conn.execute("SELECT count(*) FROM grants").fetchone()[0],
@@ -214,6 +217,10 @@ def probe(grant_ids):
     ):
         require(common.attach_grant_work_ro(c), "Cannot attach grant workspace")
         require(graph.available(), "The app rejected the selected graph")
+        import release_statistics
+        sources = release_statistics.configured()
+        # Run heavy counts once per new database, before the dashboard is requested.
+        release_statistics.prepare({k: p for k, p in sources.items() if k in ENV or k in FIELD_ENV})
         require(
             client.get("/").status_code == 200 and client.get("/stats").status_code == 200,
             "Dashboard routes failed",

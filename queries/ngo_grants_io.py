@@ -13,6 +13,7 @@
 from typing import List, Tuple, Iterable
 from queries import _filters
 from common import preview_limit
+from flask import has_request_context
 from queries import _grant_review_query as review_query
 from queries._grant_review_query import open_report as connect_ro
 
@@ -197,8 +198,7 @@ def export_headers(form) -> List[str]:
 _SQL_PAID = """
 WITH candidates AS (
   SELECT c.ein, c.tax_year, c.filing_id, c.return_type, c.period_end, c.return_ts
-  FROM canonical_by_ein_year c
-  JOIN returns r ON r.filing_id = c.filing_id
+  {filing_source}
   {where_clause}
 ),
 candidates_with_grants AS (
@@ -323,8 +323,7 @@ _ENHANCED_PAID_GSRC_CTE_BODY = review_query.projection(paid=True)
 _SQL_PAID_ENHANCED = """
 WITH candidates AS (
   SELECT c.ein, c.tax_year, c.filing_id, c.return_type, c.period_end, c.return_ts
-  FROM canonical_by_ein_year c
-  JOIN returns r ON r.filing_id = c.filing_id
+  {filing_source}
   {where_clause}
 ),
 candidate_grants AS (
@@ -471,17 +470,18 @@ def _rows(form, *, limit=None, stats=None):
 
         def statements():
             if mode in ("paid", "both"):
+                source, prior = _filters.filing_source(conn, filer_state, lo, hi, targeted=not return_all)
                 for subset in review_query.subsets(return_all, eins):
                     where, params = _filters.filing_where(return_all, subset, filer_state, lo, hi)
                     if resolved:
                         sql = _SQL_PAID_ENHANCED.format(
-                            where_clause=where,
+                            filing_source=source, where_clause=where,
                             paid_gsrc_cte_body=review_query.projection(paid=True, reviewed=reviewed),
                             audit_select=review_query.audit_select("gsrc"),
                         )
                     else:
-                        sql = _SQL_PAID.format(where_clause=where)
-                    yield sql, params
+                        sql = _SQL_PAID.format(filing_source=source, where_clause=where)
+                    yield sql, prior + params
             if mode in ("received", "both"):
                 for subset in review_query.subsets(return_all, eins):
                     if resolved:
@@ -494,6 +494,10 @@ def _rows(form, *, limit=None, stats=None):
 
 
 def run(form) -> Tuple[List[str], List[Tuple]]:
+    # The web console displays the preview count only. Direct callers may
+    # still request the historical exact footer and raw-cap metadata.
+    if has_request_context():
+        return headers_for_form(form), list(_rows(form, limit=preview_limit(form)))
     stats = {}
     rows = list(_rows(form, limit=preview_limit(form), stats=stats))
     META.update(stats)

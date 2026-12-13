@@ -112,6 +112,11 @@ def build_stats_fixture(path: Path) -> None:
 
 class AppPagesAndStatsTests(unittest.TestCase):
     def setUp(self):
+        # A developer's .env may select a multi-gigabyte grant workspace.
+        # Never attach that file to these disposable statistics fixtures.
+        env = patch.dict(os.environ, {"IRS_GRANT_WORK_DB_PATH": ""})
+        env.start()
+        self.addCleanup(env.stop)
         self.original_registry = app_module.REGISTRY
         self.original_plugin_fingerprint = app_module.PLUGIN_FINGERPRINT
         self.original_plugin_fingerprint_func = app_module.plugin_fingerprint

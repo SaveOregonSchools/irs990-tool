@@ -8,7 +8,7 @@ import common
 import fac_bulk
 import query_name_index
 from queries import (
-    _filters, _grant_review_query as grants, fraud_risk_dashboard as risk,
+    _filters, _rows as grants, fraud_risk_dashboard as risk,
     lobbying_political_activity as lobby, ngo_core_data as core, ngo_grants_io as both,
     ngo_related_orgs_sched_r as related, nonprofit_deep_dive as deep, people_lookup as people,
 )
@@ -156,3 +156,77 @@ def test_stream_deduplicates_before_projection_and_counts_raw_budget(monkeypatch
         stream = grants.stream(db, [statements[0], ("INVALID SQL", [])], [], project=False)
         assert next(stream) == (1, None, "same")
         stream.close()
+        # With no exact footer requested, the next statement must never run.
+        assert list(grants.stream(db, statements + [("INVALID SQL", [])], [], project=False,
+                                  limit=2, max_rows=50, dedupe=True)) == [(1, None, "same"), (1, None, "other")]
+
+
+def test_state_year_index_preserves_selected_filings_and_chunk_limits():
+    with closing(sqlite3.connect(":memory:")) as db:
+        db.executescript("""
+            CREATE TABLE returns(filing_id, state, tax_year);
+            CREATE TABLE canonical_by_ein_year(filing_id, tax_year, ein);
+            CREATE INDEX idx_returns_state_year ON returns(state, tax_year);
+            CREATE INDEX selected_filing ON canonical_by_ein_year(filing_id);
+            INSERT INTO returns VALUES (1,'OR',2024),(2,'OR',2024),(3,NULL,2024),(4,'OR',2023);
+            INSERT INTO canonical_by_ein_year VALUES (2,2024,'A'),(3,2024,'B'),(4,2023,'C');
+        """)
+        source, first = _filters.filing_source(db, "OR", 2024, 2024)
+        where, rest = _filters.filing_where(True, [], "OR", 2024, 2024)
+        query = f"SELECT c.filing_id {source} {where}"
+        assert db.execute(query, first + rest).fetchall() == [(2,)]
+        assert "idx_returns_state_year" in db.execute("EXPLAIN QUERY PLAN " + query, first + rest).fetchone()[3]
+        assert not _filters.filing_source(db, "OR", 2024, 2024, targeted=True)[1]
+        assert list(grants.stream(db, [(query, first+rest), ("SELECT 5 UNION ALL SELECT 6", [])],
+                                  [], project=False, limit=2)) == [(2,), (5,)]
+
+
+def test_ask_sql_preview_preserves_complete_export_and_query_guard(tmp_path, monkeypatch):
+    from queries import ask_database as ask
+    db_path = tmp_path / "data.db"
+    with closing(sqlite3.connect(db_path)) as db:
+        db.executescript("CREATE TABLE returns(ein); INSERT INTO returns VALUES ('1'),('2'),('3');")
+    monkeypatch.setattr(common, "DB_PATH", db_path)
+    monkeypatch.setattr(common, "GRANT_REVIEW_DB_PATH", None)
+    calls = []
+    sql = "SELECT ein FROM returns ORDER BY ein LIMIT 3"
+    monkeypatch.setattr(ask, "_call_ollama", lambda *a: (calls.append(a) or ("ok", sql)))
+    monkeypatch.setattr(ask, "_GENERATED", ask.OrderedDict())
+    form = dict(question="Example", model="fixture", _limit="1")
+    app = Flask(__name__)
+    with app.test_request_context("/"):
+        assert ask.run(form)[1] == [(sql, "1")]
+    with app.test_request_context("/export"):
+        assert ask.export_headers(form) == ["ein"]
+        assert list(ask.export_rows(form)) == [("1",), ("2",), ("3",)]
+    assert len(calls) == 1
+    assert ask.run(dict(form, sql_mode="manual", manual_sql="SELECT ein FROM returns"))[1][0][1] == "validation_error"
+
+
+def test_csv_batches_quoted_headers_and_closes_cancelled_iterator(monkeypatch):
+    import app
+    import csv
+    import io
+    from types import SimpleNamespace
+    ended = []
+
+    def export(form):
+        try:
+            for _ in range(5000):
+                yield ('A, "quoted" field', 'two\nlines')
+        finally:
+            ended.append(True)
+
+    module = SimpleNamespace(META={"key": "fixture"}, HEADERS=["name, original", "notes"], export_rows=export)
+    monkeypatch.setattr(app, "ensure_registry", lambda: None)
+    monkeypatch.setattr(app, "REGISTRY", {"fixture": module})
+    client = app.app.test_client()
+    response = client.post("/export", data=dict(qkey="fixture"), buffered=False)
+    chunks = iter(response.response)
+    assert next(csv.reader(io.StringIO(next(chunks).decode()))) == module.HEADERS
+    assert len(next(chunks)) >= 65536
+    response.close()
+    assert ended == [True]
+    body = client.post("/export", data=dict(qkey="fixture"), buffered=True).text
+    rows = list(csv.reader(io.StringIO(body)))
+    assert len(rows) == 5001 and rows[-1] == ['A, "quoted" field', 'two\nlines']
