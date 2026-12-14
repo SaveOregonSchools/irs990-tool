@@ -178,7 +178,13 @@ return signer, preparer, preparer firm, tax period begin/end.
 Schedule R related organizations.
 
 Columns:
-`filing_id`, `relationship_category`, `related_ein`, `related_name_line1`, `related_name_line2`, `ownership_pct`, `controlled_organization_ind`, `primary_activities_txt`, `transaction_type_txt`, `involved_amt`, `exempt_code_section_txt`, `public_charity_status_txt`, `city_nm`, `state_abbreviation_cd`, `legal_domicile_state_cd`, `country_cd`
+`filing_id`, `relationship_category`, `related_ein`, `related_name_line1`, `related_name_line2`, `ownership_pct`, `controlled_organization_ind`, `primary_activities_txt`, `transaction_type_txt`, `involved_amt`, `method_of_amount_determination_txt`, `exempt_code_section_txt`, `public_charity_status_txt`, `address_line1_txt`, `address_line2_txt`, `city_nm`, `state_abbreviation_cd`, `zipcd`, `province_or_state_nm`, `foreign_postal_cd`, `legal_domicile_state_cd`, `legal_domicile_foreign_country_cd`, `country_cd`, `direct_controlling_entity_name_line1_txt`, `direct_controlling_entity_name_line2_txt`, `direct_controlling_nacd`, `total_income_amt`, `end_of_year_assets_amt`, `share_of_total_income_amt`, `share_of_eoyassets_amt`, `ubicode_vamt`, `general_or_managing_partner_ind`, `disproportionate_allocations_ind`, `predominant_income_type_txt`, `all_partners_c3s_ind`, `entity_type_txt`
+
+Part I (`Disregarded Entity`) uses `total_income_amt` and `end_of_year_assets_amt`.
+These amounts are included in the filer's totals. Parts III, IV and VI use
+`share_of_total_income_amt` and `share_of_eoyassets_amt`. Only Part V
+transactions use `involved_amt`. Exclude `Unrelated Taxable Partnership`
+unless requested. Never assign the controller's name or EIN to the related entity.
 
 Join:
 `sr.filing_id = r.filing_id`

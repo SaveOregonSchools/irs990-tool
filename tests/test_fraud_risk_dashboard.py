@@ -274,7 +274,7 @@ class FraudRiskDashboardTests(unittest.TestCase):
         self.orig_network_path = mod.risk_network_path
         self.open_connections = []
 
-        def open_fixture():
+        def open_fixture(**kwargs):
             conn = sqlite3.connect(self.db_path)
             self.open_connections.append(conn)
             return conn

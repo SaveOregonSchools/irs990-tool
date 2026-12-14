@@ -10,10 +10,11 @@ import common
 import query_name_index
 import query_substring_index
 import release_bundle as bundle
+import schedule_r
 
 CACHE = common.APP_ROOT / "cache" / "release-statistics"
 NAMES = {
-    "main": "IRS filings", "grants": "Grant matching workspace",
+    "main": "IRS filings", "schedule_r": "Schedule R history", "grants": "Grant matching workspace",
     "grant_review": "Reviewed grant payments", "base_graph": "Base risk network",
     "graph": "Risk network", "fac": "Federal Audit Clearinghouse",
     "screening": "Screening datasets", "olms": "Labor organizations",
@@ -41,6 +42,9 @@ def configured(main=None, olms=None):
     paths = dict(main=main or common.DB_PATH, grants=common.GRANT_WORK_DB_PATH,
                  graph=_risk_network.risk_network_path(), fac=DEFAULT_FAC_DB_PATH,
                  screening=_risk_screening.default_screening_db_path(), olms=olms or common.OLMS_DB_PATH)
+    history = schedule_r.history_path(paths["main"])
+    if history.is_file():
+        paths["schedule_r"] = history
     if common.GRANT_REVIEW_DB_PATH or os.getenv("IRS_BASE_GRAPH_DB_PATH"):
         paths.update(grant_review=common.GRANT_REVIEW_DB_PATH,
                      base_graph=os.getenv("IRS_BASE_GRAPH_DB_PATH"))
@@ -152,6 +156,14 @@ def _details(db, role, entry, paths):
                 entry["warning"] = "Filing totals disagree"
             else:
                 m[key] = count
+    elif role == "schedule_r":
+        [(version, source, scanned, encoded)] = db.execute(
+            "SELECT version,source,scanned,counts FROM completion LIMIT 2").fetchall()
+        counts = json.loads(encoded)
+        bundle.require(version == 1 and json.loads(source) == bundle.stamp(paths["main"])
+                       and set(counts) == set(schedule_r.BY_TAG), "Schedule R history mismatch")
+        m.update({"Full returns checked": scanned, "All Schedule R rows": sum(counts.values()),
+                  "Disregarded entities": counts["IdDisregardedEntitiesGrp"]})
     elif role == "grants":
         row = db.execute("""SELECT completed_at,processed_count FROM grant_recipient_candidate_generation_run
                             WHERE run_status='completed' ORDER BY completed_at DESC LIMIT 1""").fetchone()
@@ -237,7 +249,7 @@ def overview(paths):
         if role == "graph" and "base_graph" in paths:
             label = "Reviewed risk network"
         item = dict(name=label, batch=batch, metrics={}, dates={}, warning="", sources=[], size=None)
-        active = role in bundle.ENV or role in bundle.FIELD_ENV
+        active = role in bundle.ENV or role in bundle.FIELD_ENV or role == "schedule_r"
         (entries if active else support).append(item)
         if path is None or not path.is_file():
             item["warning"] = "Fallback search" if role in ("index", "substrings") else "Unavailable"

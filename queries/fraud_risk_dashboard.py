@@ -111,6 +111,9 @@ def _object_exists(conn, name: str) -> bool:
 
 def _object_ref(conn, name: str) -> Optional[str]:
     """Choose the verified staging projection before any underlying grant tables."""
+    if name == "sched_r_related_orgs_expanded" and conn.execute(
+            "SELECT 1 FROM temp.sqlite_schema WHERE name=? AND type='view'", (name,)).fetchone():
+        return f"temp.{name}"
     if review_query.staging() and name in {
             "grants_compat_v1", "grant_recipient_resolved", "grant_recipient_resolved_plus_ai_v1"}:
         return f"temp.{name}"
@@ -1906,7 +1909,8 @@ def _schedule_r_network(conn, ein: str, years: List[Dict], connections: Dict[str
             amount=amount,
             year=year_for_filing.get(filing_id),
             scored_relationship=(
-                not is_unrelated_partnership
+                _text(category) in {"Related Tax-Exempt Org", "Related Taxable Corporation/Trust",
+                                    "Related Taxable Partnership"}
                 and len(re.sub(r"\D", "", _text(related_ein))) == 9
             ),
         )
@@ -2875,7 +2879,7 @@ def _complete_network_names(conn, network):
 
 
 def _build_local_analysis(years: List[Dict]) -> Dict:
-    conn = connect_ro()
+    conn = connect_ro(with_schedule_r=True)
     try:
         _attach_optional_sidecar(conn)
         ein = _text(years[0].get("ein")) if years else ""
@@ -2885,6 +2889,8 @@ def _build_local_analysis(years: List[Dict]) -> Dict:
         network = (_build_network(conn, ein, years, grant_consistency=consistency)
                    if ein else {"connections": [], "paths": [], "metrics": {}})
         indexed_network = _load_indexed_network(ein, years) if ein else {"available": False}
+        if _object_ref(conn, "sched_r_related_orgs_expanded") == "temp.sched_r_related_orgs_expanded":
+            indexed_network["schedule_r_history"] = True
         network["indexed"] = indexed_network
         _complete_network_names(conn, network)
         screening = _load_public_screening(conn, ein, years) if ein else {"available": False}
@@ -2956,6 +2962,12 @@ def _improvement_notes(screening: Dict, external: Dict, indexed_network: Dict) -
             "body": "Import the no-key 2016-present FAC releases and 1998-2015 Census archive into db/fac_audits.db for fast, complete audit history even when the live API is unavailable.",
         })
 
+    if indexed_network.get("available") and indexed_network.get("schedule_r_history"):
+        items.append({
+            "title": "Schedule R history corrected",
+            "body": "The on-demand results use the corrected Schedule R filings. The indexed network "
+                    "may omit historical relationships until its next full rebuild.",
+        })
     if indexed_network.get("available") and indexed_network.get("coverage_complete"):
         built_at = (indexed_network.get("build") or {}).get("completed_at") or (indexed_network.get("build") or {}).get("built_at") or ""
         items.append({

@@ -26,6 +26,7 @@ import stage_grant_update as matching
 import update_risk_network as graph
 from release_bundle import digest, load, require, ro, utc, write
 from risk_network_changes import GIB, Reserve
+from schedule_r import history_path
 
 FINISHED = {"verified", "verified_with_holds", "current", "current_with_holds"}
 
@@ -356,6 +357,14 @@ def stage(cfg, parent, todo, directory, observation_path):
                 grant_work_path=paths["grants"]
             ),
         )
+    # Keep corrected history paired with the exact, finalized main file.
+    # The original grant and network inputs remain sealed independently.
+    if history_path(prior["main"]).is_file():
+        from backfill_schedule_r import advance
+        if not history_path(paths["main"]).exists():
+            reserve.check(history_path(prior["main"]).stat().st_size)
+        receipts["schedule_r"] = advance(
+            prior["main"], paths["main"], [cfg["acquisition_root"], *cfg["xml_roots"]])
     reserve.check()
     candidate = bundle.seal(
         paths,
@@ -380,6 +389,10 @@ def space_estimate(directory, parent, todo, min_free_gib, seed_path=None):
     if todo["batches"]:
         components.add("olms")
     sizes = {name: parent["files"][name]["size"] for name in sorted(components)}
+    if "main" in sizes:
+        history = history_path(parent["files"]["main"]["path"])
+        if history.is_file():
+            sizes["schedule_r"] = history.stat().st_size
     if seed_path and "graph" in sizes and "grant_review" not in sizes:
         # New IRS data may arrive during the first installation. The parent's
         # graph is then the base, and both reviewed outputs need space too.
@@ -392,6 +405,8 @@ def space_estimate(directory, parent, todo, min_free_gib, seed_path=None):
     for name, size in sizes.items():
         output = (directory / "review-network" / "risk_network.db"
                   if name == "graph" and "base_graph" in sizes else directory / (name + ".db"))
+        if name == "schedule_r":
+            output = history_path(directory / "main.db")
         if output.is_file() and not output.is_symlink() and output.stat().st_nlink == 1:
             remaining -= min(size, output.stat().st_size)
     free = shutil.disk_usage(directory).free

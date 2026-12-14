@@ -2,11 +2,14 @@
 # Schedule R: list related orgs for one/more filers (EINs), or for all filers in a State,
 # optionally within a tax-year range. Excludes "Unrelated Taxable Partnership" by default.
 
-from typing import List, Tuple, Iterable, Optional
-from queries import _filters
-from queries._rows import open_report as connect_ro
-from queries import _rows
+from contextlib import closing
+from html import escape
+from typing import List, Tuple, Iterable
+
+import common
+import schedule_r
 from common import preview_limit
+from queries import _filters, _rows
 from queries._org_names import business_name_sql
 
 META = {
@@ -16,34 +19,64 @@ META = {
         "Enter one or more EINs (comma/semicolon/space/newline separated), or choose a filer state "
         "and an optional tax-year range. Returns one row per related-organization entry from Schedule R "
         "(Disregarded Entities, Related Tax-Exempt, Related Taxable Corps/Trusts, Related Taxable Partnerships, "
-        "and Transactions with Related Orgs). Unrelated taxable partnerships (Part IV) are excluded by default."
+        "and Transactions with Related Orgs). Unrelated taxable partnerships (Part VI) are excluded by default. "
+        "Part I income and assets are already included in the filer's totals. Ownership is shown as filed."
     ),
 }
 
-HEADERS = [
-    "filer_ein", "filer_tax_year", "filing_id",
-    "relationship_category",
-    "related_ein", "related_name",
-    "ownership_pct", "controlled_org_ind",
-    "primary_activities",
-    "transaction_type", "involved_amt",
-    "exempt_code_section", "public_charity_status",
-    "address_line1", "city", "state_abbrev", "domicile_state", "country",
-    "table_source",
-]
+# One projection drives both the displayed and exported columns.
+_CONTROLLER_NAME = business_name_sql(*(f"sr.{column}" for column in schedule_r.CONTROLLER))
+COLUMNS = {
+    "filer_ein": "sr.filer_ein",
+    "filer_tax_year": "sr.filer_tax_year",
+    "relationship_category": "sr.relationship_category",
+    "related_ein": "sr.related_ein",
+    "related_name": business_name_sql("sr.related_name_line1", "sr.related_name_line2"),
+    "primary_activities": "sr.primary_activities_txt",
+    "direct_controlling_entity": f"COALESCE(NULLIF({_CONTROLLER_NAME}, ''), sr.direct_controlling_nacd)",
+    "ownership_pct": "sr.ownership_pct",
+    "controlled_org_ind": "sr.controlled_organization_ind",
+    "total_income_amt": "sr.total_income_amt",
+    "end_of_year_assets_amt": "sr.end_of_year_assets_amt",
+    "share_of_total_income_amt": "sr.share_of_total_income_amt",
+    "share_of_eoy_assets_amt": "sr.share_of_eoyassets_amt",
+    "transaction_type": "sr.transaction_type_txt",
+    "involved_amt": "sr.involved_amt",
+    "method_of_amount_determination": "sr.method_of_amount_determination_txt",
+    "exempt_code_section": "sr.exempt_code_section_txt",
+    "public_charity_status": "sr.public_charity_status_txt",
+    "entity_type": "sr.entity_type_txt",
+    "general_or_managing_partner_ind": "sr.general_or_managing_partner_ind",
+    "disproportionate_allocations_ind": "sr.disproportionate_allocations_ind",
+    "all_partners_c3s_ind": "sr.all_partners_c3s_ind",
+    "predominant_income_type": "sr.predominant_income_type_txt",
+    "ubi_code_v_amt": "sr.ubicode_vamt",
+    "address_line1": "sr.address_line1_txt",
+    "address_line2": "sr.address_line2_txt",
+    "city": "sr.city_nm",
+    "state_abbrev": "sr.state_abbreviation_cd",
+    "province_or_state": "sr.province_or_state_nm",
+    "postal_code": "COALESCE(sr.zipcd, sr.foreign_postal_cd)",
+    "country": "COALESCE(sr.country_cd, CASE WHEN sr.state_abbreviation_cd IS NOT NULL THEN 'US' END)",
+    "domicile_state": "sr.legal_domicile_state_cd",
+    "domicile_country": "sr.legal_domicile_foreign_country_cd",
+    "filing_id": "sr.filing_id",
+}
+HEADERS = list(COLUMNS)
 META["headers"] = HEADERS
 
 
-def _val_js(val: str) -> str:
-    return repr(val)
+def connect_ro():
+    return closing(common.connect_ro(disk_temp=True, with_schedule_r=True))
+
 
 def render_fields(form) -> str:
     f = form or {}
-    val_eins = f.get("ein_list", "")
-    state_val = (f.get("state") or "").upper()
-    min_year = str(f.get("min_year") or "")
-    max_year = str(f.get("max_year") or "")
-    include_unrelated = f.get("include_unrelated") in (True, "true", "on", "1")
+    val_eins = str(f.get("ein_list") or "")
+    state_val = _filters.state(f)
+    min_year = escape(str(f.get("min_year") or ""))
+    max_year = escape(str(f.get("max_year") or ""))
+    include_unrelated = _filters.checked(f, "include_unrelated")
 
     state_options = ['<option value="">(All filers’ states)</option>']
     for s in _filters.US_STATES:
@@ -73,212 +106,46 @@ def render_fields(form) -> str:
       </div>
       <div style="flex:1 1 260px; align-self:flex-end;">
         <label><input type="checkbox" id="include_unrelated" name="include_unrelated" {checked}>
-          Include Schedule R <b>Unrelated Taxable Partnerships</b> (Part IV)
+          Include Schedule R <b>Unrelated Taxable Partnerships</b> (Part VI)
         </label>
       </div>
     </div>
 
     <div class="row" style="margin-top:12px;">
       <label for="ein_list"><b>EIN(s):</b></label><br>
-      <textarea id="ein_list" name="ein_list" rows="6" placeholder="e.g. 131624102, 941156365; 52-6043385
-123456789" style="min-width:520px;"></textarea>
-      <script>
-        (function() {{
-          var el = document.getElementById('ein_list');
-          el.value = {_val_js(val_eins)};
-        }})();
-      </script>
+      <textarea id="ein_list" name="ein_list" rows="6" placeholder="e.g. 131624102, 941156365; 52-6043385">{escape(val_eins)}</textarea>
       <div style="color:#666; font-size: 90%; margin-top:4px;">
         Separate by commas, semicolons, spaces, or new lines. Non-digits ignored; valid 9-digit EINs are kept.
       </div>
     </div>
     """
 
-_SQL_BASE = """
-WITH candidates AS (
-  SELECT c.ein, c.tax_year, c.filing_id
-  {filing_source}
-  {where_clause}
-),
-sr AS (
-  SELECT
-    c.ein AS filer_ein,
-    c.tax_year AS filer_tax_year,
-    r.filing_id,
-    'Related Tax-Exempt Org' AS relationship_category,
-    r.ein AS related_ein,
-    COALESCE(r.business_name_line1_txt, r.disregarded_entity_name_business_name_line1_txt) AS related_name_line1,
-    COALESCE(r.business_name_line2_txt, r.disregarded_entity_name_business_name_line2_txt) AS related_name_line2,
-    CAST(NULL AS NUMERIC) AS ownership_pct,
-    r.controlled_organization_ind,
-    r.primary_activities_txt,
-    CAST(NULL AS TEXT) AS transaction_type_txt,
-    CAST(NULL AS NUMERIC) AS involved_amt,
-    r.exempt_code_section_txt,
-    r.public_charity_status_txt,
-    r.address_line1_txt,
-    r.city_nm,
-    r.state_abbreviation_cd,
-    r.legal_domicile_state_cd,
-    r.country_cd,
-    'irs990_schedule_r_id_related_tax_exempt_org_grp' AS table_source
-  FROM candidates c
-  JOIN irs990_schedule_r_id_related_tax_exempt_org_grp r ON r.filing_id = c.filing_id
 
-  UNION ALL
+def _parts(conn, include_unrelated):
+    # Drive each indexed lookup from the selected filings. Joining a statewide
+    # selection to the expanded UNION view can materialize every Schedule R row.
+    schemas = {row[1] for row in conn.execute("PRAGMA database_list")}
+    schema = "schedule_history" if "schedule_history" in schemas else "main"
+    for group in schedule_r.GROUPS:
+        if not include_unrelated and group.tag == "UnrelatedOrgTxblPartnershipGrp":
+            continue
+        columns = {r[1] for r in conn.execute(f"PRAGMA {schema}.table_info({group.table})")}
+        projection = schedule_r.projection(group, columns)
+        yield f"""SELECT c.ein AS filer_ein, c.tax_year AS filer_tax_year, {projection}
+                  FROM candidates c CROSS JOIN {schema}.{group.table} r ON r.filing_id=c.filing_id"""
 
-  SELECT
-    c.ein,
-    c.tax_year,
-    r.filing_id,
-    'Related Taxable Corporation/Trust',
-    r.ein,
-    COALESCE(r.related_organization_name_business_name_line1_txt, r.business_name_line1_txt),
-    COALESCE(r.related_organization_name_business_name_line2_txt, r.business_name_line2_txt),
-    r.ownership_pct,
-    r.controlled_organization_ind,
-    r.primary_activities_txt,
-    CAST(NULL AS TEXT),
-    CAST(NULL AS NUMERIC),
-    CAST(NULL AS TEXT),
-    CAST(NULL AS TEXT),
-    r.address_line1_txt,
-    r.city_nm,
-    r.state_abbreviation_cd,
-    r.legal_domicile_state_cd,
-    CAST(NULL AS TEXT),
-    'irs990_schedule_r_id_related_org_txbl_corp_tr_grp'
-  FROM candidates c
-  JOIN irs990_schedule_r_id_related_org_txbl_corp_tr_grp r ON r.filing_id = c.filing_id
 
-  UNION ALL
+def _sql(conn, source, include_unrelated):
+    parts = "\nUNION ALL\n".join(_parts(conn, include_unrelated))
+    fields = ", ".join(f"{value} AS {key}" for key, value in COLUMNS.items())
+    return f"""
+        WITH candidates AS MATERIALIZED (
+            SELECT c.ein, c.tax_year, c.filing_id {source} {{where_clause}}
+        ), sr AS ({parts})
+        SELECT {fields} FROM sr
+        ORDER BY sr.filer_ein, sr.filer_tax_year DESC, sr.relationship_category, related_name
+    """
 
-  SELECT
-    c.ein,
-    c.tax_year,
-    r.filing_id,
-    'Related Taxable Partnership',
-    r.ein,
-    COALESCE(r.related_organization_name_business_name_line1_txt, r.business_name_line1_txt),
-    COALESCE(r.related_organization_name_business_name_line2_txt, r.business_name_line2_txt),
-    r.ownership_pct,
-    r.controlled_organization_ind,
-    r.primary_activities_txt,
-    CAST(NULL AS TEXT),
-    CAST(NULL AS NUMERIC),
-    CAST(NULL AS TEXT),
-    CAST(NULL AS TEXT),
-    r.address_line1_txt,
-    r.city_nm,
-    r.state_abbreviation_cd,
-    r.legal_domicile_state_cd,
-    CAST(NULL AS TEXT),
-    'irs990_schedule_r_id_related_org_txbl_partnership_grp'
-  FROM candidates c
-  JOIN irs990_schedule_r_id_related_org_txbl_partnership_grp r ON r.filing_id = c.filing_id
-
-  UNION ALL
-
-  SELECT
-    c.ein,
-    c.tax_year,
-    r.filing_id,
-    'Disregarded Entity',
-    CAST(NULL AS TEXT),
-    r.disregarded_entity_name_business_name_line1_txt,
-    r.disregarded_entity_name_business_name_line2_txt,
-    CAST(NULL AS NUMERIC),
-    CAST(NULL AS TEXT),
-    r.primary_activities_txt,
-    CAST(NULL AS TEXT),
-    CAST(NULL AS NUMERIC),
-    CAST(NULL AS TEXT),
-    CAST(NULL AS TEXT),
-    CAST(NULL AS TEXT),
-    CAST(NULL AS TEXT),
-    CAST(NULL AS TEXT),
-    CAST(NULL AS TEXT),
-    CAST(NULL AS TEXT),
-    'irs990_schedule_r_id_disregarded_entities_grp'
-  FROM candidates c
-  JOIN irs990_schedule_r_id_disregarded_entities_grp r ON r.filing_id = c.filing_id
-
-  UNION ALL
-
-  SELECT
-    c.ein,
-    c.tax_year,
-    r.filing_id,
-    'Transactions with Related Org',
-    CAST(NULL AS TEXT),
-    r.business_name_line1_txt,
-    r.business_name_line2_txt,
-    CAST(NULL AS NUMERIC),
-    CAST(NULL AS TEXT),
-    CAST(NULL AS TEXT),
-    r.transaction_type_txt,
-    r.involved_amt,
-    CAST(NULL AS TEXT),
-    CAST(NULL AS TEXT),
-    CAST(NULL AS TEXT),
-    CAST(NULL AS TEXT),
-    CAST(NULL AS TEXT),
-    CAST(NULL AS TEXT),
-    CAST(NULL AS TEXT),
-    'irs990_schedule_r_transactions_related_org_grp'
-  FROM candidates c
-  JOIN irs990_schedule_r_transactions_related_org_grp r ON r.filing_id = c.filing_id
-
-  UNION ALL
-
-  SELECT
-    c.ein,
-    c.tax_year,
-    r.filing_id,
-    'Unrelated Taxable Partnership',
-    r.ein,
-    r.business_name_line1_txt,
-    CAST(NULL AS TEXT),
-    r.ownership_pct,
-    r.general_or_managing_partner_ind,
-    r.primary_activities_txt,
-    CAST(NULL AS TEXT),
-    CAST(NULL AS NUMERIC),
-    CAST(NULL AS TEXT),
-    CAST(NULL AS TEXT),
-    r.address_line1_txt,
-    r.city_nm,
-    r.state_abbreviation_cd,
-    r.legal_domicile_state_cd,
-    CAST(NULL AS TEXT),
-    'irs990_schedule_r_unrelated_org_txbl_partnership_grp'
-  FROM candidates c
-  JOIN irs990_schedule_r_unrelated_org_txbl_partnership_grp r ON r.filing_id = c.filing_id
-)
-SELECT
-  sr.filer_ein                   AS filer_ein,
-  sr.filer_tax_year              AS filer_tax_year,
-  sr.filing_id                   AS filing_id,
-  sr.relationship_category       AS relationship_category,
-  sr.related_ein                 AS related_ein,
-  {related_name}                 AS related_name,
-  sr.ownership_pct               AS ownership_pct,
-  sr.controlled_organization_ind AS controlled_org_ind,
-  sr.primary_activities_txt      AS primary_activities,
-  sr.transaction_type_txt        AS transaction_type,
-  sr.involved_amt                AS involved_amt,
-  sr.exempt_code_section_txt     AS exempt_code_section,
-  sr.public_charity_status_txt   AS public_charity_status,
-  sr.address_line1_txt           AS address_line1,
-  sr.city_nm                     AS city,
-  sr.state_abbreviation_cd       AS state_abbrev,
-  sr.legal_domicile_state_cd     AS domicile_state,
-  sr.country_cd                  AS country,
-  sr.table_source                AS table_source
-FROM sr
-{sr_where_clause}
-ORDER BY sr.filer_ein, sr.filer_tax_year DESC, sr.relationship_category, related_name
-"""
 
 def _parse_filters(form):
     return _filters.state(form), *_filters.years(form), _filters.checked(form, "include_unrelated")
@@ -292,18 +159,17 @@ def _build_where_for_candidates(eins, state, min_year, max_year):
 def _query(form, *, limit=None):
     state, lo, hi, include_unrelated = _parse_filters(form)
     eins = _filters.eins(form)
-    sr_filter = "" if include_unrelated else "\nWHERE sr.relationship_category <> 'Unrelated Taxable Partnership'"
+    if not eins and not state:
+        return
     with connect_ro() as conn:
         source, prior = _filters.filing_source(conn, state, lo, hi, targeted=bool(eins))
+
+        query = _sql(conn, source, include_unrelated)
 
         def statements():
             for subset in _rows.subsets(not eins, eins):
                 where, params = _build_where_for_candidates(subset, state, lo, hi)
-                sql = _SQL_BASE.format(
-                    filing_source=source, where_clause=where, sr_where_clause=sr_filter,
-                    related_name=business_name_sql("sr.related_name_line1", "sr.related_name_line2"),
-                )
-                yield sql, prior + params
+                yield query.format(where_clause=where), prior + params
 
         yield from _rows.stream(conn, statements(), HEADERS, project=False, limit=limit)
 

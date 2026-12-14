@@ -307,7 +307,7 @@ database.
 | Contractors | Contractor/vendor compensation reported by filers. |
 | Find Filings by Person Name | Search officers, employees, contractors, grant recipients, preparers, signers, and supported schedules. |
 | Lobbying & Political Activity | Schedule C, political campaign, 527, dues/proxy-tax, and 990-PF indicators. |
-| Schedule R: Related Organizations | Related organizations and supported transaction fields. |
+| Schedule R: Related Organizations | Entities, direct controllers, addresses, income, assets and transactions. Part VI partnerships are optional. See the [Schedule R guide](docs/database-build.md#schedule-r-history). |
 | Filings by EIN(s) | Basic canonical filing availability. |
 | Database Statistics | Cached coverage and enhanced grant-matching summaries. |
 | OLMS Union Deep Dive | Union identity, trends, filing history, grants, payees, and compensation. |
@@ -426,6 +426,7 @@ before running the workflow. It can take many hours.
 | Artifact | Required to run queries? | Notes |
 |---|---:|---|
 | `irs990.db` | Yes | Main application data and final enhanced grant results. |
+| `<main>.schedule-r.db` | For corrected history on a legacy release | Read-only Schedule R records paired with the exact main file. New full builds store the fields directly. |
 | `irs990_sources.db` | Only for XML downloads | Also locates headers for legacy organization names. |
 | Original XML tree | Only for XML downloads/updates | Configure `IRS_XML_ROOT` to verify legacy name continuations. Keep outside Git. |
 | `grant_matching_work.db` | No | Speeds up name searches when the full-text index is available. Preserve for enhanced matching. |
