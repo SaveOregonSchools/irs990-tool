@@ -16,6 +16,10 @@
 </div>
 
 {% if qkey %}
+  {% if qkey == 'fraud_risk_dashboard' %}
+    <script defer src="{{ url_for('static', filename='risk-network.js') }}"></script>
+    <script defer src="{{ url_for('static', filename='risk-review.js') }}"></script>
+  {% endif %}
   <p class="query-intro">{{ registry[qkey].META.get("description","") }}</p>
 
   <form class="surface query-form" data-module="{{ qkey }}" method="post" action="{{ url_for('query_page', qkey=qkey) }}" onsubmit="return showRunningMessage(event, this);">
@@ -35,6 +39,9 @@
       {% if pdf_export %}
         {% if export_controls_visible %}
           <button class="secondary" formaction="{{ url_for('export_pdf') }}" formmethod="post" formtarget="_blank">{{ icon('download') }}Export PDF</button>
+          {% if qkey == 'fraud_risk_dashboard' %}
+            <button class="secondary" formaction="{{ url_for('export') }}" formmethod="post">{{ icon('download') }}Export leads CSV</button>
+          {% endif %}
         {% endif %}
       {% elif not hide_csv_export %}
         <button class="secondary" formaction="{{ url_for('export') }}" formmethod="post">{{ icon('download') }}Export CSV (full result)</button>

@@ -35,6 +35,7 @@ from common import DB_PATH, configured_xml_root
 import grant_filer_names
 import grant_filed_payees
 import schedule_r
+import risk_filing_evidence as filing_evidence
 from risk_source_identity import (
     RiskSourceIdentity,
     ensure_risk_source_identity,
@@ -797,48 +798,8 @@ CREATE TABLE IF NOT EXISTS irs990_pf_officer_dir_trst_key_empl_info_grp (
   expense_account_amt NUMERIC
 );
 """,
-"""
-CREATE TABLE IF NOT EXISTS irs990_schedule_l_bus_tr_involve_interested_prsn_grp (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  filing_id TEXT NOT NULL,
-  person_nm TEXT,
-  relationship_description_txt TEXT,
-  transaction_amt NUMERIC,
-  transaction_desc TEXT
-);
-""",
-"""
-CREATE TABLE IF NOT EXISTS irs990_schedule_l_disqualified_person_ex_bnft_tr_grp (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  filing_id TEXT NOT NULL,
-  person_nm TEXT,
-  rln_disqualified_person_org_txt TEXT,
-  transaction_corrected_ind TEXT,
-  transaction_desc TEXT
-);
-""",
-"""
-CREATE TABLE IF NOT EXISTS irs990_schedule_l_grnt_asst_bnft_interested_prsn_grp (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  filing_id TEXT NOT NULL,
-  person_nm TEXT,
-  relationship_with_org_txt TEXT,
-  cash_grant_amt NUMERIC,
-  type_of_assistance_txt TEXT,
-  assistance_purpose_txt TEXT
-);
-""",
-"""
-CREATE TABLE IF NOT EXISTS irs990_schedule_l_loans_btwn_org_interested_prsn_grp (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  filing_id TEXT NOT NULL,
-  person_nm TEXT,
-  relationship_with_org_txt TEXT,
-  original_principal_amt NUMERIC,
-  balance_due_amt NUMERIC,
-  loan_purpose_txt TEXT
-);
-""",
+    filing_evidence.DDL,
+    *(filing_evidence.l_create(t) for t in filing_evidence.L_GROUPS),
     *(schedule_r.create_table(g) for g in schedule_r.GROUPS),
 ]
 
@@ -857,10 +818,7 @@ MULTIROW_CHILD_TABLES: Tuple[str, ...] = (
     'irs990_ez_officer_director_trustee_empl_grp',
     'irs990_schedule_j_rltd_org_officer_trst_key_empl_grp',
     'irs990_pf_officer_dir_trst_key_empl_info_grp',
-    'irs990_schedule_l_bus_tr_involve_interested_prsn_grp',
-    'irs990_schedule_l_disqualified_person_ex_bnft_tr_grp',
-    'irs990_schedule_l_grnt_asst_bnft_interested_prsn_grp',
-    'irs990_schedule_l_loans_btwn_org_interested_prsn_grp',
+    *filing_evidence.L_GROUPS,
     *schedule_r.BY_TABLE,
 )
 
@@ -1046,10 +1004,6 @@ GROUP_TAGS = {
     'sched_j': ['RltdOrgOfficerTrstKeyEmplGrp'],
     'pf_officer': ['OfficerDirTrstKeyEmplGrp'],
     'pf_high_employee': ['CompensationHighestPaidEmplGrp'],
-    'sched_l_bus': ['BusTrInvolveInterestedPrsnGrp'],
-    'sched_l_ebt': ['DisqualifiedPersonExBnftTrGrp'],
-    'sched_l_grant': ['GrntAsstBnftInterestedPrsnGrp'],
-    'sched_l_loan': ['LoansBtwnOrgInterestedPrsnGrp'],
 }
 
 
@@ -1390,8 +1344,7 @@ def extract_file(file_path: str) -> Dict[str, Any]:
             if '_ind' in k or k.endswith('_ind'):
                 d[k] = truthy_x01(v)
 
-    ez_ta = generic_singleton_extract(fns['990EZ'], EZ_TA_COLS)
-    ez_tl = generic_singleton_extract(fns['990EZ'], EZ_TL_COLS)
+    ez_ta, ez_tl = filing_evidence.ez_balances(fns['990EZ'])
     pf_ana = generic_singleton_extract(fns['990PF'], PF_ANA_COLS)
     pf_bs = generic_singleton_extract(fns['990PF'], PF_BS_COLS)
 
@@ -1427,12 +1380,16 @@ def extract_file(file_path: str) -> Dict[str, Any]:
         core_hot['grants_paid'] = norm_num(irs990ez.get('grants_and_similar_amounts_paid_amt'))
         core_hot['mission_desc'] = irs990ez.get('primary_exempt_purpose_txt')
     elif rtype.startswith('990'):
-        core_hot['total_revenue'] = descendants_num_by_col(fns['990'], 'cytotal_revenue_amt') or descendants_num_by_col(fns['990'], 'total_revenue_amt')
-        core_hot['total_expenses'] = descendants_num_by_col(fns['990'], 'cytotal_expenses_amt') or descendants_num_by_col(fns['990'], 'total_functional_expenses_amt')
+        core_hot['total_revenue'] = first_present(descendants_num_by_col(fns['990'], 'cytotal_revenue_amt'),
+                                                  descendants_num_by_col(fns['990'], 'total_revenue_amt'))
+        core_hot['total_expenses'] = first_present(descendants_num_by_col(fns['990'], 'cytotal_expenses_amt'),
+                                                   descendants_num_by_col(fns['990'], 'total_functional_expenses_amt'))
         core_hot['net_assets_boy'] = norm_num(irs990.get('net_assets_or_fund_balances_boyamt'))
         core_hot['net_assets_eoy'] = norm_num(irs990.get('net_assets_or_fund_balances_eoyamt'))
-        core_hot['contributions'] = descendants_num_by_col(fns['990'], 'cycontributions_grants_amt') or descendants_num_by_col(fns['990'], 'contributions_gifts_grants_etc_amt')
-        core_hot['program_service_revenue'] = norm_num(irs990.get('total_program_service_revenue_amt')) or norm_num(irs990.get('cyprogram_service_revenue_amt'))
+        core_hot['contributions'] = first_present(descendants_num_by_col(fns['990'], 'cycontributions_grants_amt'),
+                                                  descendants_num_by_col(fns['990'], 'contributions_gifts_grants_etc_amt'))
+        core_hot['program_service_revenue'] = first_present(norm_num(irs990.get('total_program_service_revenue_amt')),
+                                                            norm_num(irs990.get('cyprogram_service_revenue_amt')))
         core_hot['membership_dues'] = norm_num(irs990.get('membership_dues_amt'))
         core_hot['investment_income'] = norm_num(irs990.get('cyinvestment_income_amt'))
         core_hot['government_grants'] = descendants_num_by_col(fns['990'], 'government_grants_amt')
@@ -1533,10 +1490,8 @@ def extract_file(file_path: str) -> Dict[str, Any]:
     ez_officer_rows = groups('ez_officer', ['person_nm', 'title_txt', 'average_hrs_per_wk_devoted_to_pos_rt', 'compensation_amt', 'employee_benefit_program_amt', 'expense_account_other_allwnc_amt'])
     schedj_rows = groups('sched_j', ['person_nm', 'title_txt', 'base_compensation_filing_org_amt', 'bonus_filing_organization_amount', 'total_compensation_filing_org_amt', 'total_compensation_rltd_orgs_amt'])
     pf_officer_rows = groups('pf_officer', ['person_nm', 'title_txt', 'average_hrs_per_wk_devoted_to_pos_rt', 'compensation_amt', 'employee_benefits_amt', 'expense_account_amt'])
-    schedl_bus = groups('sched_l_bus', ['person_nm', 'relationship_description_txt', 'transaction_amt', 'transaction_desc'])
-    schedl_ebt = groups('sched_l_ebt', ['person_nm', 'rln_disqualified_person_org_txt', 'transaction_corrected_ind', 'transaction_desc'])
-    schedl_grant = groups('sched_l_grant', ['person_nm', 'relationship_with_org_txt', 'cash_grant_amt', 'type_of_assistance_txt', 'assistance_purpose_txt'])
-    schedl_loan = groups('sched_l_loan', ['person_nm', 'relationship_with_org_txt', 'original_principal_amt', 'balance_due_amt', 'loan_purpose_txt'])
+    schedule_l_rows, l_evidence = filing_evidence.schedule_l(root, filing_id)
+    evidence = filing_evidence.extract(root, filing_id, digest, l_evidence=l_evidence)
 
     return {
         'header': hdr,
@@ -1561,10 +1516,8 @@ def extract_file(file_path: str) -> Dict[str, Any]:
         'irs990_ez_officer_director_trustee_empl_grp': ez_officer_rows,
         'irs990_schedule_j_rltd_org_officer_trst_key_empl_grp': schedj_rows,
         'irs990_pf_officer_dir_trst_key_empl_info_grp': pf_officer_rows,
-        'irs990_schedule_l_bus_tr_involve_interested_prsn_grp': schedl_bus,
-        'irs990_schedule_l_disqualified_person_ex_bnft_tr_grp': schedl_ebt,
-        'irs990_schedule_l_grnt_asst_bnft_interested_prsn_grp': schedl_grant,
-        'irs990_schedule_l_loans_btwn_org_interested_prsn_grp': schedl_loan,
+        **schedule_l_rows,
+        'risk_filing_evidence': filing_evidence.encode(evidence),
         **schedule_r.extract(root, filing_id),
     }
 
@@ -1595,6 +1548,7 @@ def build_schema(conn: sqlite3.Connection) -> None:
 
 
 SCHEMA_MIGRATIONS = {
+    **{t: filing_evidence.l_schema(t) for t in filing_evidence.L_GROUPS},
     **{g.table: [(c, schedule_r.column_type(c)) for c in g.columns] for g in schedule_r.GROUPS},
     'grants': [*grant_filed_payees.SCHEMA, ('foreign_address_line2_txt', 'TEXT'),
                ('recipient_foundation_status', 'TEXT')],
@@ -1672,6 +1626,7 @@ SCHEMA_MIGRATIONS = {
 
 def ensure_schema_columns(conn: sqlite3.Connection) -> None:
     """Add newly introduced optional columns when appending to an older DB."""
+    conn.execute(filing_evidence.DDL)
     for table, columns in SCHEMA_MIGRATIONS.items():
         existing = {r[1].lower() for r in conn.execute(f"PRAGMA table_info('{table}')")}
         for col, coltype in columns:
@@ -2266,6 +2221,11 @@ def load_data(
         ins_singleton('irs990_ez_root', IRS990EZ_COLS)
         ins_singleton('irs990_pf_root', IRS990PF_COLS)
         ins_singleton('irs990_schedule_c_root', SCHEDC_COLS)
+        if row.get('risk_filing_evidence') is not None:
+            ins("INSERT OR REPLACE INTO risk_filing_evidence(filing_id,version,payload) VALUES (?,?,?)",
+                [h['filing_id'], filing_evidence.VERSION, row['risk_filing_evidence']])
+        elif replacing:
+            conn.execute("DELETE FROM risk_filing_evidence WHERE filing_id=?", (h['filing_id'],))
         for r in row['irs990_schedule_c_supplemental_info']:
             ins("""INSERT INTO irs990_schedule_c_supplemental_info (
                 filing_id,form_and_line_reference_desc,explanation_txt
@@ -2293,10 +2253,7 @@ def load_data(
             ('irs990_ez_officer_director_trustee_empl_grp', ['filing_id','person_nm','title_txt','average_hrs_per_wk_devoted_to_pos_rt','compensation_amt','employee_benefit_program_amt','expense_account_other_allwnc_amt']),
             ('irs990_schedule_j_rltd_org_officer_trst_key_empl_grp', ['filing_id','person_nm','title_txt','base_compensation_filing_org_amt','bonus_filing_organization_amount','total_compensation_filing_org_amt','total_compensation_rltd_orgs_amt']),
             ('irs990_pf_officer_dir_trst_key_empl_info_grp', ['filing_id','person_nm','title_txt','average_hrs_per_wk_devoted_to_pos_rt','compensation_amt','employee_benefits_amt','expense_account_amt']),
-            ('irs990_schedule_l_bus_tr_involve_interested_prsn_grp', ['filing_id','person_nm','relationship_description_txt','transaction_amt','transaction_desc']),
-            ('irs990_schedule_l_disqualified_person_ex_bnft_tr_grp', ['filing_id','person_nm','rln_disqualified_person_org_txt','transaction_corrected_ind','transaction_desc']),
-            ('irs990_schedule_l_grnt_asst_bnft_interested_prsn_grp', ['filing_id','person_nm','relationship_with_org_txt','cash_grant_amt','type_of_assistance_txt','assistance_purpose_txt']),
-            ('irs990_schedule_l_loans_btwn_org_interested_prsn_grp', ['filing_id','person_nm','relationship_with_org_txt','original_principal_amt','balance_due_amt','loan_purpose_txt']),
+            *((t, ('filing_id', *filing_evidence.l_columns(t))) for t in filing_evidence.L_GROUPS),
             *((g.table, ('filing_id', *g.columns)) for g in schedule_r.GROUPS),
         ]:
             for r in row[t]:
@@ -2546,12 +2503,7 @@ def preflight_file(file_path: str) -> Dict[str, Any]:
     row['officer_rows'] = len(extracted.get('officers', []) or [])
     row['ez_officer_rows'] = len(extracted.get('irs990_ez_officer_director_trustee_empl_grp', []) or [])
     row['pf_officer_rows'] = len(extracted.get('irs990_pf_officer_dir_trst_key_empl_info_grp', []) or [])
-    row['schedule_l_rows'] = sum(len(extracted.get(k, []) or []) for k in [
-        'irs990_schedule_l_bus_tr_involve_interested_prsn_grp',
-        'irs990_schedule_l_disqualified_person_ex_bnft_tr_grp',
-        'irs990_schedule_l_grnt_asst_bnft_interested_prsn_grp',
-        'irs990_schedule_l_loans_btwn_org_interested_prsn_grp',
-    ])
+    row['schedule_l_rows'] = sum(len(extracted.get(k) or []) for k in filing_evidence.L_GROUPS)
     row['schedule_r_rows'] = sum(len(extracted.get(k, []) or []) for k in [
         'irs990_schedule_r_id_related_tax_exempt_org_grp',
         'irs990_schedule_r_id_related_org_txbl_corp_tr_grp',

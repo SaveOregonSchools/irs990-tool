@@ -159,6 +159,35 @@ def test_changed_extractor_rechecks_local_xml_and_preserves_the_previous_audit(t
         assert old[:2] == ("first", "preflight_ok") and '"caveats": []' in old[2]
 
 
+@pytest.mark.parametrize("helper", [acquire.risk_filing_evidence, acquire.schedule_r, acquire.grant_filing_disclosures])
+def test_helper_only_edit_invalidates_cached_preflight(tmp_path, monkeypatch, helper):
+    originals, out = tmp_path / "archives", tmp_path / "staging"
+    originals.mkdir()
+    calls = serve(monkeypatch, archive_bytes())
+    checks = []
+
+    def check(path):
+        checks.append(path)
+        return dict(status="ok", ein="123456789", return_type="990", recognized_forms=["990"], caveats=[])
+
+    helper_path = tmp_path / (helper.__name__ + ".py")
+    helper_path.write_text("# initial")
+    monkeypatch.setattr(helper, "__file__", str(helper_path))
+    monkeypatch.setattr(acquire, "preflight_file", check)
+    before = acquire.stage_batch(BATCH, source(), originals, out, 1, 0)
+    calls.clear()
+    held = source(held=[OID])
+    acquire.stage_batch(BATCH, held, originals, out, 1, 0)
+    assert len(checks) == 1
+    helper_path.write_text("# changed helper only")
+    after = acquire.stage_batch(BATCH, held, originals, out, 1, 0)
+    assert after["preflight_extractor"] != before["preflight_extractor"]
+    assert len(checks) == 2 and checks[0] == checks[1] and not calls
+    with sqlite3.connect(out / ".acquisition" / BATCH / "receipt.sqlite") as db:
+        assert db.execute("SELECT extractor,object_id FROM preflight_versions").fetchall() == [
+            (before["preflight_extractor"], OID)]
+
+
 def test_partial_transfer_uses_the_verified_revision_and_byte_offset(tmp_path, monkeypatch):
     data = archive_bytes()
     calls = serve(monkeypatch, data)

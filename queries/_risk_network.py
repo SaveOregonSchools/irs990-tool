@@ -289,6 +289,7 @@ def network_for_ein(
     shared_target_limit: int = 150,
     shared_edge_limit: int = 1_000,
     include_unscored: bool = False,
+    context_limit: int = 0,
     suppress_hubs: bool = True,
 ) -> Dict[str, Any]:
     """Return a bounded dashboard-ready one-hop network for an EIN.
@@ -297,6 +298,8 @@ def network_for_ein(
     Shared neighbors are limited to exact normalized people, filed addresses,
     and contractors; hub-suppressed targets are excluded by default. Original
     edge rows retain filing year, amounts, confidence, and provenance.
+    A separate context_limit with include_unscored reserves space in each
+    direction for contextual rows without displacing stronger matches.
     """
     normalized = _normalize_ein(ein)
     empty = {
@@ -320,7 +323,8 @@ def network_for_ein(
         year_clauses.append("tax_year<=?")
         year_params.append(int(max_tax_year))
     year_sql = (" AND " + " AND ".join(year_clauses)) if year_clauses else ""
-    scored_sql = "" if include_unscored else " AND is_scored=1"
+    extra = _bounded(context_limit, default=100, maximum=500) if include_unscored and context_limit else 0
+    scored_sql = "" if include_unscored and not extra else " AND is_scored=1"
     source_path = _main_database_path(main_db_path, environ)
 
     with closing(connect_readonly(path, environ=environ)) as conn:
@@ -363,19 +367,25 @@ def network_for_ein(
             "build_scope": meta.get("build_scope", "unknown"),
         }
 
-        outgoing_params: List[Any] = [normalized] + year_params + [outgoing_cap]
-        outgoing = conn.execute(
-            "SELECT * FROM risk_network_edge WHERE source_ein=?" + year_sql + scored_sql
-            + " ORDER BY tax_year DESC,edge_type,amount DESC LIMIT ?",
-            outgoing_params,
-        ).fetchall()
+        truncated = {}
 
-        incoming_params: List[Any] = [normalized] + year_params + [incoming_cap]
-        incoming = conn.execute(
-            "SELECT * FROM risk_network_edge WHERE target_ein=?" + year_sql + scored_sql
-            + " ORDER BY tax_year DESC,edge_type,amount DESC LIMIT ?",
-            incoming_params,
-        ).fetchall()
+        def direct(field, direction, limit):
+            def fetch(label, clause, cap):
+                rows = conn.execute(
+                    f"SELECT * FROM risk_network_edge WHERE {field}=?" + year_sql + clause
+                    + " ORDER BY tax_year DESC,edge_type,amount DESC,edge_id LIMIT ?",
+                    [normalized, *year_params, cap + 1],
+                ).fetchall()
+                truncated[label] = len(rows) > cap
+                return rows[:cap]
+
+            rows = fetch(direction, scored_sql, limit)
+            if extra:
+                rows.extend(fetch(direction + "_context", " AND is_scored=0", extra))
+            return rows
+
+        outgoing = direct("source_ein", "outgoing", outgoing_cap)
+        incoming = direct("target_ein", "incoming", incoming_cap)
 
         focal_filters = [
             "source_ein=?", "target_type IN ('person','address','contractor')", "is_scored=1",
@@ -389,6 +399,7 @@ def network_for_ein(
         if max_tax_year is not None:
             focal_filters.append("tax_year<=?")
             focal_params.append(int(max_tax_year))
+        target_params = [*focal_params, shared_target_cap + 1]
         focal_params.extend([shared_target_cap, normalized])
 
         neighbor_filters = ["e.source_ein<>?", "e.is_scored=1"]
@@ -400,11 +411,16 @@ def network_for_ein(
         if max_tax_year is not None:
             neighbor_filters.append("e.tax_year<=?")
             focal_params.append(int(max_tax_year))
-        focal_params.append(shared_edge_cap)
+        focal_params.append(shared_edge_cap + 1)
         # People, addresses and contractors are never grant targets. Avoid
         # materializing the full grant projection for this shared-node lookup.
         shared_edges = ("raw_graph.risk_network_edge" if meta.get("review_version")
                         else "risk_network_edge")
+        target_count = conn.execute(
+            f"SELECT COUNT(*) FROM (SELECT DISTINCT target_key FROM {shared_edges} "
+            f"WHERE {' AND '.join(focal_filters)} LIMIT ?)", target_params,
+        ).fetchone()[0]
+        truncated["shared_targets"] = target_count > shared_target_cap
         shared = conn.execute(
             f"""
             WITH focal_ranked AS (
@@ -454,11 +470,14 @@ def network_for_ein(
         "sources": sources,
         "outgoing": [_edge_dict(row) for row in outgoing],
         "incoming": [_edge_dict(row) for row in incoming],
-        "shared_neighbors": [_edge_dict(row) for row in shared],
+        "shared_neighbors": [_edge_dict(row) for row in shared[:shared_edge_cap]],
+        "truncated": dict(truncated, shared_edges=len(shared) > shared_edge_cap),
         "coverage": coverage,
         "limits": {
             "outgoing": outgoing_cap,
             "incoming": incoming_cap,
+            "outgoing_context": extra,
+            "incoming_context": extra,
             "shared_targets": shared_target_cap,
             "shared_edges": shared_edge_cap,
         },

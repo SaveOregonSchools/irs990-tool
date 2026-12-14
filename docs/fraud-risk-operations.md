@@ -9,6 +9,101 @@ PowerShell.
 > finding. Name matches, network links, and external records are investigative
 > leads. Verify identity, dates, source records, and context before escalation.
 
+## Investigator queue, rules version 2.0
+
+This section describes the branch and its validation gates. The older deployment
+log below applies to a different release.
+
+### Reading the report
+
+Start with the three suggested items. The highest investigative priority
+takes precedence over the numerical band. A single High worth 20 points
+still puts the report in High review priority. Confidence describes the
+support for the observation. It cannot establish intent or misconduct.
+
+| Group | What belongs here | Score |
+|---|---|---|
+| Investigate | Direct disclosures, material unresolved conflicts and targeted follow-up | High 20, Medium 9, Low 3 before caps |
+| Research | Public-record questions, names needing corroboration, older routine metrics and peer context | 0 |
+| Data quality | Incomplete coverage, contradictory balances or unexplained differences between sources | 0 |
+| Resolved | Specific arithmetic reconciliations, such as explained grant differences | 0 |
+
+Group recurring evidence by event, counterparty or audit report. Distinct
+periods on recurring observations add up to eight points. Cap each category
+at 30 and the total at 100. A dash indicates no incremental points. A
+historical deficit or trend moves to Research when the two latest comparable
+annual filings have nonnegative values for that measure and no recurrence.
+Direct diversion and audit disclosures remain visible regardless of age.
+
+Year and group filters narrow the view. Exports cover the full report.
+The CSV has one row per lead with filing IDs, source links where available,
+rule version, evidence digest and suggested next steps. The digest lets
+reviewers compare the displayed evidence between exports. It does not
+record a review decision. Print / Save PDF opens a browser print view with
+all lead details expanded. Network evidence has separate display limits.
+
+### Filing and source coverage
+
+- New full 990 and 990-EZ imports store one compressed, versioned
+  `risk_filing_evidence` record per filing, including earlier versions.
+  Compare amendments only for the same EIN, form, tax year and both period
+  boundaries. Never combine versions as separate activity. The history panel
+  shows source availability. An unavailable record cannot clear a concern.
+- For older releases, the dashboard reads the relevant local XML in
+  read-only mode. It checks filing identity and available import hashes.
+  Targeted Core Data searches of up to 100 EINs can recover EZ balances the
+  same way. Broad searches and OLMS comparisons omit unverified legacy EZ
+  balances until reimport. Check EZ Part II lines 25–27. Missing amounts
+  stay blank. An incomplete pair or a contradictory closing balance
+  prevents leverage scoring.
+- Schedule L preserves raw placeholder rows and both business name lines
+  separately from the person field. Check Part IV 25a/b or EZ 40b and the
+  transaction itself. A negative correction box alone cannot establish
+  a transaction. A Yes answer without usable detail remains a High follow-up.
+  The People module searches person fields and shows available loan terms.
+- Compare Part IX domestic organizations, individuals and foreign grants
+  separately. Schedule I Part III contains aggregate assistance. Never send
+  these totals to grant matching. A monetary tie alone cannot clear a
+  conflicting allocation. Inflated recipient detail stays excluded from
+  outgoing grant screening.
+- The public-funding question selects explicit 501(c)(3) full returns
+  with positive revenue, at least $1 million in government grants, at least
+  50% of revenue from those grants, and No on Part IV line 4. Conflicting
+  Part IX lobbying fees prompt separate reconciliation. These are workload
+  filters. A missing lobbying amount stays unknown. Check original records,
+  speaker role, bill, date, election and funding restrictions independently.
+- Optional peer comparisons use the latest full return, state, tax year,
+  BMF subsection, first two NTEE characters, 0.5–2 times spending and
+  whether grants represent at least half of spending. Each median requires
+  at least ten observations. Inspect classification and missingness first.
+- An additional-EIN audit match goes to Research pending finding-level
+  attribution. A corrective action plan alone cannot establish closure.
+  Sanctions-name checks show the eligible pool and up to eight attempted
+  principals. Federal lobbying results keep individual filing periods and
+  versions separate. State records and public posts require separate work.
+
+### Release gates
+
+1. Run fixture tests with no configured production paths. Include
+   `tests/test_risk_filing_evidence.py`, `tests/test_risk_filing_rules.py`,
+   `tests/test_risk_queue.py`, `tests/test_investigator_network.py`,
+   `tests/test_fraud_risk_dashboard.py` and the complete suite.
+2. When a coordinated rebuild is authorized, preserve the prior release and
+   reimport all historical versions in staging. Compare per-form counts,
+   blanks, reconciliation differences, canonical selection, Schedule L
+   parties and Schedule R controllers against the original XML. Verify the
+   evidence version for each expected filing. Recheck affected OLMS links.
+3. Recreate dependent indexes and the paired network. Compare grant
+   identities, amounts, filed evidence and decisions before carrying matches
+   forward. Restrict reassessment to affected decisions where possible.
+   Rehearse the release and rollback and certify the database pair before
+   publication. Update the frozen monthly runtime separately.
+4. Pilot a held-out set with two independent reviewers. Include corrected
+   transactions, known disclosures, inactive filers, large networks and
+   unflagged controls. Measure useful leads in the first three, time to
+   source, missed disclosures, unsupported High items and coverage by form.
+   These tests need human review even when the software suite passes.
+
 ## Deployment state after acceptance testing on August 21, 2026
 
 | Operation | State in this workspace |

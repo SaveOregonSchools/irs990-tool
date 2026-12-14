@@ -1,5 +1,31 @@
 # Precomputed risk-network sidecar
 
+## Investigator dashboard behavior
+
+The dashboard evaluates eligible grant counterparties before choosing a
+display sample. Reciprocal grants require at least $10,000 in each direction
+within two tax years. High starts at $100,000 each way. The score includes
+one event per counterparty even if the sample also shows a two-hop path.
+Tax years alone cannot determine the payment order or trace the same funds.
+Overlap with Schedule R uses a related EIN in an actual payment year.
+Similar names, shared vendors and common addresses require verification.
+
+Use the year and text filters, or follow a lead to focus the map. Filters
+select relationships while the amounts retain their stated periods.
+The default table displays 30 connections and the map displays up to 12.
+Show all reveals the retained rows. Coverage notes explain additional
+limits. Source details sample underlying grant rows. Indexed unscored
+context has a separate allowance of up to 100 records per direction and
+cannot displace scored rows or raise the review score.
+
+New builds preserve both controller name lines, income and end-of-year
+assets for Schedule R Part I. They are attributes of the disclosed entity.
+Use payment evidence to assess money flows. Older indexes can lack those
+fields even with current on-demand data. Rebuild and verify the paired
+index before relying on those attributes across the population.
+
+## Building the index
+
 `build_risk_network.py` creates `db\risk_network.db` (or
 `IRS_RISK_NETWORK_DB_PATH`) without writing to the IRS source database. The
 sidecar contains one filing-year evidence edge per source record, including

@@ -1687,6 +1687,9 @@ class NetworkBuilder:
                 attributes = {
                     key: row[key] for key in (
                         "controlled_organization_ind", "direct_controlling_nacd",
+                        "direct_controlling_entity_name_line1_txt",
+                        "direct_controlling_entity_name_line2_txt",
+                        "total_income_amt", "end_of_year_assets_amt",
                         "general_or_managing_partner_ind", "ownership_pct",
                         "share_of_total_income_amt", "share_of_eoyassets_amt",
                         "ubicode_vamt", "primary_activities_txt", "transaction_type_txt",
