@@ -40,7 +40,7 @@ def update(prior, current, parent, target, *, min_free_gib=100, prepare_only=Fal
                 attach_ro(plan, current, "present")
                 with plan:
                     plan.execute("INSERT OR IGNORE INTO settings VALUES ('started',?)", (str(time.time()),))
-                full = prepare_plan(plan, old, new, meta, check)
+                full = prepare_plan(plan, old, new, check)
                 totals = {("whole" if r[0] else "grant_only") + ("_current" if r[1] else "_retired"): r[2]
                           for r in plan.execute("SELECT whole,current_filing,count(*) FROM filings GROUP BY 1,2")}
                 print("Changed canonical filings", totals, flush=True)

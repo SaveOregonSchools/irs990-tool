@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 
 from common import ReportRows, attach_grant_work_ro, connect_ro, grant_review_cache_key, normalize_eins, request_result
+from grant_reported_ein import reported_ein_validity_reason, valid_ein
 import query_name_index
 from queries._links import query_url
 from queries._profile_fields import profile_fields
@@ -498,98 +499,73 @@ def _compensation_indicators(conn, years: List[Dict]) -> List[Dict]:
     return indicators
 
 
-def _grant_detail_consistency(conn, years: List[Dict]) -> Dict[int, Dict]:
-    """Compare extracted grant detail with the canonical return total.
-
-    A materially inflated detail total is treated as possible duplicate ingestion.
-    The comparison is deliberately a data-quality control, not a fraud finding.
-    """
+def _grant_detail_consistency(conn, years: List[Dict], *, evidence=None) -> Dict[int, Dict]:
+    """Aggregate by filing and usable EIN without treating blank names as one recipient."""
     grants = _object_ref(conn, "grants_compat_v1")
-    filing_rows = {
-        _text(row.get("filing_id")): row
-        for row in years
-        if _text(row.get("filing_id"))
-    }
+    filing_rows = {_text(r["filing_id"]): r for r in years if r.get("filing_id")}
     if not grants or not filing_rows:
         return {}
-    placeholders = ",".join("?" for _ in filing_rows)
+    recipient = "recipient_ein"
+    reviewed = review_query.staging()
+    if reviewed:
+        # The search view includes tentative identities. Hold these out of
+        # recipient concentration just as the scored network does.
+        grants = "temp.grant_recipient_resolved_plus_ai_v1"
+        trusted = _trusted_grant_identity_sql(ein_col="final_resolved_ein", confidence_col="final_confidence")
+        recipient = f"CASE WHEN {trusted} THEN final_resolved_ein END"
+    marks = ",".join("?" for _ in filing_rows)
     sql = f"""
-    SELECT filing_id, COUNT(*),
-           SUM(COALESCE(cash_amount,0) + COALESCE(noncash_amount,0))
-    FROM {grants}
-    WHERE filing_id IN ({placeholders})
-    GROUP BY filing_id
+        SELECT filing_id, {recipient}, COUNT(*),
+               SUM(COALESCE(cash_amount,0) + COALESCE(noncash_amount,0))
+        FROM {grants}
+        WHERE filing_id IN ({marks})
+        GROUP BY filing_id, 2
     """
-    results: Dict[int, Dict] = {}
-    for filing_id, row_count, detail_total in conn.execute(sql, list(filing_rows)):
-        core = filing_rows.get(_text(filing_id)) or {}
+    detail_by_filing = defaultdict(lambda: defaultdict(float))
+    counts = defaultdict(int)
+    for fid, raw, count, dollars in conn.execute(sql, list(filing_rows)):
+        recipient_ein = valid_ein(raw)
+        # A reviewed payment can have a zero prefix only after the registry
+        # check verifies its name and address. Never extend this to raw EINs.
+        if reviewed and reported_ein_validity_reason(raw) == "reported_ein_invalid_00_prefix":
+            recipient_ein = raw
+        if recipient_ein == filing_rows[fid].get("ein"):
+            recipient_ein = ""
+        counts[fid] += count
+        detail_by_filing[fid][recipient_ein] += _num(dollars)
+    results = {}
+    for fid, totals in detail_by_filing.items():
+        core = filing_rows[fid]
         tax_year = int(core.get("tax_year") or 0)
-        core_total = _num(core.get("grants_paid"))
-        detail = _num(detail_total)
-        difference = detail - core_total
-        material = core_total > 0 and abs(difference) >= max(10_000, core_total * 0.20)
+        core_total = _optional_num(core.get("grants_paid"))
+        detail = sum(totals.values())
+        difference = None if core_total is None else detail - core_total
+        material = (core_total is not None and core_total >= 0
+                    and abs(difference) >= max(10_000, core_total * 0.20))
         inflated = material and detail > core_total * 1.25
+        # Part I can tie even when Schedule I Part II alone exceeds the
+        # corresponding domestic-organization expense in Part IX.
+        record = (evidence or {}).get(fid) or {}
+        org_limit = record.get("grants_domestic_org")
+        org_excess = (record.get("available") and record.get("return_type") == "990"
+                      and record.get("schedule_i_org_total") == detail
+                      and org_limit is not None and org_limit >= 0
+                      and detail - org_limit >= max(10_000, org_limit * .25))
+        missing = totals.pop("", 0)
+        largest = max(totals, key=totals.get, default=None)
         results[tax_year] = {
-            "filing_id": filing_id,
-            "row_count": int(row_count or 0),
-            "core_total": core_total,
-            "detail_total": detail,
-            "difference": difference,
-            "material_mismatch": material,
-            "inflated": inflated,
+            "filing_id": fid, "row_count": counts[fid], "core_total": core_total,
+            "detail_total": detail, "difference": difference, "material_mismatch": material,
+            "inflated": inflated or bool(org_excess), "org_excess": bool(org_excess),
+            "unidentified_amount": missing, "largest_ein": largest,
+            "largest_total": totals.get(largest, 0),
         }
     return results
 
 
 def _grant_indicators(conn, years: List[Dict], *, detail_consistency=None) -> List[Dict]:
-    if not _object_exists(conn, "grants_compat_v1"):
+    if not _object_ref(conn, "grants_compat_v1"):
         return []
-    by_year = {int(row.get("tax_year") or 0): row for row in years}
-    cte, params = ngo_core_data.filing_cte(years)
-    sql = cte + """,
-    grant_rows AS (
-      SELECT
-        c.tax_year,
-        g.filing_id,
-        g.recipient_ein,
-        g.recipient_name,
-        COALESCE(g.cash_amount,0) + COALESCE(g.noncash_amount,0) AS amount
-      FROM candidate_filings c
-      JOIN grants_compat_v1 g ON g.filing_id = c.filing_id
-    ),
-    recipient_totals AS (
-      SELECT tax_year, SUM(amount) AS recipient_total
-      FROM grant_rows
-      GROUP BY tax_year, CASE WHEN length(trim(recipient_ein))=9
-                      AND trim(recipient_ein) NOT GLOB '*[^0-9]*'
-                      AND trim(recipient_ein) NOT IN ('000000000','999999999')
-                THEN 'ein:'||trim(recipient_ein)
-                ELSE 'name:'||upper(trim(recipient_name)) END
-    ),
-    year_totals AS (
-      SELECT
-        tax_year,
-        COUNT(*) AS grant_rows,
-        SUM(amount) AS total_amount,
-        SUM(CASE WHEN COALESCE(TRIM(recipient_ein),'') = '' THEN amount ELSE 0 END) AS missing_ein_amount
-      FROM grant_rows
-      GROUP BY tax_year
-    ),
-    largest AS (
-      SELECT tax_year, MAX(recipient_total) AS largest_recipient_total
-      FROM recipient_totals
-      GROUP BY tax_year
-    )
-    SELECT
-      y.tax_year,
-      y.grant_rows,
-      y.total_amount,
-      y.missing_ein_amount,
-      l.largest_recipient_total
-    FROM year_totals y
-    LEFT JOIN largest l ON l.tax_year = y.tax_year
-    ORDER BY y.tax_year DESC
-    """
     indicators = []
     if detail_consistency is None:
         detail_consistency = _grant_detail_consistency(conn, years)
@@ -612,32 +588,35 @@ def _grant_indicators(conn, years: List[Dict], *, detail_consistency=None) -> Li
             "A material mismatch can reflect duplicate child-row ingestion, incomplete schedule extraction, or a difference in source-field scope; it is not itself evidence of misconduct.",
             "Compare Part IX with domestic organizations, aggregate individual assistance and foreign grants. Check reporting thresholds, noncash amounts and source rows before reviewing any residual.",
         ))
-    years_with_rows = set()
-    for tax_year, grant_rows, total_amount, missing_ein_amount, largest_recipient_total in conn.execute(sql, params):
-        years_with_rows.add(int(tax_year))
-        total = _num(total_amount)
-        if total and _ratio(missing_ein_amount, total) >= 0.50:
+    years_with_rows = set(detail_consistency)
+    for tax_year, summary in detail_consistency.items():
+        total = summary["detail_total"]
+        missing = summary["unidentified_amount"]
+        largest = summary["largest_total"]
+        if total > 0 and _ratio(missing, total) >= 0.50:
             indicators.append(_indicator(
                 "Medium",
                 "Data Quality",
-                "Most grant dollars lack recipient EINs",
+                "Most grant dollars lack recipient EINs usable for concentration",
                 tax_year,
-                f"Grant rows totaled {_money(total)}; missing-recipient-EIN amount was {_money(missing_ein_amount)}.",
-                "Missing recipient EINs make it harder to trace funding flows and identify related parties.",
-                "Review grant recipient names, addresses, and enhanced grant matching results.",
+                f"Of {_money(total)} in listed grants, {_money(missing)} lacked a usable recipient EIN.",
+                "Blank, placeholder, invalid, self or tentative identities can obscure recipient concentration.",
+                "Review recipient names, addresses and enhanced matching evidence.",
             ))
-        if (total >= 10_000 and _ratio(largest_recipient_total, total) >= 0.60
-                and not detail_consistency.get(int(tax_year), {}).get("material_mismatch")):
+        if (total >= 10_000 and _ratio(largest, total) >= 0.60
+                and not summary["material_mismatch"] and not summary["inflated"]):
+            peer = summary["largest_ein"]
             indicators.append(_indicator(
                 "Low",
                 "Grants",
                 "Grant concentration in one recipient",
                 tax_year,
-                f"Largest reported recipient group accounts for {_money(largest_recipient_total)} of {_money(total)} in listed assistance.",
+                f"Recipient EIN {peer} accounts for {_money(largest)} of {_money(total)} in listed assistance.",
                 "Recipient concentration can be normal but is useful for pass-through and control review.",
                 "Inspect top grantees and compare recipient governance or related-organization status.",
             ))
-            if grant_rows == 1 or missing_ein_amount:
+            indicators[-1]["event_key"] = "concentration-" + peer
+            if summary["row_count"] == 1 or missing or summary["core_total"] is None:
                 indicators[-1]["track"] = "Research"
 
     for row in years:
@@ -1944,6 +1923,8 @@ _SCHEDULE_R_DETAILS = (
 
 def _schedule_r_detail(attributes):
     details = []
+    if attributes.get("unverified_reported_ein"):
+        details.append(f"Unverified reported EIN: {attributes['unverified_reported_ein']}")
     controller = " ".join(_text(attributes.get(key)).strip() for key in _SCHEDULE_R_DETAILS[:2]).strip()
     if controller:
         details.append(f"Direct controller: {controller}")
@@ -1984,7 +1965,11 @@ def _schedule_r_network(conn, ein: str, years: List[Dict], connections: Dict[str
         is_unrelated_partnership = _text(category).strip().casefold() == "unrelated taxable partnership"
         year = year_for_filing.get(filing_id)
         evidence_bits = [f"{year or 'Undated'} · {_text(category)} · filing {filing_id}"]
-        evidence_bits.extend(_schedule_r_detail(dict(zip(_SCHEDULE_R_DETAILS, details))))
+        target_ein = valid_ein(related_ein)
+        attributes = dict(zip(_SCHEDULE_R_DETAILS, details))
+        if related_ein and not target_ein:
+            attributes["unverified_reported_ein"] = related_ein
+        evidence_bits.extend(_schedule_r_detail(attributes))
         if _yes(controlled):
             evidence_bits.append("controlled organization")
         if transaction_type:
@@ -1994,7 +1979,7 @@ def _schedule_r_network(conn, ein: str, years: List[Dict], connections: Dict[str
         _add_connection(
             connections,
             subject_ein=ein,
-            ein=related_ein,
+            ein=target_ein,
             name=name,
             relationship="Schedule R (unrelated partnership)" if is_unrelated_partnership else "Schedule R",
             evidence="; ".join(evidence_bits),
@@ -2004,7 +1989,7 @@ def _schedule_r_network(conn, ein: str, years: List[Dict], connections: Dict[str
             scored_relationship=(
                 _text(category) in {"Related Tax-Exempt Org", "Related Taxable Corporation/Trust",
                                     "Related Taxable Partnership"}
-                and len(re.sub(r"\D", "", _text(related_ein))) == 9
+                and bool(target_ein)
             ),
         )
         if is_unrelated_partnership:
@@ -3035,7 +3020,7 @@ def _build_local_analysis(years: List[Dict], *, compare_peers=False) -> Dict:
         governance = _risk_queue.governance(years, evidence)
         peers = (_risk_queue.compare_peers(conn, years[0], bmf, _object_ref(conn, "org_identity"))
                  if compare_peers and years else None)
-        consistency = _grant_detail_consistency(conn, years)
+        consistency = _grant_detail_consistency(conn, years, evidence=evidence)
         network = (_build_network(conn, ein, years, grant_consistency=consistency)
                    if ein else {"connections": [], "paths": [], "metrics": {}})
         indexed_network = _load_indexed_network(ein, years) if ein else {"available": False}

@@ -85,7 +85,7 @@ def _create_source(path: Path) -> None:
            '10 Main St','','Springfield','CA','90001','','','','',''),
           ('F2','222222222','Org Two',2024,'2024-12-31','2025-05-01',
            '10 MAIN STREET','','Springfield','CA','90001','','','','',''),
-          ('F3','333333333','Org Three',2024,'2024-12-31','2025-05-02',
+          ('F3','333456789','Org Three',2024,'2024-12-31','2025-05-02',
            '30 Oak Ave','','Oakland','CA','94601','','','','','');
 
         INSERT INTO grant_recipient_resolved VALUES
@@ -106,9 +106,9 @@ def _create_source(path: Path) -> None:
            'ACME AUDIT LLC','','Audit');
 
         INSERT INTO irs990_schedule_r_id_related_tax_exempt_org_grp VALUES
-          (1,'F1','333333333','Org Three','','Y','','Shared programs');
+          (1,'F1','33-3456789','Org Three','','Y','','Shared programs');
         INSERT INTO irs990_schedule_r_unrelated_org_txbl_partnership_grp VALUES
-          (1,'F1','444444444','Investment LP','N','Investment',25,10,12,3);
+          (1,'F1','444567891','Investment LP','N','Investment',25,10,12,3);
         """
     )
     ensure_risk_source_identity(conn)
@@ -127,7 +127,7 @@ def _prepare_full_source(path: Path, *, include_enhanced: bool = True) -> None:
               PRIMARY KEY(ein,tax_year)
             ) WITHOUT ROWID;
             INSERT OR IGNORE INTO canonical_by_ein_year VALUES
-              ('111111111',2023,'F1'),('222222222',2024,'F2'),('333333333',2024,'F3');
+              ('111111111',2023,'F1'),('222222222',2024,'F2'),('333456789',2024,'F3');
             CREATE INDEX IF NOT EXISTS idx_fixture_canonical_filing
               ON canonical_by_ein_year(filing_id);
 
@@ -305,12 +305,13 @@ def test_rebuild_writes_provenance_year_amounts_indexes_and_hubs(tmp_path):
     assert tuple(weak_grant) == (0, "organization_name")
 
     related = conn.execute(
-        "SELECT is_scored,confidence_basis FROM risk_network_edge WHERE edge_type='schedule_r_related_tax_exempt'"
+        "SELECT is_scored,confidence_basis,target_key,target_ein FROM risk_network_edge "
+        "WHERE edge_type='schedule_r_related_tax_exempt'"
     ).fetchone()
     unrelated = conn.execute(
         "SELECT is_scored,confidence_basis FROM risk_network_edge WHERE edge_type='schedule_r_unrelated_taxable_partnership'"
     ).fetchone()
-    assert tuple(related) == (1, "schedule_r_exact_reported_ein")
+    assert tuple(related) == (1, "schedule_r_exact_reported_ein", "ein:333456789", "333456789")
     assert tuple(unrelated) == (0, "schedule_r_exact_reported_ein")
 
     person = conn.execute(
@@ -348,6 +349,33 @@ def test_rebuild_writes_provenance_year_amounts_indexes_and_hubs(tmp_path):
     assert hub_filtered["shared_neighbors"] == []
 
 
+@pytest.mark.parametrize("reported_ein", [
+    "000000000", "111111111", "12-3456789", "987654321", "001234567",
+    "33-345678", "333-456789", "33X3456789",
+])
+def test_schedule_r_invalid_ein_is_unscored_name_evidence_only(tmp_path, reported_ein):
+    source, sidecar = tmp_path / "source.db", tmp_path / "risk.db"
+    _create_source(source)
+    with closing(sqlite3.connect(source)) as conn:
+        conn.execute(
+            "UPDATE irs990_schedule_r_id_related_tax_exempt_org_grp SET ein=? WHERE id=1",
+            (reported_ein,),
+        )
+        conn.commit()
+
+    network.rebuild_sidecar(source, sidecar, _all_filings(source), network.BuildConfig())
+    with closing(sqlite3.connect(sidecar)) as conn:
+        rows = conn.execute(
+            """SELECT is_scored, confidence_basis, target_type, target_key, target_ein,
+                      json_extract(attributes_json, '$.unverified_reported_ein')
+               FROM risk_network_edge WHERE edge_type='schedule_r_related_tax_exempt'"""
+        ).fetchall()
+    assert rows == [(
+        0, "schedule_r_name_only_unverified", "organization_name",
+        "schedr-name:ORG THREE", None, reported_ein,
+    )]
+
+
 def test_po_box_addresses_are_candidate_only_not_scored_identity_edges(tmp_path):
     source = tmp_path / "source.db"
     sidecar = tmp_path / "risk.db"
@@ -369,6 +397,27 @@ def test_po_box_addresses_are_candidate_only_not_scored_identity_edges(tmp_path)
     assert all(row[0] == 0 for row in rows)
     assert all(row[1] == "po_box_address_candidate_only" for row in rows)
     assert all('"po_box":true' in row[2] for row in rows)
+
+
+@pytest.mark.parametrize("policy", [None, "1", "empty"], ids=["unversioned", "v1", "no_metadata"])
+def test_incremental_requires_rebuild_for_old_edge_policy(tmp_path, policy):
+    source, sidecar = tmp_path / "source.db", tmp_path / "risk.db"
+    _create_source(source)
+    config = network.BuildConfig()
+    filings = _all_filings(source)
+    network.rebuild_sidecar(source, sidecar, filings, config)
+    assert _sidecar_meta(sidecar)["edge_policy_version"] == "2"
+    with closing(sqlite3.connect(sidecar)) as conn:
+        conn.execute("DELETE FROM risk_network_build_meta WHERE key='edge_policy_version'")
+        if policy == "empty":
+            conn.execute("DELETE FROM risk_network_build_meta")
+        elif policy is not None:
+            conn.execute("INSERT INTO risk_network_build_meta VALUES ('edge_policy_version', ?)", (policy,))
+        conn.commit()
+    before = sidecar.read_bytes()
+    with pytest.raises(RuntimeError, match="edge policy changed.*full rebuild"):
+        network.incremental_sidecar(source, sidecar, filings[:1], config)
+    assert sidecar.read_bytes() == before
 
 
 def test_incremental_repairs_selected_filings_within_the_same_source_snapshot(tmp_path):
@@ -459,7 +508,7 @@ def test_incremental_removes_superseded_canonical_filing_edges(tmp_path):
               PRIMARY KEY(ein,tax_year)
             ) WITHOUT ROWID;
             INSERT INTO canonical_by_ein_year VALUES
-              ('111111111',2023,'F1A'),('222222222',2024,'F2'),('333333333',2024,'F3');
+              ('111111111',2023,'F1A'),('222222222',2024,'F2'),('333456789',2024,'F3');
             INSERT INTO returns
             SELECT 'F1A',ein,org_name,tax_year,period_end,'2024-06-01',
                    '99 New St',us_address_line2,city,state,zip,
