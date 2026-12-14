@@ -1,6 +1,7 @@
 """End-to-end crosswalk tests with local, disposable IRS and OLMS files."""
 
 from contextlib import closing
+from pathlib import Path
 import sqlite3
 
 import pytest
@@ -67,7 +68,7 @@ def test_local_and_affiliation_form_a_verified_full_name(pair, monkeypatch):
     db.commit()
     path = db.execute("PRAGMA database_list").fetchone()[2]
     monkeypatch.setattr(_olms_common, "connect_olms_ro", lambda: sqlite3.connect(
-        "file:" + path + "?mode=ro", uri=True))
+        Path(path).as_uri() + "?mode=ro", uri=True))
     headers, rows = olms_irs_match_audit.run({})
     assert rows == list(olms_irs_match_audit.export_rows({}))
     assert rows and all(len(row) == len(headers) for row in rows)

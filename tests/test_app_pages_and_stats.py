@@ -469,7 +469,7 @@ class AppPagesAndStatsTests(unittest.TestCase):
             refresh_data_stats.refresh_stats(str(db_path), include_final_view=False)
 
             app_module.DB_PATH = db_path
-            app_module.connect_ro = lambda: sqlite3.connect(f"file:{db_path.as_posix()}?mode=ro", uri=True)
+            app_module.connect_ro = lambda: sqlite3.connect(db_path.as_uri() + "?mode=ro", uri=True)
 
             client = app_module.app.test_client()
             response = client.get("/stats")

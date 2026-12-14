@@ -37,19 +37,33 @@ def contents(path):
         return result
 
 
-def test_cross_release_delta_matches_full_build_and_resumes(tmp_path, monkeypatch):
-    prior, current, parent, target, cfg = setup_release(tmp_path)
-    # Exercise adoption of the previous unversioned national graph.
+@pytest.mark.parametrize("policy", [None, "1"], ids=["unversioned", "v1"])
+def test_cross_release_delta_rejects_old_edge_policy(tmp_path, policy):
+    prior, current, parent, target, _ = setup_release(tmp_path)
     with closing(sqlite3.connect(parent)) as c:
         c.execute("DELETE FROM risk_network_build_meta WHERE key='edge_policy_version'")
+        if policy is not None:
+            c.execute("INSERT INTO risk_network_build_meta VALUES ('edge_policy_version', ?)", (policy,))
         c.commit()
+    before = digest(parent)
+    with pytest.raises(RuntimeError, match="compatible complete canonical parent graph"):
+        update(prior, current, parent, target, min_free_gib=.001)
+    assert not target.exists() and digest(parent) == before
+
+
+def test_cross_release_delta_matches_full_build_and_resumes(tmp_path, monkeypatch):
+    prior, current, parent, target, cfg = setup_release(tmp_path)
+    with closing(graph.connect_source_readonly(parent)) as c:
+        assert c.execute(
+            "SELECT value FROM risk_network_build_meta WHERE key='edge_policy_version'"
+        ).fetchone()[0] == "2"
     with closing(sqlite3.connect(current)) as c:
         c.executescript("""
             INSERT INTO returns(filing_id,ein,org_name,tax_year,period_end) VALUES('F4','222222222','New Org Two',2024,'2024-12-31');
             UPDATE canonical_by_ein_year SET filing_id='F4' WHERE filing_id='F2';
             INSERT INTO officers(id,filing_id,person_name,title_txt) VALUES(3,'F4','New Person','Director');
             UPDATE irs990_contractor_compensation_grp SET filing_id='F3' WHERE id=2;
-            UPDATE grant_recipient_resolved SET resolved_ein='333333333',resolved_org_name='Org Three',purpose='Scholarship' WHERE grant_id=1;
+            UPDATE grant_recipient_resolved SET resolved_ein='333456789',resolved_org_name='Org Three',purpose='Scholarship' WHERE grant_id=1;
             INSERT INTO grants VALUES (3,'F4');
             INSERT INTO grant_recipient_resolved(grant_id,filing_id,recipient_reported_name,resolved_ein,match_status,confidence)
                VALUES(3,'F4','Org One','111111111','resolved',1);
@@ -72,6 +86,10 @@ def test_cross_release_delta_matches_full_build_and_resumes(tmp_path, monkeypatc
     expected = tmp_path / "full.db"
     graph.rebuild_full_sidecar(current, expected, cfg, page_size=2)
     assert contents(target) == contents(expected)
+    with closing(graph.connect_source_readonly(target)) as c:
+        assert c.execute(
+            "SELECT value FROM risk_network_build_meta WHERE key='edge_policy_version'"
+        ).fetchone()[0] == "2"
     original_target = digest(target)
     assert update(*args, min_free_gib=.001) == report
     assert digest(target) == original_target

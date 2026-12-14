@@ -1254,7 +1254,7 @@ class FraudRiskDashboardTests(unittest.TestCase):
         )
         self.conn.execute(
             "INSERT INTO sched_r_related_orgs_expanded VALUES (?,?,?,?,?,?,?,?)",
-            ("F1", "Unrelated Taxable Partnership", "444444444", "Unrelated Partnership", "", "", 0, ""),
+            ("F1", "Unrelated Taxable Partnership", "441234678", "Unrelated Partnership", "", "", 0, ""),
         )
         self.conn.commit()
 
@@ -1262,8 +1262,8 @@ class FraudRiskDashboardTests(unittest.TestCase):
         local = mod._build_local_analysis(years)
         connections = {item.get("ein"): item for item in local["network"]["connections"]}
         self.assertNotIn("555555555", connections)
-        self.assertIn("Schedule R (unrelated partnership)", connections["444444444"]["relationships"])
-        self.assertNotIn("Schedule R", connections["444444444"]["relationships"])
+        self.assertIn("Schedule R (unrelated partnership)", connections["441234678"]["relationships"])
+        self.assertNotIn("Schedule R", connections["441234678"]["relationships"])
         titles = {item["title"] for item in local["indicators"]}
         self.assertNotIn("Reciprocal grant relationship", titles)
         self.assertNotIn("Chronologically plausible two-step grant return", titles)

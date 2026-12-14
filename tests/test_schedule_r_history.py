@@ -184,8 +184,10 @@ def test_archived_release_and_monthly_carry_forward(release):
         connections = {}
         fraud_risk_dashboard._schedule_r_network(
             db, "123456789", [{"filing_id": "a_public", "tax_year": 2024}], connections)
-        assert connections["001234567"]["name"] == "First LLC"
-        assert not connections["001234567"]["scored_relationships"]
+        assert "001234567" not in connections
+        first = connections["name:FIRST LLC"]
+        assert first["name"] == "First LLC" and not first["scored_relationships"]
+        assert "Unverified reported EIN: 001234567" in first["evidence"][0]
         with pytest.raises(sqlite3.OperationalError):
             db.execute("DELETE FROM schedule_history.sources")
     candidate = release.with_name("next.db")

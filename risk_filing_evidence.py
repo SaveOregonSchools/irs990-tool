@@ -13,6 +13,7 @@ from xml.etree import ElementTree as ET
 import zlib
 
 import grant_filer_names
+import schedule_r
 
 
 VERSION = 1
@@ -52,8 +53,12 @@ def _flag(node, name):
 
 
 def _amount(node, name):
+    return _integer(_text(node, name))
+
+
+def _integer(value):
     try:
-        return int(_text(node, name))
+        return int(value)
     except (TypeError, ValueError):
         return None
 
@@ -177,16 +182,22 @@ def _schedule_i(data):
                 grant_records=_flag(schedules[0], "GrantRecordsMaintainedInd") if schedules else None)
 
 
-def _schedule_r(data):
-    schedules = data.findall("{*}IRS990ScheduleR")
-    groups = [g for s in schedules for g in s if any(v.strip() for v in g.itertext())]
-    owners = [dict(ein=_text(g, "EIN"), name=_name(g, "DisregardedEntityName"),
-                   controller=_name(g, "DirectControllingEntityName"), activity=_text(g, "PrimaryActivitiesTxt"),
-                   assets=_amount(g, "EndOfYearAssetsAmt"), income=_amount(g, "TotalIncomeAmt"))
-              for g in groups if g.tag.rsplit("}", 1)[-1] == "IdDisregardedEntitiesGrp"]
-    related = {"IdRelatedTaxExemptOrgGrp", "IdRelatedOrgTxblPartnershipGrp", "IdRelatedOrgTxblCorpTrGrp"}
-    return dict(schedule_r=bool(schedules), ownership=owners,
-                schedule_r_related_rows=sum(g.tag.rsplit("}", 1)[-1] in related for g in groups))
+def _schedule_r(data, rows):
+    """Use exactly the rows and name scopes available in Schedule R search."""
+    part_one = schedule_r.BY_TAG["IdDisregardedEntitiesGrp"]
+    owners = []
+    for row in rows[part_one.table]:
+        owners.append(dict(
+            ein=row.get("ein"),
+            name=" ".join(filter(None, map(row.get, part_one.names))) or None,
+            controller=" ".join(filter(None, map(row.get, schedule_r.CONTROLLER))) or None,
+            activity=row.get("primary_activities_txt"),
+            assets=_integer(row.get("end_of_year_assets_amt")),
+            income=_integer(row.get("total_income_amt")),
+        ))
+    related = ("IdRelatedTaxExemptOrgGrp", "IdRelatedOrgTxblPartnershipGrp", "IdRelatedOrgTxblCorpTrGrp")
+    return dict(schedule_r=data.find("{*}IRS990ScheduleR") is not None, ownership=owners,
+                schedule_r_related_rows=sum(len(rows[schedule_r.BY_TAG[tag].table]) for tag in related))
 
 
 def _audit_basis(form):
@@ -198,7 +209,7 @@ def _audit_basis(form):
     return "separate" if separate else "consolidated" if consolidated else None
 
 
-def extract(root, filing_id, digest, *, l_evidence=None):
+def extract(root, filing_id, digest, *, l_evidence=None, r_rows=None):
     header = root.find("{*}ReturnHeader")
     data = root.find("{*}ReturnData")
     kind = _text(header, "ReturnTypeCd")
@@ -209,6 +220,8 @@ def extract(root, filing_id, digest, *, l_evidence=None):
         return None
     if l_evidence is None:
         _, l_evidence = schedule_l(root, filing_id)
+    if r_rows is None:
+        r_rows = schedule_r.extract(root, filing_id)
     ez = kind == "990EZ"
     governance = {key: _flag(form, tag) for key, tag in _GOVERNANCE.items()}
     for key, primary, secondary in (
@@ -268,7 +281,7 @@ def extract(root, filing_id, digest, *, l_evidence=None):
         net_assets=_amount(form, "NetAssetsOrFundBalancesEOYAmt"),
         land_equipment=_amount(form.find("{*}LandBldgEquipBasisNetGrp"), "EOYAmt"),
         other_securities=_amount(form.find("{*}InvestmentsOtherSecuritiesGrp"), "EOYAmt"),
-        **_schedule_i(data), **_schedule_r(data), **l_evidence,
+        **_schedule_i(data), **_schedule_r(data, r_rows), **l_evidence,
     )
 
 

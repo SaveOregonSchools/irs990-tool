@@ -187,3 +187,95 @@ def test_two_comparable_later_filings_reduce_stale_metrics_only():
     recent[0]["revenue_less_expenses"] = None
     queue.add_context([deficit], recent + [year(2021)], {}, {})
     assert queue.track(deficit) == "Investigate"
+
+
+def grant_table(db, r, entries):
+    db.execute("CREATE TABLE grants_compat_v1(filing_id,recipient_ein,recipient_name,cash_amount,noncash_amount)")
+    db.executemany("INSERT INTO grants_compat_v1 VALUES (?, ?, '', ?, NULL)",
+                   [(r["filing_id"], ein, amount) for ein, amount in entries])
+
+
+def test_unidentified_or_pending_recipients_cannot_form_a_concentration():
+    r = year(grants_paid=500_000)
+    with closing(sqlite3.connect(":memory:")) as db, patch.object(d.review_query, "staging", return_value=False):
+        grant_table(db, r, [("000000000", 200_000), ("000000000", 200_000),
+                            ("001234567", 50_000), (None, 50_000)])
+        item, = d._grant_indicators(db, [r])
+        assert queue.track(item) == "Data quality" and "$500,000" in item["evidence"]
+        db.execute("UPDATE grants_compat_v1 SET recipient_ein='843721223'")
+        db.execute("UPDATE grants_compat_v1 SET recipient_ein='84-3721223' WHERE rowid<=2")
+        item, = d._grant_indicators(db, [r])
+        assert item["event_key"] == "concentration-843721223" and "$500,000" in item["evidence"]
+        db.execute('''CREATE TEMP VIEW grant_recipient_resolved_plus_ai_v1 AS
+                      SELECT filing_id, '843721223' final_resolved_ein, '338739311' grantor_ein,
+                             1 pending, 1 final_confidence, cash_amount, noncash_amount
+                        FROM main.grants_compat_v1''')
+        with patch.object(d.review_query, "staging", return_value=True):
+            item, = d._grant_indicators(db, [r])
+            assert queue.track(item) == "Data quality" and "$500,000" in item["evidence"]
+
+
+def test_reviewed_registry_exception_is_distinct_from_unverified_zero_prefix():
+    r = year(grants_paid=500_000)
+    with closing(sqlite3.connect(":memory:")) as db:
+        grant_table(db, r, [("000029215", 450_000), ("000000000", 50_000)])
+        db.execute('''CREATE TEMP VIEW grant_recipient_resolved_plus_ai_v1 AS
+                      SELECT filing_id, recipient_ein final_resolved_ein, '338739311' grantor_ein,
+                             0 pending, 1 final_confidence, cash_amount, noncash_amount
+                        FROM main.grants_compat_v1''')
+        with patch.object(d.review_query, "staging", return_value=False):
+            assert d._grant_detail_consistency(db, [r])[2024]["unidentified_amount"] == 500_000
+        with patch.object(d.review_query, "staging", return_value=True):
+            summary = d._grant_detail_consistency(db, [r])[2024]
+            assert (summary["largest_ein"], summary["unidentified_amount"]) == ("000029215", 50_000)
+
+
+def test_schedule_r_placeholders_are_preserved_without_joining_unrelated_entities():
+    r = year()
+    with closing(sqlite3.connect(":memory:")) as db:
+        db.execute("""CREATE TABLE sched_r_related_orgs_expanded (
+            filing_id,related_ein,related_name_line1,related_name_line2,relationship_category,
+            controlled_organization_ind,transaction_type_txt,involved_amt)""")
+        db.executemany("""INSERT INTO sched_r_related_orgs_expanded
+            VALUES (?,?,?,NULL,'Related Tax-Exempt Org',1,NULL,NULL)""", [
+            (r["filing_id"], "999999999", "First organization"),
+            (r["filing_id"], "999999999", "Second organization"),
+            (r["filing_id"], "84-3721223", "Third organization"),
+        ])
+        network = {}
+        d._schedule_r_network(db, r["ein"], [r], network)
+        assert len(network) == 3 and "999999999" not in network
+        assert network.pop("843721223")["scored_relationships"] == {"Schedule R"}
+        for node in network.values():
+            assert not node["ein"] and not node["scored_relationships"]
+            assert "Unverified reported EIN: 999999999" in node["evidence"][0]
+
+
+def test_explicit_zero_versus_unknown_grants_paid_with_positive_detail():
+    r = year(grants_paid=0)
+    with closing(sqlite3.connect(":memory:")) as db, patch.object(d.review_query, "staging", return_value=False):
+        grant_table(db, r, [("843721223", 200_000), ("843721223", 300_000)])
+        summary = d._grant_detail_consistency(db, [r])[2024]
+        assert summary["inflated"] and summary["difference"] == 500_000
+        warning, = d._grant_indicators(db, [r])
+        assert queue.track(warning) == "Data quality" and "excluded" in warning["evidence"]
+        r["grants_paid"] = None
+        summary = d._grant_detail_consistency(db, [r])[2024]
+        assert not summary["inflated"] and summary["difference"] is None and summary["core_total"] is None
+        assert queue.score(d._grant_indicators(db, [r]))[0] == 0
+
+
+def test_part_ii_excess_not_masked_by_part_i_tie():
+    r = year(grants_paid=500_000, grants_domestic_org=300_000, grants_domestic_individual=200_000,
+             schedule_i_org_total=500_000, individual_aid=[dict(cash=200_000)], available=True)
+    with closing(sqlite3.connect(":memory:")) as db, patch.object(d.review_query, "staging", return_value=False):
+        grant_table(db, r, [("843721223", 200_000), ("843721223", 300_000)])
+        evidence = {r["filing_id"]: r}
+        summary = d._grant_detail_consistency(db, [r], evidence=evidence)
+        assert summary[2024]["inflated"] and not summary[2024]["material_mismatch"]
+        items = d._grant_indicators(db, [r], detail_consistency=summary)
+        rules.apply(items, [r], evidence, grant_consistency=summary)
+        alert, = items
+        assert alert["track"] == "Data quality" and "excluded" in alert["evidence"]
+        assert "-$200,000" in alert["evidence"] and "$300,000" in alert["evidence"]
+        assert queue.score(items)[0] == 0

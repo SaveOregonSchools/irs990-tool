@@ -26,6 +26,7 @@ from urllib.parse import quote
 
 import grant_recipient_source_reviews as filed_reviews
 import grant_nonspecific_recipients as nonspecific
+from grant_reported_ein import valid_ein
 
 from risk_source_identity import (
     PortableSourceStamp,
@@ -38,7 +39,7 @@ from risk_source_identity import (
 
 
 SCHEMA_VERSION = "1"
-EDGE_POLICY_VERSION = "1"
+EDGE_POLICY_VERSION = "2"
 DEFAULT_SIDECAR_NAME = "risk_network.db"
 DEFAULT_MAIN_DB_PATH = Path(__file__).resolve().parent / "db" / "irs990.db"
 MAX_INCREMENTAL_FILINGS = 100_000
@@ -1655,7 +1656,10 @@ class NetworkBuilder:
                 filing = self.by_id.get(_clean(row["filing_id"]))
                 if not filing:
                     continue
-                target_ein = normalize_ein(row["ein"]) if "ein" in columns else ""
+                # Preserve a reported placeholder in the evidence, never as
+                # a shared organization key across unrelated filings.
+                reported_ein = _clean(row["ein"]) if "ein" in columns else ""
+                target_ein = valid_ein(reported_ein)
                 name = ""
                 for column in (
                     "related_organization_name_business_name_line1_txt",
@@ -1696,6 +1700,8 @@ class NetworkBuilder:
                         "method_of_amount_determination_txt",
                     ) if key in columns
                 }
+                if reported_ein and not target_ein:
+                    attributes["unverified_reported_ein"] = reported_ein
                 yield make_edge(
                     filing, target_key=target_key, target_type=target_type,
                     target_ein=target_ein, target_name=target_name, edge_type=edge_type,
@@ -2541,7 +2547,11 @@ def incremental_sidecar(source_path: Path, sidecar_path: Path, filings: Sequence
             }
         except sqlite3.Error:
             previous_meta = {}
-        if previous_meta:
+        # An interrupted or stripped graph must not inherit the current
+        # policy merely because its version record disappeared.
+        if previous_meta or _object_exists(output, "risk_network_edge"):
+            if previous_meta.get("edge_policy_version") != EDGE_POLICY_VERSION:
+                raise RuntimeError("Risk-network edge policy changed; run a full rebuild before incremental refresh.")
             if previous_meta.get("schema_version") != SCHEMA_VERSION:
                 raise RuntimeError(
                     "Risk-network sidecar schema is incompatible; run a full rebuild before incremental refresh."

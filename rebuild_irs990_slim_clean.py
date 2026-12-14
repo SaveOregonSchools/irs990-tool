@@ -1491,7 +1491,8 @@ def extract_file(file_path: str) -> Dict[str, Any]:
     schedj_rows = groups('sched_j', ['person_nm', 'title_txt', 'base_compensation_filing_org_amt', 'bonus_filing_organization_amount', 'total_compensation_filing_org_amt', 'total_compensation_rltd_orgs_amt'])
     pf_officer_rows = groups('pf_officer', ['person_nm', 'title_txt', 'average_hrs_per_wk_devoted_to_pos_rt', 'compensation_amt', 'employee_benefits_amt', 'expense_account_amt'])
     schedule_l_rows, l_evidence = filing_evidence.schedule_l(root, filing_id)
-    evidence = filing_evidence.extract(root, filing_id, digest, l_evidence=l_evidence)
+    schedule_r_rows = schedule_r.extract(root, filing_id)
+    evidence = filing_evidence.extract(root, filing_id, digest, l_evidence=l_evidence, r_rows=schedule_r_rows)
 
     return {
         'header': hdr,
@@ -1518,7 +1519,7 @@ def extract_file(file_path: str) -> Dict[str, Any]:
         'irs990_pf_officer_dir_trst_key_empl_info_grp': pf_officer_rows,
         **schedule_l_rows,
         'risk_filing_evidence': filing_evidence.encode(evidence),
-        **schedule_r.extract(root, filing_id),
+        **schedule_r_rows,
     }
 
 
@@ -1919,7 +1920,7 @@ def select_manifest_xml_files(
     if expected_count is not None and int(expected_count) < 1:
         raise ManifestSelectionError('--expected-selection-count must be a positive integer')
 
-    uri = f"file:{manifest_path.as_posix()}?mode=ro"
+    uri = manifest_path.as_uri() + "?mode=ro"
     conn = sqlite3.connect(uri, uri=True)
     conn.row_factory = sqlite3.Row
     conn.execute('PRAGMA query_only=ON')

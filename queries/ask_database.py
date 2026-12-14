@@ -204,7 +204,8 @@ def _load_schema_guide() -> str:
     guide = path.read_text(encoding="utf-8")
     if common.GRANT_REVIEW_DB_PATH is not None:
         guide += ("\nIn this staged release, grants_compat_v1 contains canonical paid grants "
-                  "after field corrections. recipient_ein is the reviewed matching result. "
+                  "after field corrections. recipient_ein includes provisional matches pending payee review. "
+                  "The view has no pending column. Never describe its matches as confirmed. "
                   "An empty value means unlinked. Never infer an EIN from the recipient name.\n")
     return guide
 
@@ -315,8 +316,17 @@ def render_fields(form) -> str:
         for key, cfg in COMPLEXITY_OPTIONS.items()
     )
     complexity_help = _html(COMPLEXITY_OPTIONS[complexity]["description"])
+    grant_note = ""
+    if common.GRANT_REVIEW_DB_PATH is not None:
+        grant_note = (
+            '<p><b>Grant matches can be provisional.</b> Results and exports from '
+            '<code>grants_compat_v1</code> include matches pending payee review. '
+            'Check the pending and review_reason columns in enhanced Grants Paid or '
+            'Grants Received before attributing a payment.</p>'
+        )
 
     return f"""
+    {grant_note}
     <div class="row" style="display:flex; gap:20px; align-items:center; flex-wrap:wrap;">
       <label>
         <input type="radio" name="sql_mode" value="generate" {"checked" if sql_mode != "manual" else ""}>

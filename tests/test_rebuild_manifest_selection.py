@@ -156,7 +156,8 @@ def _valid_fixture(tmp_path: Path):
         _loaded_row("200_public", "200", str(duplicate_copy)),
         _loaded_row("300_public", "300", r"C:\old-root\conflict_b\300_public.xml"),
     ]
-    manifest = tmp_path / "irs990_sources.db"
+    # A raw # in a file URI truncates the path and can discard mode=ro.
+    manifest = tmp_path / "irs990 #sources.db"
     _create_manifest(manifest, sources, loaded)
     return root, manifest, conflict_loaded, duplicate_primary
 

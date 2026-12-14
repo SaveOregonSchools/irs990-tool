@@ -187,6 +187,42 @@ def test_full_import_preserves_source_lines_and_individual_aid_without_creating_
     assert db.execute(f"SELECT default_ind, written_agreement_ind, balance_due_amt FROM {evidence.LOANS} ORDER BY id").fetchone() == ("true", "false", 180)
 
 
+def test_schedule_r_evidence_matches_imported_rows_and_legacy_xml(db, tmp_path):
+    path = tmp_path / "002_public.xml"
+    attachment = """
+    <IRS990ScheduleR>
+      <IdDisregardedEntitiesGrp>
+        <DirectControllingEntityName><BusinessNameLine1Txt>Separate</BusinessNameLine1Txt>
+          <BusinessNameLine2Txt>Controller</BusinessNameLine2Txt></DirectControllingEntityName>
+        <BusinessName><BusinessNameLine1Txt>Property</BusinessNameLine1Txt>
+          <BusinessNameLine2Txt>LLC</BusinessNameLine2Txt></BusinessName>
+        <TotalIncomeAmt>-2</TotalIncomeAmt><EndOfYearAssetsAmt>0</EndOfYearAssetsAmt>
+      </IdDisregardedEntitiesGrp>
+      <IdDisregardedEntitiesGrp><OtherTxt>unrecognized</OtherTxt></IdDisregardedEntitiesGrp>
+      <IdRelatedTaxExemptOrgGrp><OtherTxt>unrecognized</OtherTxt></IdRelatedTaxExemptOrgGrp>
+      <IdRelatedOrgTxblPartnershipGrp><OwnershipPct>0</OwnershipPct></IdRelatedOrgTxblPartnershipGrp>
+      <IdRelatedOrgTxblCorpTrGrp><ControlledOrganizationInd>0</ControlledOrganizationInd></IdRelatedOrgTxblCorpTrGrp>
+      <TransactionsRelatedOrgGrp><InvolvedAmt>20</InvolvedAmt></TransactionsRelatedOrgGrp>
+      <UnrelatedOrgTxblPartnershipGrp><OwnershipPct>0.3</OwnershipPct></UnrelatedOrgTxblPartnershipGrp>
+    </IRS990ScheduleR>"""
+    ingest(db, {path: xml(FULL, attachment)})
+    stored = lookup(db)
+    assert stored["source"] == "stored" and stored["schedule_r"]
+    rows = db.execute("""SELECT relationship_category, related_name_line1, related_name_line2,
+                         total_income_amt, end_of_year_assets_amt FROM sched_r_related_orgs_expanded""").fetchall()
+    assert len(rows) == 5 and ("Disregarded Entity", "Property", "LLC", -2, 0) in rows
+    assert stored["schedule_r_related_rows"] == 2
+    assert stored["ownership"] == [dict(name="Property LLC", controller="Separate Controller",
+                                       ein=None, activity=None, income=-2, assets=0)]
+    inventory([path])
+    db.execute("DELETE FROM risk_filing_evidence")
+    db.commit()
+    db.execute("PRAGMA query_only=ON")
+    fallback = lookup(db)
+    assert fallback["source"] == "xml"
+    assert dict(fallback, source="stored") == stored
+
+
 def test_same_period_history_read_only_mixed_sources_reimport_and_form_changes(db, tmp_path):
     prior = tmp_path / "0001_public.xml"
     current = tmp_path / "0005_public.xml"

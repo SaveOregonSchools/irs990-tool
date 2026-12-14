@@ -2356,7 +2356,7 @@ def build_database(
 
 def export_audit_reports(db_path: Path, exports_dir: Path, run_id: Optional[int] = None) -> List[Path]:
     exports_dir.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(f"file:{Path(db_path).resolve().as_posix()}?mode=ro", uri=True)
+    conn = sqlite3.connect(Path(db_path).resolve().as_uri() + "?mode=ro", uri=True)
     try:
         if run_id is None:
             row = conn.execute("SELECT MAX(import_run_id) FROM import_runs").fetchone()

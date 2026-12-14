@@ -11,7 +11,7 @@ from queries import fraud_risk_dashboard as dashboard
 from test_build_risk_network import _all_filings, _create_source
 
 
-SUBJECT, OTHER = "111111111", "222222222"
+SUBJECT, OTHER = "111111111", "224681357"
 
 
 @pytest.fixture
@@ -73,11 +73,11 @@ def test_both_flows_below_display_limits_still_form_one_material_lead(grants):
     assert lead["severity"] == "High"
     html = dashboard._network_panel(network, "Test filer", SUBJECT)
     assert "of 601 connections retained" in html
-    assert 'data-ein="222222222"' in html
+    assert f'data-ein="{OTHER}"' in html
     assert 'marker-start="url(#risk-arrow)"' in html and 'marker-end="url(#risk-arrow)"' in html
     assert "Purpose &lt;untrusted&gt;" in html
     assert "Purpose <untrusted>" not in html
-    assert "Filing name (222222222)" in html and "resolved 222222222" in html
+    assert f"Filing name ({OTHER})" in html and f"resolved {OTHER}" in html
     assert "grant row 1" in html
 
 
@@ -189,7 +189,7 @@ def test_shared_role_years_do_not_invent_continuous_service_or_identity(grants):
       CREATE TABLE returns (filing_id, org_name);
       CREATE TABLE officers (filing_id, person_name);
       INSERT INTO canonical_by_ein_year VALUES
-        ('a','111111111',2016),('b','111111111',2024),('c','222222222',2021);
+        ('a','111111111',2016),('b','111111111',2024),('c','224681357',2021);
       INSERT INTO returns VALUES ('a','Test'),('b','Test'),('c','Peer');
       INSERT INTO officers VALUES ('a','One Person'),('b','One Person'),('c','One Person');
     """)
@@ -217,7 +217,7 @@ def test_disregarded_attributes_context_toggle_and_index_cutoffs(tmp_path):
           );
           CREATE INDEX disregarded_filing ON irs990_schedule_r_id_disregarded_entities_grp(filing_id);
           INSERT INTO irs990_schedule_r_id_disregarded_entities_grp VALUES
-            (1,'F1','555555555','Context LLC','Trust &','Company',0,123456);
+            (1,'F1','551246789','Context LLC','Trust &','Company',0,123456);
         """)
     conn.close()
     builder.rebuild_sidecar(source, target, _all_filings(source), builder.BuildConfig())
@@ -226,7 +226,7 @@ def test_disregarded_attributes_context_toggle_and_index_cutoffs(tmp_path):
     assert direct["truncated"]["outgoing"] and direct["truncated"]["shared_targets"]
     mixed = reader.network_for_ein(target, SUBJECT, include_unscored=True, context_limit=100, **params)
     assert mixed["outgoing"][:1] == direct["outgoing"]
-    entity = next(row for row in mixed["outgoing"] if row["target_ein"] == "555555555")
+    entity = next(row for row in mixed["outgoing"] if row["target_ein"] == "551246789")
     assert entity["is_scored"] == 0 and entity["amount"] is None
     assert entity["attributes"]["end_of_year_assets_amt"] == 123_456
     html = dashboard._network_panel({"indexed": dict(mixed, available=True)}, "Test", SUBJECT)

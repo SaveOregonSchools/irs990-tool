@@ -92,7 +92,7 @@ def inputs(prior, current, parent, reserve):
                 and meta.get("build_scope") in ("full", "full_plus_incremental")
                 and meta.get("selected_filing_count") == meta.get("source_selected_filing_count")
                 and meta.get("full_source_preflight") == "complete" and meta.get("schema_version") == graph.SCHEMA_VERSION
-                and meta.get("edge_policy_version", "1") == EDGE_POLICY, "A compatible complete canonical parent graph is required")
+                and meta.get("edge_policy_version") == EDGE_POLICY, "A compatible complete canonical parent graph is required")
         config = graph.BuildConfig(min_grant_confidence=float(meta["min_grant_confidence"]),
                                    person_hub_threshold=int(meta["person_hub_threshold"]),
                                    address_hub_threshold=int(meta["address_hub_threshold"]),
@@ -189,20 +189,18 @@ def raw_changes(conn, table):
                            WHERE {missing}""", table != "grants")
 
 
-def grant_changes(conn, legacy):
+def grant_changes(conn):
     view, resolved = graph.ENHANCED_GRANT_VIEW, graph.DETERMINISTIC_GRANT_TABLE
     # The two enhanced views expand to several joins. Use unique grant-ID lookups,
     # avoiding a materialized outer join of two national views.
     changes = differs(GRANT_FIELDS, "a", "b")
-    if legacy:
-        changes += f" OR b.final_match_source='{graph.filed_reviews.CONFIRMED}'"
     add_filings(conn, f"""SELECT DISTINCT a.filing_id,b.filing_id
                           FROM past.{resolved} p CROSS JOIN past.{view} a ON a.grant_id=p.grant_id
                           CROSS JOIN present.{view} b ON b.grant_id=p.grant_id
                           WHERE {changes}""", False)
 
 
-def prepare_plan(conn, old, new, meta, check):
+def prepare_plan(conn, old, new, check):
     def preflight():
         graph.validate_full_source(old, check_row_parity=False)
         result = graph.validate_full_source(new, check_row_parity=True)
@@ -211,7 +209,7 @@ def prepare_plan(conn, old, new, meta, check):
     run_step(conn, "source-preflight", preflight, check)
     for table in graph.FULL_REQUIRED_FILING_INDEX_TABLES:
         run_step(conn, "compare-" + table, lambda: raw_changes(conn, table), check)
-    run_step(conn, "compare-enhanced-grants", lambda: grant_changes(conn, "edge_policy_version" not in meta), check)
+    run_step(conn, "compare-enhanced-grants", lambda: grant_changes(conn), check)
     def select():
         conn.execute("""UPDATE filings SET current_filing=EXISTS(
             SELECT 1 FROM present.canonical_by_ein_year c WHERE c.filing_id=filings.filing_id)""")

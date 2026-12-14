@@ -234,36 +234,40 @@ def _grant_detail(items, r, consistency):
     """Keep the organization coverage check independent of amounts paid to individuals."""
     g = r.get("grants_paid")
     aid = r.get("individual_aid") or []
-    if not g or g < 0:
-        return
     summary = consistency.get(r["tax_year"]) or {}
-    if summary.get("inflated"):
+    # Preserve the duplicate-ingestion warning and flow exclusion when raw
+    # recipient detail alone exceeds the overall return total.
+    if summary.get("inflated") and not summary.get("org_excess"):
         return
     reported = r.get("schedule_i_org_total")
-    org = summary.get("detail_total")
-    if org is None:
-        org = 0
+    org = summary.get("detail_total") or 0
     cash = sum(a.get("cash") or 0 for a in aid)
     in_kind = sum(a.get("noncash") or 0 for a in aid)
     foreign = r.get("grants_foreign")
     individual = r.get("grants_domestic_individual")
-    unexplained = individual is not None and abs(individual - cash - in_kind) >= max(10_000, .2 * individual)
-    if not (cash or in_kind or foreign or unexplained):
-        return
-    gap = g - org - cash - in_kind
+    domestic = r.get("grants_domestic_org")
+    gap = None if g is None else g - org - cash - in_kind
     # Foreign awards and unitemized amounts may explain a residual. Never treat
     # a core foreign-total field as itemized evidence or subtract it twice.
     warning = any(i.get("tax_year") == r["tax_year"] and i.get("title") in (_NO_GRANTS, _MISMATCH)
                   for i in items)
-    if not warning and not unexplained:
+    # Check both categories even if the imported recipient total equals Part I.
+    # A smaller Part II alone can reflect itemization thresholds.
+    conflict = (
+        (individual is not None and abs(individual - cash - in_kind) >= max(10_000, .2 * individual))
+        or (domestic is not None and reported is not None and reported - domestic >= max(10_000, .2 * domestic))
+        or (gap is not None and gap <= -max(10_000, .2 * g) and (cash or in_kind))
+    )
+    if not conflict and (not warning or not (cash or in_kind or foreign)):
         return
     breakdown = (f"cash {_money(cash)} and noncash {_money(in_kind)}" if aid else "no rows available")
     detail = (f"Grants paid {_money(g)}. Imported recipient detail {_money(org)}, "
               f"Schedule I Part III {breakdown}. "
               f"Remaining difference {_money(gap)}. Part IX foreign grants {_money(foreign)}.")
-    supported = (not gap and not foreign and (reported or 0) == org
-                 and r.get("grants_domestic_org") in (None, org)
-                 and r.get("grants_domestic_individual") in (None, cash + in_kind))
+    if summary.get("inflated"):
+        detail += " Recipient detail is excluded from scored outgoing network conclusions for this filing year."
+    supported = (gap == 0 and not foreign and (reported or 0) == org
+                 and domestic in (None, org) and individual in (None, cash + in_kind))
     if supported:
         _remove(items, r, _NO_GRANTS, _MISMATCH)
         _add(items, [r], "grants-reconciled", "Low", "Data Quality", "Individual assistance reconciles grant total",
@@ -271,9 +275,10 @@ def _grant_detail(items, r, consistency):
              "Retain the Part III breakdown separately from recipient EIN matching.",
              "An exact dollar tie does not establish how the funds were used.",
              "Reopen if a different filing or corrected detail changes the reconciliation.", track="Resolved")
-    elif org <= g:
+    else:
         _remove(items, r, _NO_GRANTS, _MISMATCH)
-        _add(items, [r], "grants-residual", "Medium" if unexplained or abs(gap) >= max(10_000, g * .2) else "Low",
+        material = conflict or (gap is not None and abs(gap) >= max(10_000, g * .2))
+        _add(items, [r], "grants-residual", "Medium" if material else "Low",
              "Data Quality", "Reconcile assistance by recipient type", detail +
              f" Part IX domestic organizations {_money(r.get('grants_domestic_org'))}, "
              f"domestic individuals {_money(r.get('grants_domestic_individual'))}. "
