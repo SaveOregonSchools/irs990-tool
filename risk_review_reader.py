@@ -12,6 +12,12 @@ REVIEW_VERSION = "monthly-grant-fields-1"
 PROVENANCE = "grant_review.payment"
 
 
+def scoreable_method_sql(column):
+    """Keep unverified filed identifiers visible without treating them as corroborated."""
+    return (f"COALESCE({column},'') NOT IN "
+            "('','unknown','reported_ein_from_filing_unverified','rule:reported_ein_from_filing_unverified')")
+
+
 def _grant_edge_id(grant_id, source, key):
     content = "\x1f".join([PROVENANCE, str(grant_id), "grant_paid", source, key])
     return hashlib.sha256(content.encode("utf-8")).hexdigest()
@@ -54,7 +60,7 @@ def bind(db: sqlite3.Connection, review, parent=None):
 # Organization targets may also occur in Schedule R. Preserve all unrelated
 # targets and take the replacement degree for *both* types of organization edge.
 # Direct column projections on source and target allow indexed reverse lookup.
-PROJECTION = """
+PROJECTION = f"""
 CREATE TEMP VIEW risk_network_filing_state AS SELECT * FROM raw_graph.risk_network_filing_state;
 CREATE TEMP VIEW risk_network_node_stats AS
     SELECT * FROM raw_graph.risk_network_node_stats
@@ -72,6 +78,7 @@ CREATE TEMP VIEW review_payment_edges AS
            p.confidence,
            'grant_review:' || coalesce(p.method,'unconfirmed') AS confidence_basis,
            CASE WHEN p.recipient_ein<>'' AND p.grantor_ein<>p.recipient_ein AND p.pending=0
+                 AND {scoreable_method_sql('p.method')}
                  AND (p.confidence IS NULL OR p.confidence>=v.min_score) THEN 1 ELSE 0 END AS is_scored,
            n.distinct_org_count AS hub_degree, 0 AS hub_suppressed,
            json_object('match_status',p.method,'pending',p.pending,

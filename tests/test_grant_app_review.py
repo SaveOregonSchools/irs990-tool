@@ -154,6 +154,19 @@ def test_statistics_risk_and_approved_sql(staged):
         assert not ask_database._validate_sql(unsafe)[0]
 
 
+def test_high_confidence_unverified_ein_is_context_only(staged):
+    with closing(sqlite3.connect(staged[1])) as q, q:
+        q.execute("UPDATE payment SET method='reported_ein_from_filing_unverified',confidence=.935 WHERE id=1")
+    with closing(common.connect_ro()) as db:
+        sql, args = fraud_risk_dashboard._indexed_incoming_grant_rows_sql(db, RECIPIENT)
+        assert sorted(db.execute(sql, args)) == [(DONOR, "Donor", 2023, n) for n in (60, 100)]
+        trusted = fraud_risk_dashboard._trusted_grant_identity_sql(
+            "r", ein_col="final_resolved_ein", confidence_col="final_confidence",
+            match_source_col="final_match_source")
+        assert db.execute(f"""SELECT final_resolved_ein, total_amount, ({trusted})
+            FROM temp.grant_recipient_resolved_plus_ai_v1 r WHERE grant_id=1""").fetchone() == (RECIPIENT, 75, 0)
+
+
 def test_pending_recipients_stay_visible_but_are_not_scored(staged):
     _, review = staged
     with closing(sqlite3.connect(review)) as q:

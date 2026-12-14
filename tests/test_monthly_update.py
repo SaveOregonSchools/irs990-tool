@@ -42,6 +42,22 @@ def sealed(tmp_path, monkeypatch):
     return source, manifest
 
 
+def test_explicit_50_gib_floor_keeps_runtime_buffer(tmp_path, monkeypatch):
+    config = tmp_path / "settings.json"
+    settings = dict(state_dir=str(tmp_path), min_free_gib=50, workers=1, ai_enabled=False, ai_min_total_amount=0)
+    bundle.write(config, settings)
+    cfg = monthly.checked_config(config)
+    free = 52 * monthly.GIB
+    monkeypatch.setattr(monthly.shutil, "disk_usage", lambda _: SimpleNamespace(free=free))
+    reserve = monthly.Reserve(tmp_path, cfg["min_free_gib"])
+    free -= 1
+    with pytest.raises(RuntimeError, match="Free-space guard"):
+        reserve.check()
+    bundle.write(config, dict(settings, min_free_gib=49.99))
+    with pytest.raises(ValueError, match="min_free_gib"):
+        monthly.checked_config(config)
+
+
 def test_worker_uses_configured_filing_sources_in_isolation(tmp_path, monkeypatch):
     ledger = tmp_path / "ledger"
     ledger.touch()

@@ -169,6 +169,7 @@ def _build(db, inputs, when):
 def verify_review_network(path, review_path, expected, min_free_gib=200):
     """Verify every payment edge through the exact SQL used by risk query modules."""
     from queries import _risk_network as reader
+    from risk_review_reader import scoreable_method_sql
 
     env = {"IRS_GRANT_REVIEW_DB_PATH": str(review_path)}
     reserve = Reserve(Path(path).parent, min_free_gib)
@@ -191,8 +192,9 @@ def verify_review_network(path, review_path, expected, min_free_gib=200):
             WHERE f.source_ein IS NOT p.grantor_ein OR f.tax_year IS NOT p.yr LIMIT 1""").fetchone(),
             "Payment does not belong to the certified filing")
         score = float(db.execute("SELECT min_score FROM main.risk_graph_review").fetchone()[0])
-        accepted = db.execute("""SELECT count(*),coalesce(sum(confidence IS NULL),0)
+        accepted = db.execute(f"""SELECT count(*),coalesce(sum(confidence IS NULL),0)
             FROM grant_review.payment NOT INDEXED WHERE pending=0 AND recipient_ein<>''
+            AND {scoreable_method_sql('method')}
             AND (confidence IS NULL OR confidence>=?)""", (score,)).fetchone()
         require(tuple(accepted)==(sums[4],sums[6]), "Scoring inconsistent with payment status")
         return dict(scored=sums[4], scored_without_numeric_confidence=sums[6], verified_grants=sums[0])

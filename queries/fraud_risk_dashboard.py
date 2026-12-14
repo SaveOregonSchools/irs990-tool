@@ -1538,8 +1538,10 @@ def _trusted_grant_identity_sql(
     """SQL predicate for identities safe enough to drive scored network signals."""
     prefix = f"{alias}." if alias else ""
     if review_query.staging():
+        from risk_review_reader import scoreable_method_sql
+        eligible = scoreable_method_sql(prefix + (match_source_col or "final_match_source"))
         return (f"{prefix}{ein_col}<>'' AND {prefix}{ein_col}<>{prefix}grantor_ein "
-                f"AND {prefix}pending=0 AND "
+                f"AND {prefix}pending=0 AND {eligible} AND "
                 f"({prefix}{confidence_col} IS NULL OR {prefix}{confidence_col}>=0.85)")
     status_clause = (
         f"TRIM(COALESCE({prefix}match_status,'')) <> '' "

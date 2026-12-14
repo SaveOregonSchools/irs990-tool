@@ -45,7 +45,7 @@ def checked_config(path):
         and 1 <= cfg["workers"] <= 32,
         "Invalid AI switch or XML worker count",
     )
-    for field, floor in (("min_free_gib", 100), ("ai_min_total_amount", 0)):
+    for field, floor in (("min_free_gib", 50), ("ai_min_total_amount", 0)):
         value = cfg[field]
         require(
             isinstance(value, (float, int)) and math.isfinite(value) and value >= floor, f"Invalid {field}"

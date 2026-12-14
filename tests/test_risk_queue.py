@@ -208,7 +208,9 @@ def test_unidentified_or_pending_recipients_cannot_form_a_concentration():
         assert item["event_key"] == "concentration-843721223" and "$500,000" in item["evidence"]
         db.execute('''CREATE TEMP VIEW grant_recipient_resolved_plus_ai_v1 AS
                       SELECT filing_id, '843721223' final_resolved_ein, '338739311' grantor_ein,
-                             1 pending, 1 final_confidence, cash_amount, noncash_amount
+                             rowid=1 pending, .935 final_confidence, cash_amount, noncash_amount,
+                             CASE WHEN rowid=1 THEN 'historical'
+                                  ELSE 'reported_ein_from_filing_unverified' END final_match_source
                         FROM main.grants_compat_v1''')
         with patch.object(d.review_query, "staging", return_value=True):
             item, = d._grant_indicators(db, [r])
@@ -221,7 +223,8 @@ def test_reviewed_registry_exception_is_distinct_from_unverified_zero_prefix():
         grant_table(db, r, [("000029215", 450_000), ("000000000", 50_000)])
         db.execute('''CREATE TEMP VIEW grant_recipient_resolved_plus_ai_v1 AS
                       SELECT filing_id, recipient_ein final_resolved_ein, '338739311' grantor_ein,
-                             0 pending, 1 final_confidence, cash_amount, noncash_amount
+                             0 pending, 1 final_confidence, 'historical' final_match_source,
+                             cash_amount, noncash_amount
                         FROM main.grants_compat_v1''')
         with patch.object(d.review_query, "staging", return_value=False):
             assert d._grant_detail_consistency(db, [r])[2024]["unidentified_amount"] == 500_000

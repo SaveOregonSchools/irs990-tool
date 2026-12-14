@@ -77,6 +77,19 @@ def test_monthly_review_pair_preserves_payments_without_spurious_name_nodes(tmp_
         check_review_pair(dict(paths,base_graph=target), payment, graph)
 
 
+@pytest.mark.parametrize("method", ["reported_ein_from_filing_unverified", "rule:reported_ein_from_filing_unverified", "unknown", ""])
+def test_unverified_ein_visible_but_excluded_from_scored_totals(tmp_path, method):
+    main, parent, grants, target = sample(tmp_path)
+    with closing(sqlite3.connect(grants)) as db, db:
+        db.execute("UPDATE payment SET confidence=.935,method=? WHERE id=2", (method,))
+    result = build_review_network(main, parent, grants, target, min_free_gib=0.01)
+    assert result["scored"] == result["scored_without_numeric_confidence"] == 1
+    assert (result["linked"], result["linked_dollars"]) == (4, 1300)
+    with closing(reader.connect_readonly(target, environ={"IRS_GRANT_REVIEW_DB_PATH": str(grants)})) as db:
+        assert tuple(db.execute("""SELECT target_ein,amount,is_scored FROM review_payment_edges
+            WHERE provenance_row_id='2'""").fetchone()) == ("120000004", 200, 0)
+
+
 def test_replaces_grant_layer_and_refreshes_shared_degrees(tmp_path):
     main,parent,grants,target = sample(tmp_path)
     before = [stamp(p) for p in (main,parent,grants)]
