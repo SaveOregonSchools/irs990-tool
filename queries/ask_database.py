@@ -147,6 +147,14 @@ APPROVED_COLUMNS = {
         "primary_activities_txt", "transaction_type_txt", "involved_amt",
         "exempt_code_section_txt", "public_charity_status_txt", "city_nm",
         "state_abbreviation_cd", "legal_domicile_state_cd", "country_cd",
+        "address_line1_txt", "address_line2_txt", "zipcd", "province_or_state_nm",
+        "foreign_postal_cd", "legal_domicile_foreign_country_cd",
+        "direct_controlling_entity_name_line1_txt", "direct_controlling_entity_name_line2_txt",
+        "direct_controlling_nacd", "total_income_amt", "end_of_year_assets_amt",
+        "share_of_total_income_amt", "share_of_eoyassets_amt", "ubicode_vamt",
+        "general_or_managing_partner_ind", "disproportionate_allocations_ind",
+        "predominant_income_type_txt", "all_partners_c3s_ind", "entity_type_txt",
+        "method_of_amount_determination_txt",
     },
 }
 
@@ -782,7 +790,8 @@ def _validate_sql(sql: str) -> Tuple[bool, str]:
 
 def _run_sql_preview(sql: str, limit=None) -> Tuple[List[str], List[Tuple]]:
     names = any(table == "filer_names" for table, _ in _extract_table_refs(sql))
-    with closing(connect_ro(with_filer_names=True) if names else connect_ro()) as conn:
+    schedule = "sched_r_related_orgs_expanded" in sql.lower()
+    with closing(connect_ro(with_filer_names=names, with_schedule_r=schedule)) as conn:
         try:
             cur = conn.execute(sql)
             headers = [d[0] for d in cur.description] if cur.description else []

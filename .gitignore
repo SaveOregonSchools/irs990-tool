@@ -14,6 +14,7 @@ venv/
 db/*.db
 db/*.db-shm
 db/*.db-wal
+*.schedule-r.db*
 *.db-journal
 *.grant-update-lock
 *.grant-update-lock-journal

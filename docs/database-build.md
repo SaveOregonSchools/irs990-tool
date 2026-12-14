@@ -92,6 +92,57 @@ replace an existing file unless `--overwrite` is supplied.
 
 Append mode still rebuilds `canonical_by_ein_year`, views, and indexes after loading. A newly added filing may become the canonical filing for an EIN/tax year.
 
+### Schedule R history
+
+The loader reads the six repeating groups in Parts I through VI of
+`IRS990ScheduleR`. It reads names and addresses within their own XML elements.
+The same XML name element, `DisregardedEntityName`, occurs in both Part I and
+Part II. The enclosing group determines the relationship. A controller's name
+never fills a missing organization name. Empty form lines are skipped, while
+partial lines, repeated entries, negative amounts, zero amounts and false
+indicators are retained.
+
+The console searches canonical filings by filer EIN or state and uses the same
+columns for preview and CSV. Part VI is optional. The final column identifies
+the original filing. The expanded SQL view retains `table_source` for existing
+consumers. Keep these distinctions when interpreting the results.
+
+- Part I income and year-end assets are already in the filer's totals.
+- Parts III, IV and VI show the filer's share of income and assets. Ownership
+  uses the numeric value filed in XML. A managing partner flag is separate
+  from the controlled organization flag.
+- Part V shows transactions. Their amounts do not measure the entities' assets.
+- An empty EIN means it was unavailable on that line. No EIN is inferred from
+  a controller, a similar name, or the filing organization.
+
+For an existing immutable release, set `IRS_DB_PATH` and `IRS_XML_ROOT` and run
+the following from the project root with the main database checkpointed.
+
+```powershell
+python backfill_schedule_r.py --workers 6
+```
+
+This reads every full Form 990, including superseded filings, and builds
+`<main database filename>.schedule-r.db` beside the main file. The builder
+checks filing identity, the six per-filing row counts against the original,
+source totals and SQLite integrity before publication. It refuses to overwrite
+an existing history file. Use `--output` to stage a separate candidate outside
+version control. The history contains filing IDs and XML hashes for provenance.
+
+The Schedule R search, Ask Database and the dashboard's on-demand analysis
+open the matching history read-only. A mismatched history stops those reads.
+Keep the file alongside its original release. The monthly updater carries it
+forward when staging an append, checks the prior returns, and records the new
+history digest. A manual replacement, in-place append or move to a different
+machine requires rebuilding history for that main file. A clean full XML
+rebuild already contains the corrected fields and needs no history file.
+
+Direct queries of the old main tables and a previously built risk network
+still reflect the prior import. To bring historical edges into the global
+network, rebuild from a corrected main and certify its paired grant and graph
+files. Grant matching reads separate Schedule A and R declarations from the
+original XML. Part I entities are excluded from that matching evidence.
+
 ### Risk-network source identity
 
 Every newly built main database contains an `app_dataset_identity` singleton

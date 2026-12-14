@@ -66,7 +66,7 @@ def grant_review_cache_key():
     return f"{stamp(DB_PATH)}|{stamp(GRANT_REVIEW_DB_PATH)}|"
 
 
-def connect_ro(*, with_filer_names=False, disk_temp=False):
+def connect_ro(*, with_filer_names=False, disk_temp=False, with_schedule_r=False):
     if not DB_PATH.exists():
         raise FileNotFoundError(
             f"IRS 990 database not found at: {DB_PATH}\n\n"
@@ -90,6 +90,9 @@ def connect_ro(*, with_filer_names=False, disk_temp=False):
         pass
 
     try:
+        if with_schedule_r:
+            from schedule_r import attach_history
+            attach_history(conn, DB_PATH)
         if with_filer_names:
             # Install connection-local projections before the review overlay
             # enables query_only. Never relax it to add a view afterwards.
@@ -98,7 +101,7 @@ def connect_ro(*, with_filer_names=False, disk_temp=False):
         if GRANT_REVIEW_DB_PATH is not None:
             from grant_app_review import attach_review
             attach_review(conn, DB_PATH, GRANT_REVIEW_DB_PATH)
-        if with_filer_names:
+        if with_filer_names or with_schedule_r:
             conn.execute("PRAGMA query_only = ON")
     except BaseException:
         conn.close()

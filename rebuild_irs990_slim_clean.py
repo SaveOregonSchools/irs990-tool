@@ -34,6 +34,7 @@ import xml.etree.ElementTree as ET
 from common import DB_PATH, configured_xml_root
 import grant_filer_names
 import grant_filed_payees
+import schedule_r
 from risk_source_identity import (
     RiskSourceIdentity,
     ensure_risk_source_identity,
@@ -838,115 +839,7 @@ CREATE TABLE IF NOT EXISTS irs990_schedule_l_loans_btwn_org_interested_prsn_grp 
   loan_purpose_txt TEXT
 );
 """,
-"""
-CREATE TABLE IF NOT EXISTS irs990_schedule_r_id_related_tax_exempt_org_grp (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  filing_id TEXT NOT NULL,
-  ein TEXT,
-  business_name_line1_txt TEXT,
-  business_name_line2_txt TEXT,
-  disregarded_entity_name_business_name_line1_txt TEXT,
-  disregarded_entity_name_business_name_line2_txt TEXT,
-  exempt_code_section_txt TEXT,
-  public_charity_status_txt TEXT,
-  controlled_organization_ind TEXT,
-  direct_controlling_nacd TEXT,
-  primary_activities_txt TEXT,
-  address_line1_txt TEXT,
-  address_line2_txt TEXT,
-  city_nm TEXT,
-  state_abbreviation_cd TEXT,
-  legal_domicile_state_cd TEXT,
-  country_cd TEXT,
-  foreign_postal_cd TEXT
-);
-""",
-"""
-CREATE TABLE IF NOT EXISTS irs990_schedule_r_id_related_org_txbl_corp_tr_grp (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  filing_id TEXT NOT NULL,
-  ein TEXT,
-  related_organization_name_business_name_line1_txt TEXT,
-  related_organization_name_business_name_line2_txt TEXT,
-  business_name_line1_txt TEXT,
-  business_name_line2_txt TEXT,
-  controlled_organization_ind TEXT,
-  direct_controlling_nacd TEXT,
-  primary_activities_txt TEXT,
-  address_line1_txt TEXT,
-  address_line2_txt TEXT,
-  city_nm TEXT,
-  state_abbreviation_cd TEXT,
-  legal_domicile_state_cd TEXT,
-  foreign_postal_cd TEXT,
-  ownership_pct NUMERIC,
-  share_of_total_income_amt NUMERIC,
-  share_of_eoyassets_amt NUMERIC
-);
-""",
-"""
-CREATE TABLE IF NOT EXISTS irs990_schedule_r_id_related_org_txbl_partnership_grp (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  filing_id TEXT NOT NULL,
-  ein TEXT,
-  related_organization_name_business_name_line1_txt TEXT,
-  related_organization_name_business_name_line2_txt TEXT,
-  business_name_line1_txt TEXT,
-  business_name_line2_txt TEXT,
-  controlled_organization_ind TEXT,
-  direct_controlling_nacd TEXT,
-  primary_activities_txt TEXT,
-  address_line1_txt TEXT,
-  address_line2_txt TEXT,
-  city_nm TEXT,
-  state_abbreviation_cd TEXT,
-  legal_domicile_state_cd TEXT,
-  foreign_postal_cd TEXT,
-  ownership_pct NUMERIC,
-  share_of_total_income_amt NUMERIC,
-  share_of_eoyassets_amt NUMERIC,
-  ubicode_vamt NUMERIC
-);
-""",
-"""
-CREATE TABLE IF NOT EXISTS irs990_schedule_r_id_disregarded_entities_grp (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  filing_id TEXT NOT NULL,
-  disregarded_entity_name_business_name_line1_txt TEXT,
-  disregarded_entity_name_business_name_line2_txt TEXT,
-  primary_activities_txt TEXT
-);
-""",
-"""
-CREATE TABLE IF NOT EXISTS irs990_schedule_r_transactions_related_org_grp (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  filing_id TEXT NOT NULL,
-  business_name_line1_txt TEXT,
-  business_name_line2_txt TEXT,
-  involved_amt NUMERIC,
-  transaction_type_txt TEXT,
-  method_of_amount_determination_txt TEXT
-);
-""",
-"""
-CREATE TABLE IF NOT EXISTS irs990_schedule_r_unrelated_org_txbl_partnership_grp (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  filing_id TEXT NOT NULL,
-  ein TEXT,
-  business_name_line1_txt TEXT,
-  general_or_managing_partner_ind TEXT,
-  primary_activities_txt TEXT,
-  address_line1_txt TEXT,
-  address_line2_txt TEXT,
-  city_nm TEXT,
-  state_abbreviation_cd TEXT,
-  legal_domicile_state_cd TEXT,
-  ownership_pct NUMERIC,
-  share_of_total_income_amt NUMERIC,
-  share_of_eoyassets_amt NUMERIC,
-  ubicode_vamt NUMERIC
-);
-""",
+    *(schedule_r.create_table(g) for g in schedule_r.GROUPS),
 ]
 
 
@@ -968,12 +861,7 @@ MULTIROW_CHILD_TABLES: Tuple[str, ...] = (
     'irs990_schedule_l_disqualified_person_ex_bnft_tr_grp',
     'irs990_schedule_l_grnt_asst_bnft_interested_prsn_grp',
     'irs990_schedule_l_loans_btwn_org_interested_prsn_grp',
-    'irs990_schedule_r_id_related_tax_exempt_org_grp',
-    'irs990_schedule_r_id_related_org_txbl_corp_tr_grp',
-    'irs990_schedule_r_id_related_org_txbl_partnership_grp',
-    'irs990_schedule_r_id_disregarded_entities_grp',
-    'irs990_schedule_r_transactions_related_org_grp',
-    'irs990_schedule_r_unrelated_org_txbl_partnership_grp',
+    *schedule_r.BY_TABLE,
 )
 
 
@@ -1022,143 +910,7 @@ SELECT
   END AS is_us_address
 FROM irs990_contractor_compensation_grp c;
 """,
-"""
-CREATE VIEW sched_r_related_orgs_expanded AS
-SELECT
-  'Related Tax-Exempt Org' AS relationship_category,
-  r.filing_id,
-  r.ein AS related_ein,
-  COALESCE(r.business_name_line1_txt, r.disregarded_entity_name_business_name_line1_txt) AS related_name_line1,
-  COALESCE(r.business_name_line2_txt, r.disregarded_entity_name_business_name_line2_txt) AS related_name_line2,
-  r.exempt_code_section_txt,
-  r.public_charity_status_txt,
-  r.controlled_organization_ind,
-  r.direct_controlling_nacd,
-  r.primary_activities_txt,
-  r.address_line1_txt,
-  r.address_line2_txt,
-  r.city_nm,
-  r.state_abbreviation_cd,
-  r.legal_domicile_state_cd,
-  r.country_cd,
-  r.foreign_postal_cd,
-  CAST(NULL AS NUMERIC) AS ownership_pct,
-  CAST(NULL AS NUMERIC) AS share_of_total_income_amt,
-  CAST(NULL AS NUMERIC) AS share_of_eoyassets_amt,
-  CAST(NULL AS NUMERIC) AS ubicode_vamt,
-  CAST(NULL AS NUMERIC) AS involved_amt,
-  CAST(NULL AS TEXT) AS transaction_type_txt,
-  CAST(NULL AS TEXT) AS method_of_amount_determination_txt,
-  'irs990_schedule_r_id_related_tax_exempt_org_grp' AS table_source
-FROM irs990_schedule_r_id_related_tax_exempt_org_grp r
-UNION ALL
-SELECT
-  'Related Taxable Corporation/Trust',
-  r.filing_id,
-  r.ein,
-  COALESCE(r.related_organization_name_business_name_line1_txt, r.business_name_line1_txt),
-  COALESCE(r.related_organization_name_business_name_line2_txt, r.business_name_line2_txt),
-  CAST(NULL AS TEXT),
-  CAST(NULL AS TEXT),
-  r.controlled_organization_ind,
-  r.direct_controlling_nacd,
-  r.primary_activities_txt,
-  r.address_line1_txt,
-  r.address_line2_txt,
-  r.city_nm,
-  r.state_abbreviation_cd,
-  r.legal_domicile_state_cd,
-  CAST(NULL AS TEXT),
-  r.foreign_postal_cd,
-  r.ownership_pct,
-  r.share_of_total_income_amt,
-  r.share_of_eoyassets_amt,
-  CAST(NULL AS NUMERIC),
-  CAST(NULL AS NUMERIC),
-  CAST(NULL AS TEXT),
-  CAST(NULL AS TEXT),
-  'irs990_schedule_r_id_related_org_txbl_corp_tr_grp'
-FROM irs990_schedule_r_id_related_org_txbl_corp_tr_grp r
-UNION ALL
-SELECT
-  'Related Taxable Partnership',
-  r.filing_id,
-  r.ein,
-  COALESCE(r.related_organization_name_business_name_line1_txt, r.business_name_line1_txt),
-  COALESCE(r.related_organization_name_business_name_line2_txt, r.business_name_line2_txt),
-  CAST(NULL AS TEXT),
-  CAST(NULL AS TEXT),
-  r.controlled_organization_ind,
-  r.direct_controlling_nacd,
-  r.primary_activities_txt,
-  r.address_line1_txt,
-  r.address_line2_txt,
-  r.city_nm,
-  r.state_abbreviation_cd,
-  r.legal_domicile_state_cd,
-  CAST(NULL AS TEXT),
-  r.foreign_postal_cd,
-  r.ownership_pct,
-  r.share_of_total_income_amt,
-  r.share_of_eoyassets_amt,
-  r.ubicode_vamt,
-  CAST(NULL AS NUMERIC),
-  CAST(NULL AS TEXT),
-  CAST(NULL AS TEXT),
-  'irs990_schedule_r_id_related_org_txbl_partnership_grp'
-FROM irs990_schedule_r_id_related_org_txbl_partnership_grp r
-UNION ALL
-SELECT
-  'Disregarded Entity',
-  r.filing_id,
-  CAST(NULL AS TEXT),
-  r.disregarded_entity_name_business_name_line1_txt,
-  r.disregarded_entity_name_business_name_line2_txt,
-  CAST(NULL AS TEXT), CAST(NULL AS TEXT), CAST(NULL AS TEXT), CAST(NULL AS TEXT),
-  r.primary_activities_txt,
-  CAST(NULL AS TEXT), CAST(NULL AS TEXT), CAST(NULL AS TEXT), CAST(NULL AS TEXT),
-  CAST(NULL AS TEXT), CAST(NULL AS TEXT), CAST(NULL AS TEXT),
-  CAST(NULL AS NUMERIC), CAST(NULL AS NUMERIC), CAST(NULL AS NUMERIC), CAST(NULL AS NUMERIC), CAST(NULL AS NUMERIC),
-  CAST(NULL AS TEXT), CAST(NULL AS TEXT),
-  'irs990_schedule_r_id_disregarded_entities_grp'
-FROM irs990_schedule_r_id_disregarded_entities_grp r
-UNION ALL
-SELECT
-  'Transactions with Related Org',
-  r.filing_id,
-  CAST(NULL AS TEXT),
-  r.business_name_line1_txt,
-  r.business_name_line2_txt,
-  CAST(NULL AS TEXT), CAST(NULL AS TEXT), CAST(NULL AS TEXT), CAST(NULL AS TEXT), CAST(NULL AS TEXT),
-  CAST(NULL AS TEXT), CAST(NULL AS TEXT), CAST(NULL AS TEXT), CAST(NULL AS TEXT), CAST(NULL AS TEXT), CAST(NULL AS TEXT), CAST(NULL AS TEXT),
-  CAST(NULL AS NUMERIC), CAST(NULL AS NUMERIC), CAST(NULL AS NUMERIC), CAST(NULL AS NUMERIC),
-  r.involved_amt, r.transaction_type_txt, r.method_of_amount_determination_txt,
-  'irs990_schedule_r_transactions_related_org_grp'
-FROM irs990_schedule_r_transactions_related_org_grp r
-UNION ALL
-SELECT
-  'Unrelated Taxable Partnership',
-  r.filing_id,
-  r.ein,
-  r.business_name_line1_txt,
-  CAST(NULL AS TEXT), CAST(NULL AS TEXT), CAST(NULL AS TEXT),
-  r.general_or_managing_partner_ind,
-  CAST(NULL AS TEXT),
-  r.primary_activities_txt,
-  r.address_line1_txt,
-  r.address_line2_txt,
-  r.city_nm,
-  r.state_abbreviation_cd,
-  r.legal_domicile_state_cd,
-  CAST(NULL AS TEXT), CAST(NULL AS TEXT),
-  r.ownership_pct,
-  r.share_of_total_income_amt,
-  r.share_of_eoyassets_amt,
-  r.ubicode_vamt,
-  CAST(NULL AS NUMERIC), CAST(NULL AS TEXT), CAST(NULL AS TEXT),
-  'irs990_schedule_r_unrelated_org_txbl_partnership_grp'
-FROM irs990_schedule_r_unrelated_org_txbl_partnership_grp r;
-""",
+    schedule_r.VIEW_SQL,
 ]
 
 
@@ -1298,12 +1050,6 @@ GROUP_TAGS = {
     'sched_l_ebt': ['DisqualifiedPersonExBnftTrGrp'],
     'sched_l_grant': ['GrntAsstBnftInterestedPrsnGrp'],
     'sched_l_loan': ['LoansBtwnOrgInterestedPrsnGrp'],
-    'r_texempt': ['IdRelatedTaxExemptOrgGrp'],
-    'r_corptr': ['IdRelatedOrgTxblCorpTrGrp'],
-    'r_part': ['IdRelatedOrgTxblPartnershipGrp'],
-    'r_disreg': ['IdDisregardedEntitiesGrp'],
-    'r_trans': ['TransactionsRelatedOrgGrp'],
-    'r_unrel': ['UnrelatedOrgTxblPartnershipGrp'],
 }
 
 
@@ -1791,12 +1537,6 @@ def extract_file(file_path: str) -> Dict[str, Any]:
     schedl_ebt = groups('sched_l_ebt', ['person_nm', 'rln_disqualified_person_org_txt', 'transaction_corrected_ind', 'transaction_desc'])
     schedl_grant = groups('sched_l_grant', ['person_nm', 'relationship_with_org_txt', 'cash_grant_amt', 'type_of_assistance_txt', 'assistance_purpose_txt'])
     schedl_loan = groups('sched_l_loan', ['person_nm', 'relationship_with_org_txt', 'original_principal_amt', 'balance_due_amt', 'loan_purpose_txt'])
-    r_texempt = groups('r_texempt', ['ein', 'business_name_line1_txt', 'business_name_line2_txt', 'disregarded_entity_name_business_name_line1_txt', 'disregarded_entity_name_business_name_line2_txt', 'exempt_code_section_txt', 'public_charity_status_txt', 'controlled_organization_ind', 'direct_controlling_nacd', 'primary_activities_txt', 'address_line1_txt', 'address_line2_txt', 'city_nm', 'state_abbreviation_cd', 'legal_domicile_state_cd', 'country_cd', 'foreign_postal_cd'])
-    r_corptr = groups('r_corptr', ['ein', 'related_organization_name_business_name_line1_txt', 'related_organization_name_business_name_line2_txt', 'business_name_line1_txt', 'business_name_line2_txt', 'controlled_organization_ind', 'direct_controlling_nacd', 'primary_activities_txt', 'address_line1_txt', 'address_line2_txt', 'city_nm', 'state_abbreviation_cd', 'legal_domicile_state_cd', 'foreign_postal_cd', 'ownership_pct', 'share_of_total_income_amt', 'share_of_eoyassets_amt'])
-    r_part = groups('r_part', ['ein', 'related_organization_name_business_name_line1_txt', 'related_organization_name_business_name_line2_txt', 'business_name_line1_txt', 'business_name_line2_txt', 'controlled_organization_ind', 'direct_controlling_nacd', 'primary_activities_txt', 'address_line1_txt', 'address_line2_txt', 'city_nm', 'state_abbreviation_cd', 'legal_domicile_state_cd', 'foreign_postal_cd', 'ownership_pct', 'share_of_total_income_amt', 'share_of_eoyassets_amt', 'ubicode_vamt'])
-    r_disreg = groups('r_disreg', ['disregarded_entity_name_business_name_line1_txt', 'disregarded_entity_name_business_name_line2_txt', 'primary_activities_txt'])
-    r_trans = groups('r_trans', ['business_name_line1_txt', 'business_name_line2_txt', 'involved_amt', 'transaction_type_txt', 'method_of_amount_determination_txt'])
-    r_unrel = groups('r_unrel', ['ein', 'business_name_line1_txt', 'general_or_managing_partner_ind', 'primary_activities_txt', 'address_line1_txt', 'address_line2_txt', 'city_nm', 'state_abbreviation_cd', 'legal_domicile_state_cd', 'ownership_pct', 'share_of_total_income_amt', 'share_of_eoyassets_amt', 'ubicode_vamt'])
 
     return {
         'header': hdr,
@@ -1825,12 +1565,7 @@ def extract_file(file_path: str) -> Dict[str, Any]:
         'irs990_schedule_l_disqualified_person_ex_bnft_tr_grp': schedl_ebt,
         'irs990_schedule_l_grnt_asst_bnft_interested_prsn_grp': schedl_grant,
         'irs990_schedule_l_loans_btwn_org_interested_prsn_grp': schedl_loan,
-        'irs990_schedule_r_id_related_tax_exempt_org_grp': r_texempt,
-        'irs990_schedule_r_id_related_org_txbl_corp_tr_grp': r_corptr,
-        'irs990_schedule_r_id_related_org_txbl_partnership_grp': r_part,
-        'irs990_schedule_r_id_disregarded_entities_grp': r_disreg,
-        'irs990_schedule_r_transactions_related_org_grp': r_trans,
-        'irs990_schedule_r_unrelated_org_txbl_partnership_grp': r_unrel,
+        **schedule_r.extract(root, filing_id),
     }
 
 
@@ -1860,6 +1595,7 @@ def build_schema(conn: sqlite3.Connection) -> None:
 
 
 SCHEMA_MIGRATIONS = {
+    **{g.table: [(c, schedule_r.column_type(c)) for c in g.columns] for g in schedule_r.GROUPS},
     'grants': [*grant_filed_payees.SCHEMA, ('foreign_address_line2_txt', 'TEXT'),
                ('recipient_foundation_status', 'TEXT')],
     'irs990_pf_root': [
@@ -2561,12 +2297,7 @@ def load_data(
             ('irs990_schedule_l_disqualified_person_ex_bnft_tr_grp', ['filing_id','person_nm','rln_disqualified_person_org_txt','transaction_corrected_ind','transaction_desc']),
             ('irs990_schedule_l_grnt_asst_bnft_interested_prsn_grp', ['filing_id','person_nm','relationship_with_org_txt','cash_grant_amt','type_of_assistance_txt','assistance_purpose_txt']),
             ('irs990_schedule_l_loans_btwn_org_interested_prsn_grp', ['filing_id','person_nm','relationship_with_org_txt','original_principal_amt','balance_due_amt','loan_purpose_txt']),
-            ('irs990_schedule_r_id_related_tax_exempt_org_grp', ['filing_id','ein','business_name_line1_txt','business_name_line2_txt','disregarded_entity_name_business_name_line1_txt','disregarded_entity_name_business_name_line2_txt','exempt_code_section_txt','public_charity_status_txt','controlled_organization_ind','direct_controlling_nacd','primary_activities_txt','address_line1_txt','address_line2_txt','city_nm','state_abbreviation_cd','legal_domicile_state_cd','country_cd','foreign_postal_cd']),
-            ('irs990_schedule_r_id_related_org_txbl_corp_tr_grp', ['filing_id','ein','related_organization_name_business_name_line1_txt','related_organization_name_business_name_line2_txt','business_name_line1_txt','business_name_line2_txt','controlled_organization_ind','direct_controlling_nacd','primary_activities_txt','address_line1_txt','address_line2_txt','city_nm','state_abbreviation_cd','legal_domicile_state_cd','foreign_postal_cd','ownership_pct','share_of_total_income_amt','share_of_eoyassets_amt']),
-            ('irs990_schedule_r_id_related_org_txbl_partnership_grp', ['filing_id','ein','related_organization_name_business_name_line1_txt','related_organization_name_business_name_line2_txt','business_name_line1_txt','business_name_line2_txt','controlled_organization_ind','direct_controlling_nacd','primary_activities_txt','address_line1_txt','address_line2_txt','city_nm','state_abbreviation_cd','legal_domicile_state_cd','foreign_postal_cd','ownership_pct','share_of_total_income_amt','share_of_eoyassets_amt','ubicode_vamt']),
-            ('irs990_schedule_r_id_disregarded_entities_grp', ['filing_id','disregarded_entity_name_business_name_line1_txt','disregarded_entity_name_business_name_line2_txt','primary_activities_txt']),
-            ('irs990_schedule_r_transactions_related_org_grp', ['filing_id','business_name_line1_txt','business_name_line2_txt','involved_amt','transaction_type_txt','method_of_amount_determination_txt']),
-            ('irs990_schedule_r_unrelated_org_txbl_partnership_grp', ['filing_id','ein','business_name_line1_txt','general_or_managing_partner_ind','primary_activities_txt','address_line1_txt','address_line2_txt','city_nm','state_abbreviation_cd','legal_domicile_state_cd','ownership_pct','share_of_total_income_amt','share_of_eoyassets_amt','ubicode_vamt']),
+            *((g.table, ('filing_id', *g.columns)) for g in schedule_r.GROUPS),
         ]:
             for r in row[t]:
                 placeholders = ','.join('?' for _ in cols)
