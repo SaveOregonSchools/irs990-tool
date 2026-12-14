@@ -1920,7 +1920,7 @@ def select_manifest_xml_files(
     if expected_count is not None and int(expected_count) < 1:
         raise ManifestSelectionError('--expected-selection-count must be a positive integer')
 
-    uri = f"file:{manifest_path.as_posix()}?mode=ro"
+    uri = manifest_path.as_uri() + "?mode=ro"
     conn = sqlite3.connect(uri, uri=True)
     conn.row_factory = sqlite3.Row
     conn.execute('PRAGMA query_only=ON')

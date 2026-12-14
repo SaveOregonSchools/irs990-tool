@@ -404,7 +404,7 @@ def import_loaded_filings(conn: sqlite3.Connection, main_db: Optional[Path], imp
     if not main_db.exists():
         raise FileNotFoundError(f"main database not found: {main_db}")
 
-    prod = sqlite3.connect(f"file:{main_db.as_posix()}?mode=ro", uri=True)
+    prod = sqlite3.connect(main_db.as_uri() + "?mode=ro", uri=True)
     try:
         prod.row_factory = sqlite3.Row
         table = prod.execute(

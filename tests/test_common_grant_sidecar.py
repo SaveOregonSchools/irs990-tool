@@ -24,7 +24,7 @@ class GrantWorkSidecarTests(unittest.TestCase):
             common.DB_PATH = main_path.resolve()
             common.GRANT_WORK_DB_PATH = sidecar_path.resolve()
             conn = sqlite3.connect(
-                f"file:{main_path.as_posix()}?mode=ro&immutable=1", uri=True
+                main_path.as_uri() + "?mode=ro&immutable=1", uri=True
             )
             try:
                 self.assertTrue(common.attach_grant_work_ro(conn))

@@ -1790,7 +1790,7 @@ def connect_fac_readonly(path: Path | str = DEFAULT_FAC_DB_PATH) -> sqlite3.Conn
     if not db_path.exists():
         raise FileNotFoundError(f"FAC sidecar not found: {db_path}")
     conn = sqlite3.connect(
-        f"file:{db_path.as_posix()}?mode=ro&immutable=1",
+        db_path.as_uri() + "?mode=ro&immutable=1",
         uri=True,
         check_same_thread=False,
     )
