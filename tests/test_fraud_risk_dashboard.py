@@ -261,6 +261,10 @@ def build_fixture_db(path=":memory:"):
 
 class FraudRiskDashboardTests(unittest.TestCase):
     def setUp(self):
+        # This fixture supplies its own grant tables, even on a host configured for staging.
+        staging = patch.object(mod.review_query, "staging", return_value=False)
+        staging.start()
+        self.addCleanup(staging.stop)
         self.temp_dir = tempfile.TemporaryDirectory()
         self.db_path = str(Path(self.temp_dir.name) / "fixture.db")
         self.conn = build_fixture_db(self.db_path)
@@ -675,17 +679,17 @@ class FraudRiskDashboardTests(unittest.TestCase):
                 "tax_year": 2024,
                 "period_start": "2024-01-01",
                 "period_end": "2024-12-31",
-                "total_revenue": 250,
-                "total_expenses": 250,
-                "grants_paid": 250,
+                "total_revenue": 25000,
+                "total_expenses": 25000,
+                "grants_paid": 25000,
             },
             {
                 "tax_year": 2023,
                 "period_start": "2023-01-01",
                 "period_end": "2023-12-31",
-                "total_revenue": 1000,
-                "total_expenses": 1000,
-                "grants_paid": 1000,
+                "total_revenue": 100000,
+                "total_expenses": 100000,
+                "grants_paid": 100000,
             },
         ]
         titles = {item["title"] for item in mod._financial_indicators(full_years)}
@@ -1352,13 +1356,9 @@ class FraudRiskDashboardTests(unittest.TestCase):
         self.assertEqual(return_path["first_hop_total_amount"], 200_000.0)
         self.assertEqual(return_path["amount"], 110_000.0)
         self.assertEqual(return_path["rows"], 1)
-        circular = next(
-            item
-            for item in indicators
-            if item["title"] == "Chronologically plausible two-step grant return"
-        )
-        self.assertIn("paid Risky Foundation $120,000 in 2024", circular["evidence"])
-        self.assertIn("reported $110,000 back to the filer in 2025", circular["evidence"])
+        self.assertEqual([i["title"] for i in indicators if i.get("network_ein") == "222222222"
+                          and "grant" in i["title"].lower()], ["Reciprocal grant relationship"])
+        self.assertEqual(reciprocal["tax_year"], 2025)
 
     def test_reviewed_enhanced_grant_layer_drives_dashboard_network(self):
         self.conn.executescript(

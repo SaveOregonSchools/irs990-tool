@@ -18,7 +18,10 @@ from xml.parsers import expat
 
 import grant_filer_names
 import grant_filed_payees
+import grant_filing_disclosures
 import rebuild_irs990_slim_clean
+import risk_filing_evidence
+import schedule_r
 
 from check_irs_filing_index import now, request_index
 from inspect_irs_filing_batches import (
@@ -146,7 +149,9 @@ def write_member(archive, item, path, scratch):
 
 
 def extractor_version():
-    sources = (rebuild_irs990_slim_clean, grant_filer_names, grant_filed_payees)
+    # Preflight calls extract_file(), including each delegated XML parser.
+    sources = (rebuild_irs990_slim_clean, grant_filer_names, grant_filed_payees,
+               grant_filing_disclosures, risk_filing_evidence, schedule_r)
     versions = [file_digest(Path(module.__file__)) for module in sources]
     versions.extend((inspect.getsource(preflight), str(sys.version_info[:3]), expat.EXPAT_VERSION))
     return hashlib.sha256(json.dumps(versions).encode()).hexdigest()

@@ -1,0 +1,430 @@
+"""Build investigator leads from observations. No network, model or persistent case writes."""
+
+from collections import defaultdict
+from hashlib import sha256
+from html import escape
+import json
+import re
+
+from queries import _risk_filing_rules
+
+
+VERSION = "2.0"
+TRACKS = ("Investigate", "Research", "Data quality", "Resolved")
+ROUTES = {"Data Quality": "Data quality", "Disclosure Context": "Research",
+          "External Lead": "Research", "External Coverage": "Research"}
+WEIGHTS = {"High": 20, "Medium": 9, "Low": 3}
+HEADERS = ["ein", "org_name", "lead_id", "track", "priority", "confidence", "category",
+           "title", "tax_years", "evidence", "why", "alternative", "next_step", "resolution",
+           "points", "filing_ids", "sources", "related_ein", "rule_version", "evidence_version"]
+
+
+def track(item):
+    lane = item.get("track")
+    if lane in TRACKS:
+        return lane
+    return ROUTES.get(item.get("category"), "Investigate")
+
+
+def _identity(item):
+    # Network events belong to counterparties, audit events to individual reports.
+    return (track(item), item.get("category"), item.get("event_key") or item.get("title"),
+            item.get("network_ein") or item.get("entity_ein") or "", item.get("report_id") or "")
+
+
+def _years(item):
+    numbers = item.get("evidence_years") or item.get("network_years") or [item.get("tax_year")]
+    return {int(n) for n in numbers if str(n).isdigit() and 1900 <= int(n) <= 2200}
+
+
+def _rank(item):
+    return (TRACKS.index(track(item)), -bool(item.get("priority_override")),
+            -WEIGHTS.get(item.get("severity"), 0), -max(_years(item), default=0),
+            item.get("category") or "", item.get("title") or "")
+
+
+def _groups(items):
+    groups = defaultdict(list)
+    for item in sorted(items, key=_rank):
+        groups[_identity(item)].append(item)
+    return groups
+
+
+def score(items):
+    """Allocate the bounded score to distinct events in display order."""
+    points = {}
+    categories = defaultdict(int)
+    total = 0
+    for key, group in _groups(items).items():
+        lane, category = key[:2]
+        if lane != "Investigate" or category in ROUTES:
+            continue
+        weight = max(WEIGHTS.get(i.get("severity"), 0) for i in group)
+        periods = {year for i in group for year in _years(i)}
+        recurring = max(0, len(periods) - 1) if len(group) > 1 else 0
+        value = weight + min(8, recurring * (2 if weight == WEIGHTS["High"] else 1))
+        value = min(value, 30 - categories[category], 100 - total)
+        points[key] = value
+        total += value
+        categories[category] += value
+    return total, points
+
+
+def source_url(ein, fid):
+    match = re.fullmatch(r"(\d{18})_public", str(fid))
+    if match and re.fullmatch(r"\d{9}", str(ein)):
+        return f"https://projects.propublica.org/nonprofits/organizations/{ein}/{match[1]}/full"
+    return ""
+
+
+def _digest(value):
+    return sha256(json.dumps(value, ensure_ascii=True, sort_keys=True).encode()).hexdigest()[:20]
+
+
+def prepare(items, years):
+    """Group recurrence while retaining dated evidence and original filing references."""
+    total, allocations = score(items)
+    by_year = {str(y.get("tax_year")): y.get("filing_id") for y in years}
+    ein = years[0].get("ein") if years else ""
+    leads = []
+    for key, group in _groups(items).items():
+        lead = dict(group[0])
+        lane = key[0]
+        dates = set()
+        ids, history, links = [], [], []
+        for item in group:
+            dates.update(_years(item))
+            year = item.get("tax_year")
+            # Multi-year comparisons contain their own source dates.
+            evidence = (str(year or "") if len(_years(item)) == 1 else "", item.get("evidence", ""))
+            if evidence not in history:
+                history.append(evidence)
+            filings = item.get("filing_ids") or []
+            if not filings and not item.get("snapshot") and item.get("category") not in (
+                    "Federal Audit", "Federal Exclusions", "External Lead", "IRS Status", "Network"):
+                filings = [by_year.get(str(year))]
+            for fid in filings:
+                if fid and str(fid) not in ids:
+                    ids.append(str(fid))
+            for url in item.get("source_urls") or []:
+                if isinstance(url, str) and url.startswith("https://") and url not in links:
+                    links.append(url)
+        for fid in ids:
+            if fid in by_year.values() or lead.get("category") != "Network":
+                url = source_url(ein, fid)
+                if url and url not in links:
+                    links.append(url)
+        lead.update(
+            track=lane, lead_id=_digest([ein, *key]), points=allocations.get(key, 0),
+            years=sorted(dates, reverse=True), history=history, filing_ids=ids, sources=links,
+            evidence_version=_digest([VERSION, history, ids, links, lead.get("severity")]),
+        )
+        lead.setdefault("confidence", "Low" if lane == "Research" else "Medium")
+        lead.setdefault("alternative", _alternative(lead))
+        lead.setdefault("resolution", "Record the source, period and explanation that reconcile the reported figures or justify further review.")
+        leads.append(lead)
+    return total, leads
+
+
+def _alternative(lead):
+    category = lead.get("category")
+    if category in {"Financial", "Trend"}:
+        return "Check timing, reporting periods, one-time grants and reclassifications."
+    if category in {"Network", "Grants", "Contractors", "Interested Persons"}:
+        return "Check for distinct namesakes, fiscal sponsorship, disclosed affiliations and documented approvals."
+    if category == "Governance":
+        return "A later filing, corrective action or an explanatory Schedule O statement may change the assessment."
+    if category in {"Lobbying / Political", "External Lead"}:
+        return "Identity, reporting periods and the scope of the disclosure may differ."
+    if category == "Data Quality":
+        return "An incomplete source or a difference in reporting scope can explain this result."
+    return "Check filing scope, corrections and later records before reaching a conclusion."
+
+
+def _safe_cell(value):
+    if isinstance(value, str) and (value.startswith(("\t", "\r", "\n")) or value.lstrip().startswith(("=", "+", "-", "@"))):
+        return "'" + value
+    return value
+
+
+def export(report):
+    for lead in report.get("leads", []):
+        row = (
+            report["ein"], report["org_name"], lead["lead_id"], lead["track"], lead["severity"],
+            lead["confidence"], lead["category"], lead["title"], ", ".join(map(str, lead["years"])),
+            " | ".join(f"{yr} {text}".strip() for yr, text in lead["history"]), lead["why"],
+            lead["alternative"], lead["next_step"], lead["resolution"], lead["points"],
+            ", ".join(lead["filing_ids"]), " ".join(lead["sources"]),
+            lead.get("network_ein") or lead.get("entity_ein") or "", VERSION, lead["evidence_version"],
+        )
+        yield tuple(map(_safe_cell, row))
+
+
+def governance(years, evidence):
+    records = []
+    counts = dict(requested=0, missing=0, quarantined=0, parse_errors=0, empty=0)
+    for row in years:
+        if row.get("return_type") != "990":
+            continue
+        counts["requested"] += 1
+        fid = row.get("filing_id")
+        data = evidence.get(fid) or {}
+        if not data.get("available"):
+            reason = data.get("reason")
+            if reason in {"identity_mismatch", "parse_error"}:
+                counts["parse_errors"] += 1
+            else:
+                counts["quarantined" if reason == "quarantined" else "missing"] += 1
+            continue
+        values = data.get("governance") or {}
+        if any(v is not None for v in values.values()):
+            records.append(dict(values, tax_year=row["tax_year"], filing_id=fid))
+        else:
+            counts["empty"] += 1
+    return dict(available=bool(records), records=records, **counts,
+                coverage=dict(counts, loaded=len(records)), source="IRS Form 990 XML")
+
+
+def _h(value):
+    return escape(str(value if value is not None else ""), quote=True)
+
+
+def _lead(lead, opened, print_mode, source_labels):
+    tag = lead["severity"] if lead["track"] == "Investigate" else lead["track"]
+    style = lead["severity"].lower() if lead["track"] == "Investigate" else "context"
+    periods = ", ".join(map(str, lead["years"])) or "Coverage"
+    values = "".join(f'<li><b>{_h(yr)} · </b>{_h(value)}</li>' if yr else f'<li>{_h(value)}</li>'
+                     for yr, value in lead["history"])
+    refs = " ".join(
+        f'<a href="{_h(url)}" target="_blank" rel="noopener noreferrer">{_h(source_labels.get(url) or (url.split("/")[-2] if "propublica.org/" in url else "Source record"))}</a>'
+        for url in lead["sources"]
+    )
+    ids = ", ".join(str(x) for x in lead["filing_ids"])
+    focus = lead.get("network_ein") or lead.get("entity_ein")
+    if not print_mode and focus and re.fullmatch(r"[0-9]{9}", str(focus)):
+        refs += f' <a href="#risk-network" data-risk-focus="{focus}">Locate EIN {focus} in network</a>'
+    if not print_mode and lead.get("snapshot"):
+        refs += ' <a href="#risk-screening">View screening records</a>'
+    elif not print_mode and lead.get("category") in {"External Lead", "Federal Audit", "Federal Exclusions", "External Coverage"}:
+        refs += ' <a href="#risk-external">View external records</a>'
+    severity = f'{_h(lead["severity"])} · ' if lead["track"] != "Investigate" else ""
+    return f"""
+      <details class="rq-item rq-{style}" id="lead-{lead['lead_id']}" data-lead="{lead['lead_id']}"
+               data-years="{' '.join(map(str, lead['years']))}" {'open' if opened else ''}>
+        <summary><span class="rq-priority">{_h(tag)}</span>
+          <span class="rq-title">{_h(lead["title"])}<small>{severity}{_h(lead['category'])} · {_h(periods)}</small></span>
+          <span class="rq-points">{'+' + str(lead['points']) if lead['points'] else '—'}</span>
+        </summary>
+        <div class="rq-detail">
+          <div class="rq-kicker">Evidence · {_h(lead['confidence'])} confidence</div>
+          <ul>{values}</ul>
+          <div class="rq-ref">{refs}</div>
+          <div class="rq-columns">
+            <div><b>Why review it</b><p>{_h(lead["why"])}</p>
+            <b>What else might explain it</b><p>{_h(lead["alternative"])}</p></div>
+            <div><b>Next step</b><p>{_h(lead["next_step"])}</p>
+            <b>How to resolve it</b><p>{_h(lead["resolution"])}</p></div>
+          </div>
+          <small>{'Filing IDs · ' + _h(ids) + ' · ' if ids else ''}Lead {lead["lead_id"]} · Rules {VERSION}</small>
+        </div>
+      </details>"""
+
+
+def render(report, print_mode=False):
+    leads = report.get("leads", [])
+    source_labels = {}
+    for fid, status in (report.get("source_status") or {}).items():
+        year = status.get("year")
+        if not year:
+            continue
+        version = "amended" if status.get("amended") else "selected" if status.get("prior") else "return"
+        source_labels[source_url(report["ein"], fid)] = f"{year} {version}"
+        for index, (prior, _) in enumerate(status.get("prior") or [], start=1):
+            source_labels[source_url(report["ein"], prior)] = f"{year} earlier filing {index}"
+    group_names = (*TRACKS, "All")
+    filters = []
+    blocks = []
+    for lane in group_names:
+        matches = [lead for lead in leads if lane == "All" or lead["track"] == lane]
+        filters.append(f'<button type="button" class="secondary" data-lane="{lane}" aria-pressed="false">{lane} <span>{len(matches)}</span></button>')
+        if lane == "All" or not matches:
+            continue
+        rows = "".join(_lead(lead, print_mode or i == 0, print_mode, source_labels) for i, lead in enumerate(matches))
+        blocks.append(f'<section data-group="{lane}"><h4>{lane} · {len(matches)}</h4>{rows}</section>')
+    years = sorted({yr for lead in leads for yr in lead["years"]}, reverse=True)
+    options = "".join(f'<option>{yr}</option>' for yr in years)
+    controls = "" if print_mode else f"""
+       <div class="rq-filter" hidden>
+         <div role="group" aria-label="Filter leads">{''.join(filters)}</div>
+         <label>Period <select data-period><option value="">All years</option>{options}</select></label>
+       </div>
+       <p class="rq-count" aria-live="polite" hidden></p>"""
+    if not blocks:
+        blocks.append('<p class="empty-note">No leads from available records. Check source coverage before drawing conclusions.</p>')
+    jump = "" if print_mode else """
+       <nav aria-label="Report sections" class="rq-links">
+         <a href="#risk-years">Filing history</a><a href="#risk-network">Relationship network</a>
+         <a href="#risk-external">External records</a><a href="#risk-coverage">Coverage</a>
+       </nav>"""
+    top = [lead for lead in leads if lead["track"] == "Investigate"][:3]
+    def pick(lead):
+        party = lead.get("network_ein") or lead.get("report_id")
+        label = lead["title"] + (f" · {party}" if party else "")
+        return f'<a href="#lead-{lead["lead_id"]}" data-pick="{lead["lead_id"]}">{_h(label)}</a>'
+
+    shortlist = "".join(f"<li>{pick(x)}</li>" for x in top)
+    research = next((x for x in leads if x.get("event_key") == "public-funding"), None)
+    return f"""
+    <section class="risk-panel rq" id="risk-queue">
+      <div class="panel-title-row"><h3>Investigator queue</h3>{jump}</div>
+      {'<div class="rq-top"><b>Start here</b><ol>' + shortlist + '</ol></div>' if top and not print_mode else ''}
+      {'<p class="rq-prompt"><b>Unscored research</b> · ' + pick(research) + ' for the reported funding years.</p>' if research and not print_mode else ''}
+      {controls}
+      <p class="panel-footnote">Confidence describes the evidence for the observation. Priority guides follow-up.
+      Points show each lead’s contribution after grouping and caps. A dash means no additional points.</p>
+      {''.join(blocks)}
+    </section>"""
+
+
+def peer_panel(peers):
+    if not peers:
+        return ""
+    message = peers.get("message") or peers["criteria"]
+    rows = "".join(
+        f'<tr><td>{_h(m["name"])}</td><td>{m["subject"]:.1%}</td><td>{m["median"]:.1%}</td><td>{m["n"]}</td></tr>'
+        for m in peers.get("metrics", [])
+    )
+    body = (f'<div class="table-scroll"><table class="risk-table"><thead><tr><th>Measure</th><th>Filer</th><th>Median</th><th>Peers</th></tr></thead><tbody>{rows}</tbody></table></div>'
+            if rows else "")
+    return f"""<section class="risk-panel"><h3>Peer context</h3><p>{_h(message)}</p>{body}
+        <p class="panel-footnote">{peers.get("count", 0)} other filers matched. Medians require 10 reported values.
+        Classification uses the current BMF snapshot. Comparisons are unscored.</p></section>"""
+
+
+def coverage(evidence):
+    """Leave the compressed evidence and any personal details out of the report cache."""
+    return {fid: {"status": (v.get("source") if v.get("available") else v.get("reason")) or "missing",
+                  "year": v.get("tax_year"), "amended": v.get("amended"),
+                  "prior": [(r.get("filing_id"), r.get("source") if r.get("available") else r.get("reason"))
+                            for r in v.get("prior", [])]}
+            for fid, v in evidence.items()}
+
+
+def compare_peers(conn, row, bmf, identities):
+    """Optional, indexed local comparison. Use an identical operating model and fiscal year."""
+    from statistics import median
+
+    ntee = str(bmf.get("ntee_cd") or "").upper()[:2]
+    year, state = row.get("tax_year"), row.get("state")
+    spend = row.get("total_expenses") or 0
+    if not (identities and re.fullmatch("[A-Z][0-9]", ntee) and row.get("return_type") == "990"
+            and spend > 0 and state and year and bmf.get("subsection") and row.get("total_revenue", 0)
+            and row["total_revenue"] > 0):
+        return {"message": "Comparison requires a full Form 990, positive revenue and expenses, state, subsection and NTEE classification."}
+    if not conn.execute("SELECT 1 FROM main.sqlite_master WHERE type='index' AND name='idx_returns_state_year'").fetchone():
+        return {"message": "An indexed state and tax-year lookup is unavailable for this release."}
+    grantmaker = (row.get("grants_paid") or 0) >= spend / 2
+    sql = f"""SELECT h.total_expenses, h.total_revenue, h.government_grants, i.cysalaries_comp_emp_bnft_paid_amt
+         FROM main.returns r INDEXED BY idx_returns_state_year
+         CROSS JOIN main.canonical_by_ein_year c ON c.filing_id=r.filing_id
+         CROSS JOIN main.core_hot h ON h.filing_id=r.filing_id
+         CROSS JOIN main.irs990_root i ON i.filing_id=r.filing_id
+         WHERE r.state=? AND r.tax_year=? AND r.return_type='990' AND r.ein<>?
+           AND h.total_expenses BETWEEN ? AND ? AND h.total_revenue>0
+           AND (coalesce(h.grants_paid,0) >= h.total_expenses * 0.5)=?
+           AND EXISTS (SELECT 1 FROM {identities} b WHERE b.ein=r.ein AND b.source='bmf_name'
+                       AND b.subsection=? AND upper(substr(b.ntee_cd,1,2))=?)"""
+    peers = list(conn.execute(sql, (state, year, row["ein"], spend / 2, 2 * spend, grantmaker, bmf["subsection"], ntee)))
+    label = (f"{year} · {state} · NTEE {ntee} · same BMF subsection · 0.5–2× expenses · "
+             f"grants {'at least' if grantmaker else 'below'} half of expenses (blank treated as no listed grants)")
+    result = dict(criteria=label, count=len(peers), metrics=[])
+    for label, value, comparisons in (
+        ("Government grants / revenue", row.get("government_grants"),
+         [g / r for e, r, g, w in peers if g is not None]),
+        ("Payroll and benefits / expenses", row.get("salaries_comp_emp_benefits"),
+         [w / e for e, r, g, w in peers if w is not None]),
+    ):
+        if len(comparisons) < 10 or value is None:
+            continue
+        ratio = value / (row["total_revenue"] if label.startswith("Government") else spend)
+        result["metrics"].append(dict(name=label, subject=ratio, median=median(comparisons), n=len(comparisons)))
+    return result
+
+
+def ez_balance_gap(row, period):
+    assets, liabilities, net = (row.get(f"{key}_{period}") for key in
+                                ("total_assets", "total_liabilities", "net_assets"))
+    if assets is None or liabilities is None:
+        return "assets or liabilities unavailable"
+    if net is not None and assets - liabilities != net:
+        return f"assets ${assets:,.0f} less liabilities ${liabilities:,.0f} differ from net assets ${net:,.0f}"
+    return ""
+
+
+def _historical_finances(items, years):
+    """Keep older routine metrics as context only after two comparable later filings."""
+    if len(years) < 3:
+        return
+    current, prior = years[:2]
+    if (current.get("return_type") != prior.get("return_type")
+            or not _risk_filing_rules._adjacent(prior, current)):
+        return
+    cutoff = int(prior["tax_year"])
+    recent = {i["title"] for i in items if int(i.get("tax_year") or 0) >= cutoff}
+    flows = {"Large year-over-year revenue change": "total_revenue",
+             "Large year-over-year expenses change": "total_expenses",
+             "Large year-over-year grants paid change": "grants_paid",
+             "Operating deficit": "revenue_less_expenses"}
+    for item in items:
+        field = flows.get(item.get("title"))
+        if (not field or item["title"] in recent or item.get("severity") == "High"
+                or not item.get("tax_year") or int(item["tax_year"]) >= cutoff
+                or any(r.get(field) is None or r[field] < 0 for r in (prior, current))):
+            continue
+        item.update(track="Research", why=item["why"] +
+                    f" Historical context only. This signal did not recur in {cutoff} or {current['tax_year']}.")
+
+
+def add_context(items, years, evidence, peers):
+    if not years:
+        return
+    latest = years[0]
+    _historical_finances(items, years)
+    political = {item["tax_year"]: WEIGHTS[item["severity"]] for item in items
+                 if item.get("title") == "Schedule C political or section 527 expenditures"}
+    for item in items:
+        if (item.get("title") == "Political campaign activity flag"
+                and political.get(item["tax_year"], 0) >= WEIGHTS[item["severity"]]):
+            item["track"] = "Research"
+        if item.get("title") == "Amended return selected as canonical":
+            item["track"] = "Research"
+        if item.get("category") == "Governance" and item.get("title") == "Material diversion or misuse reported":
+            item.update(priority_override=True, confidence="High",
+                        resolution="Document diverted assets, recovery and oversight response. Keep unresolved losses visible.")
+        if item.get("title") == "Required federal grant audit reported as not performed":
+            item.update(priority_override=True, confidence="High")
+    for metric in (peers or {}).get("metrics", []):
+        if abs(metric["subject"] - metric["median"]) >= 0.25:
+            items.append(dict(
+                severity="Low", category="Peer comparison", title=metric["name"], track="Research",
+                tax_year=latest["tax_year"], confidence="Medium",
+                evidence=(f"Filer {metric['subject']:.1%} versus {metric['median']:.1%} median among {metric['n']} peers. "
+                          + peers["criteria"]),
+                why="A gap of at least 25 percentage points is a prompt to understand the funding or staffing model.",
+                alternative="Different use of contractors, in-kind support and government contracts can explain a difference.",
+                next_step="Compare the program descriptions, funding mix, staffing model and the next filing.",
+                resolution="Document structural differences and whether the peer group fairly reflects operations.",
+            ))
+    for year in years:
+        if year.get("return_type") != "990EZ":
+            continue
+        issues = [label + " · " + gap for label, period in (("Opening", "boy"), ("Closing", "eoy"))
+                  if (gap := ez_balance_gap(year, period))]
+        if issues:
+            items.append(dict(
+                severity="Low", category="Data Quality", title="Check EZ balance sheet coverage",
+                tax_year=year["tax_year"], confidence="High", evidence=". ".join(issues) + ".",
+                why="An incomplete or inconsistent closing balance prevents a reliable leverage comparison.",
+                next_step="Read both columns of Part II lines 25 and 26 in the original return.",
+                resolution="Verify assets less liabilities against line 27. Leave any missing amount unknown.",
+            ))

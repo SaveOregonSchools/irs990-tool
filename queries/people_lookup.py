@@ -333,6 +333,13 @@ def _detail_expr(conn, table: str, alias: str, detail_key: str, hit_col: str) ->
             parts.append(f"'balance_due='||COALESCE(CAST({alias}.balance_due_amt AS TEXT),'')")
         if col_ok("loan_purpose_txt"):
             parts.append(f"'purpose='||COALESCE({alias}.loan_purpose_txt,'')")
+        for col, label in (
+            ("loan_from_organization_ind", "from_org"), ("loan_to_organization_ind", "to_org"),
+            ("default_ind", "default"), ("board_or_committee_approval_ind", "board_approval"),
+            ("written_agreement_ind", "written_agreement"),
+        ):
+            if col_ok(col):
+                parts.append(f"'{label}='||COALESCE({alias}.{col},'')")
         base = " || ' | ' || ".join(parts) if parts else f"COALESCE({alias}.{hit_col},'')"
         return f"'name='||COALESCE({alias}.{hit_col},'')||CASE WHEN {alias}.{hit_col} IS NOT NULL THEN ' | ' ELSE '' END||({base})"
 
@@ -381,6 +388,12 @@ def _query_table(conn, table: str, hit_col: str, label: str, detail_key: str,
 
     hit = _org_names.contractor_sql(conn, "t") if table == "vw_contractors" else f"t.{hit_col}"
     pred = _name_pred(hit, fuzzy)
+    if detail_key.startswith("sched_l_"):
+        # Keep person-name matches distinct from filed business names. An
+        # affirmative or negative checkbox alone never identifies a party.
+        pred += " AND TRIM(t.person_nm)<>''"
+        if _has_col(conn, table, "placeholder_ind"):
+            pred += " AND COALESCE(t.placeholder_ind,'0') <> '1'"
     person_param = f"%{person}%" if fuzzy else person
     indexed = table in ("grants_compat_v1", "vw_contractors") and (
         candidates is not None or (not fuzzy and query_name_index.attach(conn)))

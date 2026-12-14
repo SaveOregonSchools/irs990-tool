@@ -9,6 +9,7 @@ import xml.etree.ElementTree as ET
 from collections import defaultdict
 from contextlib import closing
 from datetime import date
+from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 
 from common import ReportRows, attach_grant_work_ro, connect_ro, grant_review_cache_key, normalize_eins, request_result
@@ -23,6 +24,8 @@ from queries._risk_network import (
 )
 from queries._risk_screening import ScreeningBatch, lookup_irs_status, lookup_name_candidates
 from queries import ngo_core_data
+import risk_filing_evidence
+from queries import _risk_filing_rules, _risk_queue
 from queries import _filing_sources as sources, _org_names, _org_search
 
 
@@ -48,7 +51,7 @@ HEADERS = [
 META["headers"] = HEADERS
 
 HIDE_PREVIEW_LIMIT = True
-HIDE_CSV_EXPORT = True
+EXPORTS_REQUIRE_RESULTS = True
 DISABLE_ROW_LIMIT = True
 PDF_EXPORT = True
 INLINE_RUN_BUTTON = True
@@ -160,7 +163,9 @@ def render_fields(form) -> str:
         <option value="live" {'selected' if external_mode == 'live' else ''}>Run configured live APIs</option>
         <option value="local" {'selected' if external_mode == 'local' else ''}>Local data only</option>
       </select>
-      <p class="note">Live mode checks public federal sources. FAC, SAM, and FEC require API keys. LDA permits anonymous access. Unavailable sources are reported explicitly.</p>
+        <label><input type="checkbox" name="compare_peers" value="1" {"checked" if f.get("compare_peers") == "1" else ""}>
+          Compare similar in-state Form 990 filers</label>
+        <p class="note">Live mode checks public federal sources. Peer comparisons use local filings. Neither mode searches social media or state legislative records.</p>
     </div>
     """
 
@@ -191,24 +196,7 @@ def _severity_counts(indicators: List[Dict]) -> Dict[str, int]:
 
 
 def _risk_score(indicators: List[Dict]) -> int:
-    """Score distinct screening signals without rewarding longer filing history."""
-    severity_rank = {"High": 3, "Medium": 2, "Low": 1}
-    base_weight = {"High": 20, "Medium": 9, "Low": 3}
-    grouped: Dict[Tuple[str, str], List[Dict]] = defaultdict(list)
-    for item in indicators:
-        if item.get("category") in {
-            "Data Quality", "Disclosure Context", "External Coverage", "External Lead"
-        }:
-            continue
-        grouped[(item.get("category") or "Other", item.get("title") or "")].append(item)
-
-    category_points: Dict[str, int] = defaultdict(int)
-    for (category, _title), items in grouped.items():
-        strongest = max(items, key=lambda item: severity_rank.get(item.get("severity"), 0))
-        severity = strongest.get("severity")
-        recurrence_bonus = min(8, max(0, len(items) - 1) * (2 if severity == "High" else 1))
-        category_points[category] += base_weight.get(severity, 0) + recurrence_bonus
-    return min(100, sum(min(points, 30) for points in category_points.values()))
+    return _risk_queue.score(indicators)[0]
 
 
 def _ratio(part, whole) -> float:
@@ -298,7 +286,9 @@ def _financial_indicators(years: List[Dict], bmf: Optional[Dict] = None) -> List
 
         if net_income < 0:
             deficit_ratio = abs(net_income) / max(revenue, expenses, 1)
-            severity = "High" if deficit_ratio >= 0.25 else "Medium"
+            # A deficit is a stewardship question. A ratio alone is insufficient
+            # for the same priority as a direct material diversion disclosure.
+            severity = "Medium" if abs(net_income) >= 10_000 or deficit_ratio >= 0.25 else "Low"
             indicators.append(_indicator(
                 severity,
                 "Financial",
@@ -319,7 +309,8 @@ def _financial_indicators(years: List[Dict], bmf: Optional[Dict] = None) -> List
                 "Negative net assets can indicate insolvency risk or accumulated losses.",
                 "Review liabilities, notes, debt schedules, and subsequent-year recovery.",
             ))
-        elif assets and liabilities / assets >= 0.8:
+        elif (assets > 0 and liabilities / assets >= 0.8 and not (
+                row.get("return_type") == "990EZ" and _risk_queue.ez_balance_gap(row, "eoy"))):
             indicators.append(_indicator(
                 "Medium",
                 "Financial",
@@ -374,8 +365,8 @@ def _financial_indicators(years: List[Dict], bmf: Optional[Dict] = None) -> List
                 "Disclosure Context",
                 "Lobbying activity flag",
                 year,
-                "The core filing indicates lobbying activity.",
-                "A lobbying flag without a large amount may still merit Schedule C review.",
+                "The lobbying question was answered Yes. Form 990 Part IV line 4 can reflect an election alone.",
+                "Reported activity, fees and a section 501(h) election are separate questions.",
                 "Inspect Schedule C activity descriptions and expenditure fields.",
             ))
 
@@ -429,11 +420,24 @@ def _financial_indicators(years: List[Dict], bmf: Optional[Dict] = None) -> List
                     "Annualize comparable flow measures or review the period-change explanation before drawing a trend conclusion.",
                 ))
             continue
+        if not all(days and 350 <= days <= 380 for days in (prev_days, curr_days)):
+            continue
         for label, key in [("revenue", "total_revenue"), ("expenses", "total_expenses"), ("grants paid", "grants_paid")]:
-            old = _num(prev.get(key))
-            new = _num(curr.get(key))
-            if old < 1 or new < 1:
+            old = _optional_num(prev.get(key))
+            new = _optional_num(curr.get(key))
+            if old is None or new is None or old <= 0 or new < 0 or abs(new - old) < 10_000:
                 continue
+            if int(curr.get("tax_year") or 0) != int(prev.get("tax_year") or 0) + 1:
+                continue
+            if prev.get("return_type") != curr.get("return_type"):
+                continue
+            if prev.get("period_end") and curr.get("period_start"):
+                try:
+                    gap = date.fromisoformat(str(curr["period_start"])) - date.fromisoformat(str(prev["period_end"]))
+                except ValueError:
+                    continue
+                if gap.days != 1:
+                    continue
             change = (new - old) / old
             factor = new / old
             if factor >= 2.0 or factor <= 0.5:
@@ -442,72 +446,54 @@ def _financial_indicators(years: List[Dict], bmf: Optional[Dict] = None) -> List
                     "Trend",
                     f"Large year-over-year {label} change",
                     curr.get("tax_year"),
-                    f"{label.title()} changed from {_money(old)} to {_money(new)} ({change * 100:.1f}%).",
+                    f"{label.title()} changed from {_money(old)} in {prev['tax_year']} to {_money(new)} ({change * 100:.1f}%).",
                     "Sharp changes can be normal but may signal unusual events, restatements, or changed reporting.",
                     "Compare return narratives, major donors/grantees, and whether the change reverses in later years.",
                 ))
+                indicators[-1]["filing_ids"] = [prev.get("filing_id"), curr.get("filing_id")]
     return indicators
 
 
 def _compensation_indicators(conn, years: List[Dict]) -> List[Dict]:
+    """Keep payer and calendar-year compensation separate from filer expenses."""
     if not _object_exists(conn, "officers"):
         return []
-    by_year = {int(row.get("tax_year") or 0): row for row in years}
     cte, params = ngo_core_data.filing_cte(years)
     sql = cte + """
-    SELECT
-      tax_year,
-      SUM(person_total) AS total_comp,
-      MAX(person_total) AS max_comp,
-      SUM(CASE WHEN comp_from_related > 0 THEN comp_from_related ELSE 0 END) AS related_comp,
-      COUNT(*) AS rows_count
-    FROM (
-      SELECT DISTINCT
-        c.tax_year,
-        o.person_name,
-        o.title_txt,
-        COALESCE(o.comp_from_org,0) AS comp_from_org,
-        COALESCE(o.comp_from_related,0) AS comp_from_related,
-        COALESCE(o.other_compensation,0) AS other_compensation,
-        COALESCE(o.comp_from_org,0) + COALESCE(o.comp_from_related,0) + COALESCE(o.other_compensation,0) AS person_total
-      FROM officers o
-      JOIN candidate_filings c ON c.filing_id = o.filing_id
-    ) x
-    GROUP BY tax_year
+    SELECT DISTINCT c.tax_year, o.person_name, o.title_txt, o.comp_from_org,
+           o.comp_from_related, o.other_compensation
+    FROM candidate_filings c JOIN officers o ON c.filing_id=o.filing_id
+    ORDER BY c.tax_year DESC, o.comp_from_org DESC, o.person_name, o.title_txt
     """
+    by_year = defaultdict(list)
+    for year, name, title, direct, related, other in conn.execute(sql, params):
+        by_year[year].append((name or "Unnamed", title, _optional_num(direct), _optional_num(related), other))
     indicators = []
-    for tax_year, total_comp, max_comp, related_comp, rows_count in conn.execute(sql, params):
-        row = by_year.get(int(tax_year or 0), {})
-        expenses = _num(row.get("total_expenses"))
-        if expenses and _ratio(total_comp, expenses) >= 0.25:
+    for r in years:
+        year, expenses = r.get("tax_year"), _num(r.get("total_expenses"))
+        rows = by_year[year]
+        if not rows:
+            continue
+        total = sum(x[2] or 0 for x in rows)
+        related = sum(x[3] or 0 for x in rows)
+        largest = max(rows, key=lambda x: x[2] or 0)
+        maximum = largest[2] or 0
+        if expenses > 0 and (total / expenses >= .25 or maximum / expenses >= .20):
             indicators.append(_indicator(
-                "Medium",
-                "Compensation",
-                "Compensation concentration",
-                tax_year,
-                f"Officer/key employee compensation {_money(total_comp)} was {_pct(total_comp, expenses)} of expenses.",
-                "High compensation concentration may be appropriate for small organizations but is a governance review point.",
-                "Review officer roles, hours, related compensation, and comparability documentation.",
+                "Medium", "Compensation", "Compensation concentration", year,
+                f"Filer-paid reportable pay {_money(total)} across {len(rows)} listed roles "
+                f"({_pct(total, expenses)} of expenses). Largest row {largest[0]} "
+                f"({largest[1] or 'role unavailable'}) {_money(maximum)}. Affiliate pay {_money(related)} excluded.",
+                "The ratio compares reportable pay with fiscal expenses. Hours, calendar periods and responsibilities can differ.",
+                "Check Part VII, Schedule J, hours, related pay, the pay study and approval minutes.",
             ))
-        if expenses and _ratio(max_comp, expenses) >= 0.20:
+        elif related > 0:
             indicators.append(_indicator(
-                "Medium",
-                "Compensation",
-                "Single person compensation concentration",
-                tax_year,
-                f"Largest reported person compensation was {_money(max_comp)}, {_pct(max_comp, expenses)} of expenses.",
-                "A single highly compensated person can be a risk marker when expenses are otherwise modest.",
-                "Review title, hours, compensation basis, and related-party context.",
-            ))
-        if _num(related_comp) > 0:
-            indicators.append(_indicator(
-                "Low",
-                "Compensation",
-                "Compensation from related organizations",
-                tax_year,
-                f"Related-organization compensation totaled {_money(related_comp)}.",
-                "Related compensation can indicate shared control, affiliated activity, or complex compensation arrangements.",
-                "Compare Schedule R, Schedule J, and officer disclosures across related entities.",
+                "Low", "Disclosure Context", "Compensation from related organizations", year,
+                f"Related organizations paid {_money(related)}. Largest affiliate-paid row for "
+                f"{max(rows, key=lambda x: x[3] or 0)[0]}.",
+                "Management may serve multiple affiliates.",
+                "Compare payers in Part VII and Schedules J and R. Verify the cost allocation agreement.",
             ))
     return indicators
 
@@ -572,9 +558,13 @@ def _grant_indicators(conn, years: List[Dict], *, detail_consistency=None) -> Li
       JOIN grants_compat_v1 g ON g.filing_id = c.filing_id
     ),
     recipient_totals AS (
-      SELECT tax_year, recipient_ein, recipient_name, SUM(amount) AS recipient_total
+      SELECT tax_year, SUM(amount) AS recipient_total
       FROM grant_rows
-      GROUP BY tax_year, recipient_ein, recipient_name
+      GROUP BY tax_year, CASE WHEN length(trim(recipient_ein))=9
+                      AND trim(recipient_ein) NOT GLOB '*[^0-9]*'
+                      AND trim(recipient_ein) NOT IN ('000000000','999999999')
+                THEN 'ein:'||trim(recipient_ein)
+                ELSE 'name:'||upper(trim(recipient_name)) END
     ),
     year_totals AS (
       SELECT
@@ -620,7 +610,7 @@ def _grant_indicators(conn, years: List[Dict], *, detail_consistency=None) -> Li
             tax_year,
             f"{summary.get('row_count') or 0} extracted grant row(s) total {_money(detail_total)}, which {direction} the core grants-paid total of {_money(core_total)}.{duplicate_note}",
             "A material mismatch can reflect duplicate child-row ingestion, incomplete schedule extraction, or a difference in source-field scope; it is not itself evidence of misconduct.",
-            "Compare the source XML, remove duplicate child rows by filing, rebuild recipient resolution, and then rebuild network evidence before scoring the affected year.",
+            "Compare Part IX with domestic organizations, aggregate individual assistance and foreign grants. Check reporting thresholds, noncash amounts and source rows before reviewing any residual.",
         ))
     years_with_rows = set()
     for tax_year, grant_rows, total_amount, missing_ein_amount, largest_recipient_total in conn.execute(sql, params):
@@ -636,16 +626,19 @@ def _grant_indicators(conn, years: List[Dict], *, detail_consistency=None) -> Li
                 "Missing recipient EINs make it harder to trace funding flows and identify related parties.",
                 "Review grant recipient names, addresses, and enhanced grant matching results.",
             ))
-        if total and _ratio(largest_recipient_total, total) >= 0.60 and grant_rows > 1:
+        if (total >= 10_000 and _ratio(largest_recipient_total, total) >= 0.60
+                and not detail_consistency.get(int(tax_year), {}).get("material_mismatch")):
             indicators.append(_indicator(
                 "Low",
                 "Grants",
                 "Grant concentration in one recipient",
                 tax_year,
-                f"Largest recipient received {_money(largest_recipient_total)} of {_money(total)}.",
+                f"Largest reported recipient group accounts for {_money(largest_recipient_total)} of {_money(total)} in listed assistance.",
                 "Recipient concentration can be normal but is useful for pass-through and control review.",
                 "Inspect top grantees and compare recipient governance or related-organization status.",
             ))
+            if grant_rows == 1 or missing_ein_amount:
+                indicators[-1]["track"] = "Research"
 
     for row in years:
         tax_year = int(row.get("tax_year") or 0)
@@ -691,17 +684,53 @@ def _contractor_indicators(conn, years: List[Dict]) -> List[Dict]:
                 "Heavy contractor reliance can obscure who performs work or whether services are related-party controlled.",
                 "Review vendor names, services, addresses, and overlap with officers or related organizations.",
             ))
-        if expenses and _ratio(largest_contractor, expenses) >= 0.20 and contractor_rows > 1:
+        elif expenses and _ratio(largest_contractor, expenses) >= 0.20:
             indicators.append(_indicator(
                 "Low",
                 "Contractors",
                 "Single contractor concentration",
                 tax_year,
-                f"Largest contractor payment was {_money(largest_contractor)}, {_pct(largest_contractor, expenses)} of expenses.",
+                f"Largest of {contractor_rows} listed contractor payments was {_money(largest_contractor)}, {_pct(largest_contractor, expenses)} of expenses.",
                 "Vendor concentration can be legitimate but useful for procurement and related-party review.",
                 "Review the contractor identity, services, and whether payments repeat across years.",
             ))
     return indicators
+
+
+def _officer_vendor_candidates(conn, evidence):
+    """Match actual names within a filing only. No inference of vendor ownership."""
+    vendors = _object_ref(conn, "vw_contractors")
+    if not {"filing_id", "contractor_name", "compensation_amt"} <= _object_columns(conn, vendors):
+        return []
+    full_name = _org_names.contractor_sql(conn, "vc")
+    items = []
+    for fid, record in evidence.items():
+        if not record.get("available"):
+            continue
+        names = {
+            " ".join((p.get("name") or "").upper().split()): p.get("title") or "officer or director"
+            for p in record.get("officer_pay") or []
+            if (p.get("director") or p.get("officer")) and not p.get("former")
+        }
+        if not names:
+            continue
+        sql = f"""SELECT {full_name}, compensation_amt FROM {vendors} vc
+                  WHERE filing_id=? AND compensation_amt>=10000 ORDER BY compensation_amt DESC, contractor_name"""
+        for vendor, amount in conn.execute(sql, [fid]):
+            key = " ".join((vendor or "").upper().split())
+            if len(key.split()) < 2 or key not in names:
+                continue
+            items.append(dict(
+                severity="Low", track="Research", category="Interested Persons", event_key="business-" + key,
+                title="Compare a contractor name with the officer roster", confidence="Low",
+                filing_ids=[fid], tax_year=record.get("tax_year"),
+                evidence=f"Part VII lists {key} ({names[key]}) and an identically named contractor paid {_money(amount)}.",
+                why="Matching names in the same filing can identify a relationship worth checking.",
+                alternative="An unrelated contractor may share a name. Role dates and payment periods may differ.",
+                next_step="Compare identities, service dates, vendor registration, Schedule L, bids and recusal minutes.",
+                resolution="Document distinct identities or verify the arrangement, services and independent approval.",
+            ))
+    return items
 
 
 def _related_org_indicators(conn, years: List[Dict]) -> List[Dict]:
@@ -761,7 +790,8 @@ def _related_org_indicators(conn, years: List[Dict]) -> List[Dict]:
                 "Disclosure Context",
                 "Schedule R related organizations reported",
                 tax_year,
-                f"{related_rows} related-entity rows; {controlled_count or 0} controlled entities; {transaction_rows} related-transaction rows. "
+                f"{related_rows} related-entity rows and {transaction_rows} transaction rows. "
+                f"{controlled_count} affirmative controlled-organization flags. Part I reports controllers separately. "
                 f"{unrelated_rows} explicitly unrelated partnership row(s) were excluded.",
                 "Related organizations are not inherently problematic, but they matter for tracing control and funding flows.",
                 "Review Schedule R relationship categories, transactions, and exempt-code sections.",
@@ -1019,14 +1049,22 @@ def _schedule_l_indicators(conn, years: List[Dict]) -> List[Dict]:
 
     excess_table = _object_ref(conn, "irs990_schedule_l_disqualified_person_ex_bnft_tr_grp")
     if excess_table:
+        fields = _object_columns(conn, excess_table)
+        populated = " OR ".join(
+            f"NULLIF(TRIM({k}), '') IS NOT NULL"
+            for k in ("person_nm", "business_name_line1_txt", "business_name_line2_txt",
+                      "rln_disqualified_person_org_txt", "transaction_desc")
+            if k in fields
+        ) or "0"
         sql = f"""
         SELECT filing_id, COUNT(*),
-          SUM(CASE WHEN UPPER(TRIM(COALESCE(transaction_corrected_ind,''))) IN ('X','1','TRUE','T','YES','Y') THEN 1 ELSE 0 END)
+          SUM(CASE WHEN UPPER(TRIM(COALESCE(transaction_corrected_ind,''))) IN ('X','1','TRUE','T','YES','Y') THEN 1 ELSE 0 END),
+          MAX(CASE WHEN {populated} THEN 1 ELSE 0 END)
         FROM {excess_table}
         WHERE filing_id IN ({placeholders})
         GROUP BY filing_id
         """
-        for filing_id, row_count, corrected_count in conn.execute(sql, params):
+        for filing_id, row_count, corrected_count, has_content in conn.execute(sql, params):
             indicators.append(_indicator(
                 "Medium" if corrected_count == row_count else "High",
                 "Interested Persons",
@@ -1036,6 +1074,7 @@ def _schedule_l_indicators(conn, years: List[Dict]) -> List[Dict]:
                 "Excess-benefit transactions with disqualified persons are a direct related-party governance concern.",
                 "Review the persons, transaction descriptions, correction dates, and any section 4958 excise taxes.",
             ))
+            indicators[-1]["placeholder_candidate"] = not has_content
 
     checks = [
         (
@@ -1177,7 +1216,6 @@ def _load_bmf_profile(conn, ein: str, years: List[Dict]) -> Dict:
 def _bmf_indicators(bmf: Dict, years: List[Dict]) -> List[Dict]:
     if not bmf.get("available") or not bmf.get("matched"):
         return []
-    latest_year = (years[0] if years else {}).get("tax_year")
     indicators = []
     status = _text(bmf.get("status"))
     if status and status != "01":
@@ -1185,7 +1223,7 @@ def _bmf_indicators(bmf: Dict, years: List[Dict]) -> List[Dict]:
             "Medium",
             "IRS Status",
             "EO BMF status requires review",
-            latest_year,
+            None,
             f"The loaded EO BMF record reports {bmf.get('status_label')} (code {status}).",
             "A nonstandard BMF status is not proof of revocation, but it changes how the organization's exemption should be interpreted.",
             "Confirm current status in IRS TEOS, Pub. 78, automatic-revocation history, and determination letters.",
@@ -1524,11 +1562,15 @@ def _trusted_grant_identity_sql(
         return (f"{prefix}{ein_col}<>'' AND {prefix}{ein_col}<>{prefix}grantor_ein "
                 f"AND {prefix}pending=0 AND "
                 f"({prefix}{confidence_col} IS NULL OR {prefix}{confidence_col}>=0.85)")
-    status_clause = f"COALESCE({prefix}match_status,'') NOT IN ('unresolved','conflicting_ein_match')"
+    status_clause = (
+        f"TRIM(COALESCE({prefix}match_status,'')) <> '' "
+        f"AND {prefix}match_status NOT LIKE '%unresolved%' "
+        f"AND {prefix}match_status NOT LIKE '%conflict%'"
+    )
     if match_source_col:
         status_clause = (
-            f"COALESCE({prefix}{match_source_col},'') <> 'reported_ein_from_filing_unverified' "
-            f"AND (COALESCE({prefix}{match_source_col},'') <> 'deterministic' OR {status_clause})"
+            f"COALESCE({prefix}{match_source_col},'') NOT IN ('','unknown','reported_ein_from_filing_unverified') "
+            f"AND ({prefix}{match_source_col} <> 'deterministic' OR ({status_clause}))"
         )
     return (
         f"COALESCE(TRIM({prefix}{ein_col}),'') <> '' "
@@ -1537,7 +1579,7 @@ def _trusted_grant_identity_sql(
     )
 
 
-def _indexed_incoming_grant_rows_sql(conn, recipient_ein: str) -> Optional[Tuple[str, List]]:
+def _indexed_incoming_grant_rows_sql(conn, recipient_ein: str, *, provenance=False) -> Optional[Tuple[str, List]]:
     """Return an index-friendly incoming-grant row query and its parameters.
 
     The enhanced view computes its final EIN with CASE over a LEFT JOIN, so an
@@ -1546,7 +1588,8 @@ def _indexed_incoming_grant_rows_sql(conn, recipient_ein: str) -> Optional[Tuple
     """
     if review_query.staging():
         trusted = _trusted_grant_identity_sql(ein_col="final_resolved_ein", confidence_col="final_confidence")
-        return f"""SELECT grantor_ein,grantor_name,tax_year,total_amount
+        extra = ",filing_id,grant_id" if provenance else ""
+        return f"""SELECT grantor_ein,grantor_name,tax_year,total_amount{extra}
                    FROM temp.grant_recipient_resolved_plus_ai_v1
                    WHERE final_resolved_ein=? AND total_amount>0 AND {trusted}""", [recipient_ein]
     resolved = _object_ref(conn, "grant_recipient_resolved")
@@ -1559,28 +1602,31 @@ def _indexed_incoming_grant_rows_sql(conn, recipient_ein: str) -> Optional[Tuple
     }
     if not required.issubset(resolved_columns):
         return None
+    extra = ""
+    if provenance:
+        extra = ",rr.filing_id,rr.grant_id" if "filing_id" in resolved_columns else ",NULL AS filing_id,rr.grant_id"
     deterministic_trusted = _trusted_grant_identity_sql(alias="rr")
     applied = _object_ref(conn, "grant_recipient_ai_applied")
     if review_query.exists(conn) and applied:
         trusted = _trusted_grant_identity_sql("rr", ein_col="final_resolved_ein",
             confidence_col="final_confidence", match_source_col="final_match_source")
         return f"""WITH wanted(ein) AS (VALUES (?)), eligible(grant_id) AS ({review_query.candidate_ids()})
-            SELECT rr.grantor_ein,rr.grantor_name,rr.tax_year,rr.total_amount
+            SELECT rr.grantor_ein,rr.grantor_name,rr.tax_year,rr.total_amount{extra}
             FROM eligible CROSS JOIN main.grant_recipient_resolved_plus_ai_v1 rr ON rr.grant_id=eligible.grant_id
             WHERE rr.final_resolved_ein IN (SELECT ein FROM wanted) AND rr.total_amount>0 AND {trusted}""", [recipient_ein]
     applied_columns = _object_columns(conn, applied)
     applied_required = {"grant_id", "selected_ein", "ai_confidence", "model"}
     if applied and applied_required.issubset(applied_columns):
         sql = f"""
-        SELECT rr.grantor_ein, rr.grantor_name, rr.tax_year, rr.total_amount
+        SELECT rr.grantor_ein, rr.grantor_name, rr.tax_year, rr.total_amount{extra}
         FROM {applied} aa
         JOIN {resolved} rr ON rr.grant_id = aa.grant_id
         WHERE aa.selected_ein = ?
           AND COALESCE(aa.ai_confidence,0) >= 0.85
-          AND COALESCE(aa.model,'') <> 'rule:reported_ein_from_filing_unverified'
+          AND COALESCE(aa.model,'') NOT IN ('','rule:reported_ein_from_filing_unverified')
           AND COALESCE(rr.total_amount,0) > 0
         UNION ALL
-        SELECT rr.grantor_ein, rr.grantor_name, rr.tax_year, rr.total_amount
+        SELECT rr.grantor_ein, rr.grantor_name, rr.tax_year, rr.total_amount{extra}
         FROM {resolved} rr
         WHERE rr.resolved_ein = ?
           AND COALESCE(rr.total_amount,0) > 0
@@ -1591,7 +1637,7 @@ def _indexed_incoming_grant_rows_sql(conn, recipient_ein: str) -> Optional[Tuple
         """
         return sql, [recipient_ein, recipient_ein]
     sql = f"""
-    SELECT rr.grantor_ein, rr.grantor_name, rr.tax_year, rr.total_amount
+    SELECT rr.grantor_ein, rr.grantor_name, rr.tax_year, rr.total_amount{extra}
     FROM {resolved} rr
     WHERE rr.resolved_ein = ?
       AND COALESCE(rr.total_amount,0) > 0
@@ -1601,6 +1647,9 @@ def _indexed_incoming_grant_rows_sql(conn, recipient_ein: str) -> Optional[Tuple
 
 
 _GRANT_FLOW_WINDOW_YEARS = 2
+# Keep the visual overview bounded independently of the all-counterparty checks.
+_NETWORK_DETAIL_LIMIT = 250
+_FLOW_REVIEW_MINIMUM = 10_000
 
 
 def _add_connection(
@@ -1616,6 +1665,8 @@ def _add_connection(
     min_year=None,
     max_year=None,
     year_amounts: Optional[Dict[int, float]] = None,
+    filing_id=None,
+    role_years=(),
     occurrences=1,
     scored_relationship: bool = True,
 ) -> None:
@@ -1632,15 +1683,18 @@ def _add_connection(
         "years": set(),
         "year_ranges_by_type": {},
         "year_amounts_by_type": {},
+        "scored_years": defaultdict(set),
+        "filings": defaultdict(dict),
         "amount_by_type": defaultdict(float),
         "occurrences": 0,
     })
     if name and (not item.get("name") or item.get("name", "").startswith("EIN ")):
         item["name"] = _text(name).strip()
     item["relationships"].add(relationship)
+    item["years"].update(role_years)
     if scored_relationship:
         item["scored_relationships"].add(relationship)
-    if evidence and evidence not in item["evidence"] and len(item["evidence"]) < 8:
+    if evidence and evidence not in item["evidence"]:
         item["evidence"].append(evidence)
     actual_year_amounts: Dict[int, float] = {}
     for raw_year, raw_amount in (year_amounts or {}).items():
@@ -1673,8 +1727,100 @@ def _add_connection(
                 min(start_n, previous[0]) if previous else start_n,
                 max(end_n, previous[1]) if previous else end_n,
             )
+    if scored_relationship:
+        item["scored_years"][relationship].update(actual_year_amounts)
+        if year not in (None, "", 0, "0"):
+            item["scored_years"][relationship].add(int(year))
+    if filing_id and year and scored_relationship:
+        item["filings"][relationship].setdefault(int(year), set()).add(str(filing_id))
     item["amount_by_type"][relationship] += _num(amount)
     item["occurrences"] += int(occurrences or 0)
+
+
+def _collect_grant_connections(rows, ein, connections, metrics):
+    """Stream peer totals. Only one-way, otherwise unrelated peers can be sampled."""
+    import heapq
+    from itertools import groupby
+
+    overview, first_hops = [], []
+    one_way_count = 0
+
+    def retain(peer, grants):
+        for _, name, direction, year, amount, count, fid, gid in grants:
+            dated = bool(re.fullmatch(r"[12]\d{3}", str(year)))
+            source = f" · filing {fid}" if fid else ""
+            if gid is not None:
+                source += f" · {'sample ' if count > 1 else ''}grant row {gid}"
+            _add_connection(
+                connections, subject_ein=ein, ein=peer, name=name, relationship=direction,
+                evidence=f"{direction} · {year if dated else 'undated'} · {_money(amount)} · {count} row(s){source}",
+                amount=amount, year=year if dated else None, filing_id=fid, occurrences=count,
+                year_amounts={year: amount} if dated else None, scored_relationship=dated,
+            )
+            if gid is not None:
+                connections[peer].setdefault("sample_grants", []).append((gid, direction))
+
+    for peer, grouped in groupby(rows, key=lambda row: row[0]):
+        grants = list(grouped)
+        metrics["grants_received"] += sum(r[4] for r in grants if r[2] == "Grant received")
+        if not re.fullmatch(r"[0-9]{9}", peer or "") or peer == ein:
+            continue
+        if peer in connections or len({r[2] for r in grants}) > 1:
+            retain(peer, grants)
+            continue
+        one_way_count += 1
+        heapq.heappush(overview, (sum(r[4] for r in grants), peer, grants))
+        if len(overview) > _NETWORK_DETAIL_LIMIT:
+            heapq.heappop(overview)
+        dated_paid = sum(r[4] for r in grants if r[2] == "Grant paid" and r[3])
+        if dated_paid:
+            heapq.heappush(first_hops, (dated_paid, peer, grants))
+            if len(first_hops) > 8:
+                heapq.heappop(first_hops)
+    retained = {peer: grants for _, peer, grants in overview + first_hops}
+    for peer, grants in retained.items():
+        retain(peer, grants)
+    metrics["one_way_omitted"] = one_way_count - len(retained)
+
+
+def _grant_source_samples(conn, ein, retained):
+    """Fetch representative source rows by primary key only for retained details."""
+    samples = {gid: (item, direction) for item in retained for gid, direction in item.get("sample_grants", ())}
+    if not samples:
+        return
+    spec = _grant_resolution_spec(conn)
+    table = spec["table"]
+    columns = _object_columns(conn, table)
+    basis = spec["match_source"] or ("match_method" if "match_method" in columns else "match_status")
+    fields = ", ".join(key if key in columns else "NULL" for key in (
+        "recipient_reported_ein", "recipient_reported_name", "purpose", basis, spec["confidence"],
+    ))
+    applied = _object_ref(conn, "grant_recipient_ai_applied") if not spec["match_source"] else None
+    uses_applied = {"grant_id", "selected_ein", "model", "ai_confidence"} <= _object_columns(conn, applied)
+    for ids in _org_names.batches(samples):
+        marks = ",".join("?" for _ in ids)
+        # Legacy incoming lookups can use applied identities even when the
+        # enhanced projection is unavailable. Cite the actual selection.
+        applied_sources = {}
+        if uses_applied:
+            applied_sources = {
+                gid: (method, confidence) for gid, method, confidence in conn.execute(
+                    f"SELECT grant_id,model,ai_confidence FROM {applied} WHERE selected_ein=? AND grant_id IN ({marks})",
+                    [ein, *ids],
+                )
+            }
+        for gid, reported, name, purpose, method, confidence in conn.execute(
+            f"SELECT grant_id, {fields} FROM {table} WHERE grant_id IN ({marks})", ids
+        ):
+            item, direction = samples[gid]
+            if direction == "Grant received" and gid in applied_sources:
+                method, confidence = applied_sources[gid]
+            resolved = ein if direction == "Grant received" else item["ein"]
+            item.setdefault("grant_sources", []).append(
+                f"{direction} · row {gid} · reported {name or 'name missing'} ({reported or 'EIN missing'}) "
+                f"· resolved {resolved} · {method or 'match method unavailable'} "
+                f"· confidence {confidence if confidence is not None else 'unknown'} · purpose: {purpose or 'unavailable'}"
+            )
 
 
 def _grant_network(
@@ -1707,127 +1853,43 @@ def _grant_network(
             confidence_col=spec["confidence"],
             match_source_col=spec["match_source"],
         )
-        incoming_source = _indexed_incoming_grant_rows_sql(conn, ein)
-        metrics["grants_paid"] = _num(conn.execute(
-            f"""SELECT SUM(COALESCE(total_amount,0)) FROM {resolved}
-                WHERE grantor_ein = ? AND COALESCE(total_amount,0) > 0
-                  {outgoing_year_clause}""",
-            [ein, *outgoing_year_params],
-        ).fetchone()[0])
-        if incoming_source:
-            incoming_rows_sql, incoming_params = incoming_source
-            metrics["grants_received"] = _num(conn.execute(
-                f"SELECT SUM(COALESCE(total_amount,0)) FROM ({incoming_rows_sql}) incoming_rows",
-                incoming_params,
-            ).fetchone()[0])
-        metrics["grant_match_warnings"] = int(conn.execute(
-            f"""SELECT COUNT(*) FROM {resolved}
-                WHERE grantor_ein = ? AND COALESCE(total_amount,0) > 0
-                  {outgoing_year_clause}
-                  AND (COALESCE(warning_flags,'') <> '' OR COALESCE(match_status,'') IN
-                    ('unresolved','conflicting_ein_match','reported_ein_not_found_name_matched'))""",
-            [ein, *outgoing_year_params],
-        ).fetchone()[0] or 0)
-        outgoing_sql = f"""
-        SELECT
-          TRIM({ein_col}) AS target_ein,
-          MAX(COALESCE(NULLIF(TRIM({name_col}),''), NULLIF(TRIM(recipient_reported_name),''))) AS target_name,
-          SUM(COALESCE(total_amount,0)) AS amount,
-          COUNT(*) AS row_count,
-          MIN(tax_year), MAX(tax_year)
-        FROM {resolved}
-        WHERE grantor_ein = ? AND COALESCE(total_amount,0) > 0 AND {trusted}
-          {outgoing_year_clause}
-        GROUP BY TRIM({ein_col})
-        ORDER BY amount DESC
-        LIMIT 60
-        """
-        outgoing = list(conn.execute(outgoing_sql, [ein, *outgoing_year_params]))
-        outgoing_year_amounts: Dict[str, Dict[int, float]] = defaultdict(dict)
-        outgoing_eins = [_text(row[0]).strip() for row in outgoing if _text(row[0]).strip()]
-        if outgoing_eins:
-            placeholders = ",".join("?" for _ in outgoing_eins)
-            yearly_sql = f"""
-            SELECT TRIM({ein_col}), tax_year, SUM(COALESCE(total_amount,0))
+        # Both branches start with indexed EIN lookups. Compare counterparties
+        # before limiting the map, including pairs below either top-N cutoff.
+        columns = _object_columns(conn, resolved)
+        source_id = "grant_id" if "grant_id" in columns else "NULL"
+        filing = "filing_id" if "filing_id" in columns else "NULL"
+        incoming = _indexed_incoming_grant_rows_sql(conn, ein, provenance=True)
+        params = [ein, *outgoing_year_params]
+        metrics["grants_paid"], metrics["grant_match_warnings"] = conn.execute(f"""
+            SELECT COALESCE(SUM(total_amount),0),
+                   COUNT(CASE WHEN COALESCE(warning_flags,'') <> '' OR COALESCE(match_status,'') IN
+                      ('unresolved','conflicting_ein_match','reported_ein_not_found_name_matched') THEN 1 END)
             FROM {resolved}
-            WHERE grantor_ein = ? AND COALESCE(total_amount,0) > 0 AND {trusted}
-              {outgoing_year_clause}
-              AND tax_year IS NOT NULL AND TRIM({ein_col}) IN ({placeholders})
-            GROUP BY TRIM({ein_col}), tax_year
-            """
-            for target_ein, tax_year, year_amount in conn.execute(
-                yearly_sql, [ein, *outgoing_year_params, *outgoing_eins]
-            ):
-                try:
-                    outgoing_year_amounts[_text(target_ein).strip()][int(tax_year)] = _num(year_amount)
-                except (TypeError, ValueError):
-                    continue
-        for target_ein, target_name, amount, count, min_year, max_year in outgoing:
-            year_text = str(max_year) if min_year == max_year else f"{min_year}-{max_year}"
-            _add_connection(
-                connections,
-                subject_ein=ein,
-                ein=target_ein,
-                name=target_name,
-                relationship="Grant paid",
-                evidence=f"{count} grant row(s), {_money(amount)}, {year_text}",
-                amount=amount,
-                year=max_year,
-                min_year=min_year,
-                max_year=max_year,
-                year_amounts=outgoing_year_amounts.get(_text(target_ein).strip()),
-                occurrences=count,
-            )
-
-        incoming = []
-        incoming_rows_sql = ""
-        incoming_params: List = []
-        if incoming_source:
-            incoming_rows_sql, incoming_params = incoming_source
-            incoming_sql = f"""
-            SELECT grantor_ein, MAX(grantor_name), SUM(COALESCE(total_amount,0)), COUNT(*),
-                   MIN(tax_year), MAX(tax_year)
-            FROM ({incoming_rows_sql}) incoming_rows
-            GROUP BY grantor_ein
-            ORDER BY SUM(COALESCE(total_amount,0)) DESC
-            LIMIT 60
-            """
-            incoming = list(conn.execute(incoming_sql, incoming_params))
-        incoming_year_amounts: Dict[str, Dict[int, float]] = defaultdict(dict)
-        incoming_eins = [_text(row[0]).strip() for row in incoming if _text(row[0]).strip()]
-        if incoming_eins:
-            placeholders = ",".join("?" for _ in incoming_eins)
-            yearly_sql = f"""
-            SELECT grantor_ein, tax_year, SUM(COALESCE(total_amount,0))
-            FROM ({incoming_rows_sql}) incoming_rows
-            WHERE tax_year IS NOT NULL AND grantor_ein IN ({placeholders})
-            GROUP BY grantor_ein, tax_year
-            """
-            for grantor_ein, tax_year, year_amount in conn.execute(
-                yearly_sql, [*incoming_params, *incoming_eins]
-            ):
-                try:
-                    incoming_year_amounts[_text(grantor_ein).strip()][int(tax_year)] = _num(year_amount)
-                except (TypeError, ValueError):
-                    continue
-        for grantor_ein, grantor_name, amount, count, min_year, max_year in incoming:
-            year_text = str(max_year) if min_year == max_year else f"{min_year}-{max_year}"
-            _add_connection(
-                connections,
-                subject_ein=ein,
-                ein=grantor_ein,
-                name=grantor_name,
-                relationship="Grant received",
-                evidence=f"{count} grant row(s), {_money(amount)}, {year_text}",
-                amount=amount,
-                year=max_year,
-                min_year=min_year,
-                max_year=max_year,
-                year_amounts=incoming_year_amounts.get(_text(grantor_ein).strip()),
-                occurrences=count,
-            )
+            WHERE grantor_ein=? AND total_amount>0 {outgoing_year_clause}
+        """, params).fetchone()
+        flows = f"""
+            SELECT TRIM({ein_col}) AS peer,
+                   COALESCE(NULLIF(TRIM({name_col}),''), TRIM(recipient_reported_name)) AS name,
+                   'Grant paid' AS direction, tax_year,total_amount,{filing} AS fid,{source_id} AS gid
+              FROM {resolved}
+             WHERE grantor_ein=? AND total_amount>0 AND {trusted} {outgoing_year_clause}"""
+        if incoming:
+            sql, values = incoming
+            flows += f"""
+                UNION ALL
+                SELECT TRIM(grantor_ein),grantor_name,'Grant received',tax_year,total_amount,filing_id,grant_id
+                  FROM ({sql})"""
+            params.extend(values)
+        else:
+            metrics["grant_coverage"] = "Incoming identity data unavailable. Reciprocal grants could not be checked."
+        grouped = conn.execute(f"""
+            SELECT peer,MAX(name),direction,tax_year,SUM(total_amount),COUNT(*),fid,MIN(gid)
+              FROM ({flows}) GROUP BY peer,direction,tax_year,fid ORDER BY peer
+        """, params)
+        _collect_grant_connections(grouped, ein, connections, metrics)
     else:
         grants = _object_ref(conn, "grants_compat_v1")
+        metrics["grant_coverage"] = "No resolved grant identities. Both network grant checks were skipped."
         if grants:
             filing_ids = [
                 row.get("filing_id")
@@ -1842,14 +1904,19 @@ def _grant_network(
                 ).fetchone()[0])
                 sql = f"""
                 SELECT recipient_ein, recipient_name,
-                       SUM(COALESCE(cash_amount,0) + COALESCE(noncash_amount,0)), COUNT(*)
+                       SUM(COALESCE(cash_amount,0) + COALESCE(noncash_amount,0)), COUNT(*), COUNT(*) OVER()
                 FROM {grants}
                 WHERE filing_id IN ({placeholders})
                 GROUP BY recipient_ein, recipient_name
                 ORDER BY 3 DESC
-                LIMIT 60
+                LIMIT {_NETWORK_DETAIL_LIMIT}
                 """
-                for target_ein, target_name, amount, count in conn.execute(sql, filing_ids):
+                for target_ein, target_name, amount, count, total in conn.execute(sql, filing_ids):
+                    if total > _NETWORK_DETAIL_LIMIT:
+                        metrics["grant_coverage"] = (
+                            f"Only the largest {_NETWORK_DETAIL_LIMIT} of {total:,} reported recipient groups are loaded. "
+                            "No resolved grant identities. Both network grant checks were skipped."
+                        )
                     _add_connection(
                         connections,
                         subject_ein=ein,
@@ -1859,12 +1926,34 @@ def _grant_network(
                         evidence=f"{count} grant row(s), {_money(amount)}; recipient identity is not enhanced",
                         amount=amount,
                         occurrences=count,
+                        scored_relationship=False,
                     )
-    metrics["grant_counterparties"] = sum(
+    metrics["grant_counterparties"] = metrics.get("one_way_omitted", 0) + sum(
         1 for item in connections.values()
         if any(rel.startswith("Grant ") for rel in item["relationships"])
     )
     return metrics
+
+
+_SCHEDULE_R_DETAILS = (
+    "direct_controlling_entity_name_line1_txt", "direct_controlling_entity_name_line2_txt",
+    "direct_controlling_nacd", "primary_activities_txt", "total_income_amt",
+    "end_of_year_assets_amt", "ownership_pct",
+)
+
+
+def _schedule_r_detail(attributes):
+    details = []
+    controller = " ".join(_text(attributes.get(key)).strip() for key in _SCHEDULE_R_DETAILS[:2]).strip()
+    if controller:
+        details.append(f"Direct controller: {controller}")
+    for key, label in zip(_SCHEDULE_R_DETAILS[2:], (
+        "Direct control code", "Activities", "Total income", "Year-end assets", "Ownership (as filed)",
+    )):
+        value = attributes.get(key)
+        if value not in (None, ""):
+            details.append(f"{label}: {_money(value) if key.endswith('_amt') else value}")
+    return details
 
 
 def _schedule_r_network(conn, ein: str, years: List[Dict], connections: Dict[str, Dict]) -> Dict:
@@ -1879,26 +1968,29 @@ def _schedule_r_network(conn, ein: str, years: List[Dict], connections: Dict[str
     year_for_filing = {row.get("filing_id"): row.get("tax_year") for row in years}
     placeholders = ",".join("?" for _ in filing_ids)
     name_sql = _org_names.business_name_sql("related_name_line1", "related_name_line2")
+    columns = _object_columns(conn, table)
+    extras = ", ".join(key if key in columns else "NULL" for key in _SCHEDULE_R_DETAILS)
     sql = f"""
     SELECT filing_id, related_ein, {name_sql},
            relationship_category, controlled_organization_ind,
-           transaction_type_txt, COALESCE(involved_amt,0)
+           transaction_type_txt, involved_amt, {extras}
     FROM {table}
     WHERE filing_id IN ({placeholders})
-    LIMIT 500
     """
     row_count = 0
     unrelated_count = 0
     amount_total = 0.0
-    for filing_id, related_ein, name, category, controlled, transaction_type, amount in conn.execute(sql, filing_ids):
+    for filing_id, related_ein, name, category, controlled, transaction_type, amount, *details in conn.execute(sql, filing_ids):
         is_unrelated_partnership = _text(category).strip().casefold() == "unrelated taxable partnership"
-        evidence_bits = [_text(category)]
+        year = year_for_filing.get(filing_id)
+        evidence_bits = [f"{year or 'Undated'} · {_text(category)} · filing {filing_id}"]
+        evidence_bits.extend(_schedule_r_detail(dict(zip(_SCHEDULE_R_DETAILS, details))))
         if _yes(controlled):
             evidence_bits.append("controlled organization")
         if transaction_type:
             evidence_bits.append(_text(transaction_type))
-        if _num(amount):
-            evidence_bits.append(_money(amount))
+        if amount not in (None, ""):
+            evidence_bits.append("Transaction amount: " + _money(amount))
         _add_connection(
             connections,
             subject_ein=ein,
@@ -1907,7 +1999,8 @@ def _schedule_r_network(conn, ein: str, years: List[Dict], connections: Dict[str
             relationship="Schedule R (unrelated partnership)" if is_unrelated_partnership else "Schedule R",
             evidence="; ".join(evidence_bits),
             amount=amount,
-            year=year_for_filing.get(filing_id),
+            year=year,
+            filing_id=filing_id,
             scored_relationship=(
                 _text(category) in {"Related Tax-Exempt Org", "Related Taxable Corporation/Trust",
                                     "Related Taxable Partnership"}
@@ -1924,6 +2017,10 @@ def _schedule_r_network(conn, ein: str, years: List[Dict], connections: Dict[str
         "schedule_r_unrelated_partnerships": unrelated_count,
         "schedule_r_amount": amount_total,
     }
+
+
+def _role_years(years):
+    return {int(value) for value in _text(years).split(",") if re.fullmatch(r"[12]\d{3}", value)}
 
 
 def _shared_people_network(conn, ein: str, connections: Dict[str, Dict]) -> Dict:
@@ -1947,7 +2044,7 @@ def _shared_people_network(conn, ein: str, connections: Dict[str, Dict]) -> Dict
             continue
         sources.append((people, name_col, role_label))
         subject_sql = f"""
-        SELECT UPPER(p.{name_col}) AS person_key, MAX(p.{name_col}), COUNT(*)
+        SELECT UPPER(p.{name_col}) AS person_key, MAX(p.{name_col}), GROUP_CONCAT(DISTINCT c.tax_year)
         FROM {people} p
         JOIN {canonical} c ON c.filing_id = p.filing_id
         WHERE c.ein = ? AND COALESCE(TRIM(p.{name_col}),'') <> ''
@@ -1955,17 +2052,17 @@ def _shared_people_network(conn, ein: str, connections: Dict[str, Dict]) -> Dict
         ORDER BY COUNT(*) DESC
         LIMIT 18
         """
-        for raw_key, display_name, _subject_rows in conn.execute(subject_sql, [ein]):
+        for raw_key, display_name, dates in conn.execute(subject_sql, [ein]):
             person_key = _person_key(raw_key)
             if not person_key:
                 continue
             candidate = candidates.setdefault(person_key, {
                 "display_name": _text(display_name).strip(),
                 "query_keys": set(),
-                "subject_roles": set(),
+                "subject_roles": defaultdict(set),
             })
             candidate["query_keys"].add(_text(raw_key))
-            candidate["subject_roles"].add(role_label)
+            candidate["subject_roles"][role_label].update(_role_years(dates))
 
     # Preserve the per-name 11-organization cap. Each branch can stop at
     # the cap and uses the existing UPPER(name) index. Batch the branches
@@ -2005,10 +2102,12 @@ def _shared_people_network(conn, ein: str, connections: Dict[str, Dict]) -> Dict
         query_keys = sorted(candidate["query_keys"])
         placeholders = ",".join("?" for _ in query_keys)
 
-        subject_roles = ", ".join(sorted(candidate["subject_roles"]))
+        subject_roles = ", ".join(f"{role} ({_year_values_text(dates)})"
+                                  for role, dates in sorted(candidate["subject_roles"].items()))
+        subject_dates = set().union(*candidate["subject_roles"].values())
         for people, name_col, role_label in matched[person_key]:
             other_sql = f"""
-            SELECT c.ein, MAX(r.org_name), COUNT(DISTINCT c.tax_year), MAX(c.tax_year), MAX(p.{name_col})
+            SELECT c.ein, MAX(r.org_name), GROUP_CONCAT(DISTINCT c.tax_year), MAX(p.{name_col})
             FROM {people} p
             JOIN {canonical} c ON c.filing_id = p.filing_id
             JOIN {returns} r ON r.filing_id = c.filing_id
@@ -2017,9 +2116,12 @@ def _shared_people_network(conn, ein: str, connections: Dict[str, Dict]) -> Dict
             ORDER BY MAX(c.tax_year) DESC
             LIMIT 12
             """
-            for other_ein, other_name, year_count, max_year, matched_name in conn.execute(
+            for other_ein, other_name, dates, matched_name in conn.execute(
                 other_sql, [*query_keys, ein]
             ):
+                other_dates = _role_years(dates)
+                common_dates = subject_dates & other_dates
+                overlap = f"Shared filing years: {_year_values_text(common_dates)}" if common_dates else "No shared year established"
                 _add_connection(
                     connections,
                     subject_ein=ein,
@@ -2030,10 +2132,10 @@ def _shared_people_network(conn, ein: str, connections: Dict[str, Dict]) -> Dict
                         "Name-only candidate; Form 990 does not provide a unique person identifier. "
                         f"{_text(matched_name) or candidate['display_name']} appears for this filer as "
                         f"{subject_roles} and for the other organization as {role_label} "
-                        f"({year_count} other filing year(s))."
+                        f"({_year_values_text(other_dates)}). {overlap}."
                     ),
-                    year=max_year,
-                    occurrences=year_count,
+                    role_years=common_dates,
+                    occurrences=len(other_dates),
                     scored_relationship=False,
                 )
                 shared_keys.add(person_key)
@@ -2099,6 +2201,7 @@ def _shared_address_network(conn, ein: str, connections: Dict[str, Dict]) -> Dic
                 relationship="Shared address",
                 evidence=f"Exact normalized address: {address_label}",
                 occurrences=identity_count,
+                scored_relationship=False,
             )
             shared_keys.add(f"{street_norm}|{zip5 or city}|{state}")
     return {"shared_addresses": len(shared_keys), "shared_address_hubs_suppressed": suppressed_hubs}
@@ -2112,7 +2215,7 @@ def _contractor_network(conn, ein: str, connections: Dict[str, Dict]) -> Dict:
     contractor = _org_names.contractor_sql(conn, "vc")
     sql = f"""
     SELECT {contractor} AS full_name, SUM(COALESCE(vc.compensation_amt,0)), COUNT(*),
-           MIN(c.tax_year), MAX(c.tax_year), MIN(vc.contractor_name)
+           GROUP_CONCAT(DISTINCT c.tax_year), MIN(vc.contractor_name)
     FROM {contractors} vc
     JOIN {canonical} c ON c.filing_id = vc.filing_id
     WHERE c.ein = ? AND COALESCE(TRIM({contractor}),'') <> ''
@@ -2121,9 +2224,10 @@ def _contractor_network(conn, ein: str, connections: Dict[str, Dict]) -> Dict:
     LIMIT 20
     """
     vendor_names = []
-    for vendor_name, amount, count, min_year, max_year, first in conn.execute(sql, [ein]):
-        vendor_names.append((_text(vendor_name), first))
-        year_text = str(max_year) if min_year == max_year else f"{min_year}-{max_year}"
+    for vendor_name, amount, count, dates, first in conn.execute(sql, [ein]):
+        vendor_dates = _role_years(dates)
+        vendor_names.append((_text(vendor_name), first, vendor_dates))
+        year_text = _year_values_text(vendor_dates)
         _add_connection(
             connections,
             subject_ein=ein,
@@ -2131,7 +2235,8 @@ def _contractor_network(conn, ein: str, connections: Dict[str, Dict]) -> Dict:
             relationship="Contractor",
             evidence=f"{count} payment row(s), {_money(amount)}, {year_text}",
             amount=amount,
-            year=max_year,
+            role_years=vendor_dates,
+            scored_relationship=False,
             occurrences=count,
         )
 
@@ -2150,7 +2255,7 @@ def _contractor_network(conn, ein: str, connections: Dict[str, Dict]) -> Dict:
         indexed = check_full and query_name_index.attach(conn)
         if indexed:
             match += " AND " + query_name_index.candidate_filter("vw_contractors", "vc")
-        for vendor_name, first in vendor_names[:12]:
+        for vendor_name, first, vendor_dates in vendor_names[:12]:
             params = [first, first, ein]
             if check_full:
                 params.append(vendor_name)
@@ -2168,7 +2273,7 @@ def _contractor_network(conn, ein: str, connections: Dict[str, Dict]) -> Dict:
                 suppressed_hubs += 1
                 continue
             match_sql = f"""
-            SELECT c.ein, MAX(r.org_name), COUNT(*), MAX(c.tax_year)
+            SELECT c.ein, MAX(r.org_name), COUNT(*), GROUP_CONCAT(DISTINCT c.tax_year)
             FROM {raw} vc
             JOIN {canonical} c ON c.filing_id = vc.filing_id
             JOIN {returns} r ON r.filing_id = c.filing_id
@@ -2177,15 +2282,18 @@ def _contractor_network(conn, ein: str, connections: Dict[str, Dict]) -> Dict:
             ORDER BY MAX(c.tax_year) DESC
             LIMIT 10
             """
-            for other_ein, other_name, rows_count, max_year in conn.execute(match_sql, params):
+            for other_ein, other_name, rows_count, dates in conn.execute(match_sql, params):
+                other_dates = _role_years(dates)
                 _add_connection(
                     connections,
                     subject_ein=ein,
                     ein=other_ein,
                     name=other_name,
                     relationship="Shared contractor",
-                    evidence=f"Both organizations reported contractor {_text(vendor_name)}",
-                    year=max_year,
+                    evidence=(f"Both organizations reported contractor {_text(vendor_name)} · "
+                              f"filer {_year_values_text(vendor_dates)} · other {_year_values_text(other_dates)}"),
+                    role_years=vendor_dates & other_dates,
+                    scored_relationship=False,
                     occurrences=rows_count,
                 )
                 shared += 1
@@ -2213,7 +2321,7 @@ def _grant_paths(conn, ein: str, connections: Dict[str, Dict]) -> List[Dict]:
     first_hops = sorted(
         (
             item for item in connections.values()
-            if item.get("ein") and "Grant paid" in item.get("relationships", set())
+            if item.get("ein") and "Grant paid" in _connection_scored_relationships(item)
         ),
         key=_dated_first_hop_total,
         reverse=True,
@@ -2261,10 +2369,9 @@ def _grant_paths(conn, ein: str, connections: Dict[str, Dict]) -> List[Dict]:
             for second_ein, tax_year, year_amount, year_rows in conn.execute(
                 yearly_sql, [first["ein"], *second_eins]
             ):
-                try:
-                    year_n = int(tax_year)
-                except (TypeError, ValueError):
+                if not re.fullmatch(r"[12]\d{3}", str(tax_year)):
                     continue
+                year_n = int(tax_year)
                 second_key = _text(second_ein).strip()
                 second_year_amounts[second_key][year_n] = _num(year_amount)
                 second_year_rows[second_key][year_n] = int(year_rows or 0)
@@ -2292,7 +2399,11 @@ def _grant_paths(conn, ein: str, connections: Dict[str, Dict]) -> List[Dict]:
             qualifying_amount = sum(second_amounts[year] for year in qualifying_second_years)
             qualifying_rows = sum(second_rows.get(year, 0) for year in qualifying_second_years)
             returns_to_subject = second_key == ein
-            chronology_supported = bool(qualifying_pairs)
+            chronology_supported = any(y2 > y1 for y1, y2 in qualifying_pairs)
+            material = any(
+                min(first_year_amounts[y1], second_amounts[y2]) >= _FLOW_REVIEW_MINIMUM
+                for y1, y2 in qualifying_pairs if y2 > y1
+            )
             paths.append({
                 "via_ein": first["ein"],
                 "via_name": first.get("name"),
@@ -2329,13 +2440,14 @@ def _grant_paths(conn, ein: str, connections: Dict[str, Dict]) -> List[Dict]:
                 "second_max_year": max(actual_second_years) if actual_second_years else max_year,
                 "returns_to_subject": returns_to_subject,
                 "chronology_supported": chronology_supported,
+                "material_ordered_pair": material,
             })
     paths.sort(key=lambda p: (
         not (p["returns_to_subject"] and p["chronology_supported"]),
         not p["returns_to_subject"],
         -p["amount"],
     ))
-    return paths[:20]
+    return paths
 
 
 def _connection_rank(item: Dict) -> Tuple:
@@ -2370,22 +2482,29 @@ def _build_network(conn, ein: str, years: List[Dict], *, grant_consistency=None)
     contaminated_years = {
         int(year) for year, summary in grant_consistency.items() if summary.get("inflated")
     }
-    metrics.update(_grant_network(conn, ein, years, connections, contaminated_years))
     metrics.update(_schedule_r_network(conn, ein, years, connections))
     metrics.update(_shared_people_network(conn, ein, connections))
     metrics.update(_shared_address_network(conn, ein, connections))
     metrics.update(_contractor_network(conn, ein, connections))
+    metrics.update(_grant_network(conn, ein, years, connections, contaminated_years))
     paths = _grant_paths(conn, ein, connections)
     ranked = sorted(connections.values(), key=_connection_rank, reverse=True)
-    metrics["connected_entities"] = len(ranked)
+    metrics["connected_entities"] = len(ranked) + metrics.get("one_way_omitted", 0)
     metrics["multi_signal_entities"] = sum(
         1 for item in ranked if len(_connection_scored_relationships(item)) >= 2
     )
+    # Keep every eligible multi-signal connection available for detection
+    # and drill-down, even when more than 250 others outrank it.
+    retained = ranked[:_NETWORK_DETAIL_LIMIT] + [
+        item for item in ranked[_NETWORK_DETAIL_LIMIT:]
+        if len(_connection_scored_relationships(item)) >= 2
+    ]
+    _grant_source_samples(conn, ein, retained)
     return {
-        "connections": ranked[:50],
+        "connections": retained,
         "paths": paths,
         "metrics": metrics,
-        "truncated": len(ranked) > 50,
+        "truncated": metrics["connected_entities"] > len(retained),
     }
 
 
@@ -2400,84 +2519,78 @@ def _year_values_text(years) -> str:
     )
 
 
+def _reciprocal_years(paid, received):
+    """Test materiality in each window before unioning years, counting each year just once."""
+    paid_years, received_years = set(), set()
+    strongest = 0
+    for start in set(paid) | set(received):
+        window = range(start, start + _GRANT_FLOW_WINDOW_YEARS + 1)
+        smaller = min(sum(amounts.get(year, 0) for year in window) for amounts in (paid, received))
+        if smaller >= _FLOW_REVIEW_MINIMUM:
+            paid_years.update(set(paid).intersection(window))
+            received_years.update(set(received).intersection(window))
+            strongest = max(strongest, smaller)
+    return paid_years, received_years, strongest
+
+
 def _network_indicators(network: Dict, latest_year) -> List[Dict]:
+    """One lead per counterparty. The illustrative two-hop sample never adds points."""
     indicators = []
-    connections = network.get("connections") or []
-    reciprocal = []
-    for item in connections:
-        if not {"Grant paid", "Grant received"}.issubset(item.get("relationships", set())):
+    for item in network.get("connections") or []:
+        peer = item.get("ein")
+        if not peer:
             continue
-        by_type = item.get("year_amounts_by_type") or {}
-        paid_by_year = by_type.get("Grant paid") or {}
-        received_by_year = by_type.get("Grant received") or {}
-        qualifying_pairs = [
-            (int(paid_year), int(received_year))
-            for paid_year in paid_by_year
-            for received_year in received_by_year
-            if abs(int(paid_year) - int(received_year)) <= _GRANT_FLOW_WINDOW_YEARS
-        ]
-        if not qualifying_pairs:
+        roles = item.get("scored_years") or {}
+        flows = item.get("year_amounts_by_type") or {}
+        scored = _connection_scored_relationships(item)
+        paid = flows.get("Grant paid", {}) if "Grant paid" in scored else {}
+        received = flows.get("Grant received", {}) if "Grant received" in scored else {}
+        outgoing, incoming, strongest = _reciprocal_years(paid, received)
+        related = roles.get("Schedule R", set())
+        overlap = {year for year in related
+                   if max(paid.get(year, 0), received.get(year, 0)) >= _FLOW_REVIEW_MINIMUM}
+        if not strongest and not overlap:
             continue
-        paid_years = sorted({pair[0] for pair in qualifying_pairs})
-        received_years = sorted({pair[1] for pair in qualifying_pairs})
-        reciprocal.append({
-            "item": item,
-            "paid_years": paid_years,
-            "received_years": received_years,
-            "paid": sum(_num(paid_by_year[year]) for year in paid_years),
-            "received": sum(_num(received_by_year[year]) for year in received_years),
-        })
-    for match in reciprocal[:3]:
-        item = match["item"]
-        paid = match["paid"]
-        received = match["received"]
-        severity = "High" if min(paid, received) >= 100_000 else "Medium"
-        indicators.append(_indicator(
-            severity,
-            "Network",
-            "Reciprocal grant relationship",
-            latest_year,
-            f"{item.get('name')} ({item.get('ein') or 'no EIN'}) appears in both directions within two years: paid {_money(paid)} in {_year_values_text(match['paid_years'])} and received {_money(received)} in {_year_values_text(match['received_years'])}.",
-            "Reciprocal funding can be legitimate, but it is a concrete circular-flow lead that warrants purpose and timing review.",
-            "Compare grant purposes, dates, decision-makers, related-party status, and whether funds returned directly or through intermediaries.",
-        ))
-
-    overlaps = []
-    financial = {"Grant paid", "Grant received", "Contractor"}
-    identity = {
-        "Schedule R", "Shared officer", "Shared employee/key person",
-        "Shared person name", "Shared address",
-    }
-    for item in connections:
-        strong_relationships = item.get("scored_relationships", item.get("relationships", set()))
-        if item["relationships"] & financial and strong_relationships & identity:
-            overlaps.append(item)
-    for item in overlaps[:4]:
-        indicators.append(_indicator(
-            "Medium",
-            "Network",
-            "Financial flow overlaps an identity or control link",
-            latest_year,
-            f"{item.get('name')} is linked by {', '.join(sorted(item['relationships']))}.",
-            "Multiple independent relationship types provide stronger related-party evidence than a name-only match.",
-            "Review the underlying filings, amounts, roles, addresses, approvals, and conflict-of-interest disclosures.",
-        ))
-
-    circular_paths = [
-        path for path in (network.get("paths") or [])
-        if path.get("returns_to_subject") and path.get("chronology_supported")
-    ]
-    if circular_paths:
-        top = circular_paths[0]
-        indicators.append(_indicator(
-            "High",
-            "Network",
-            "Chronologically plausible two-step grant return",
-            latest_year,
-            f"The filer paid {top.get('via_name')} {_money(top.get('first_hop_amount'))} in {_year_values_text(top.get('qualifying_first_years'))}; that intermediary reported {_money(top.get('amount'))} back to the filer in {_year_values_text(top.get('qualifying_second_years'))} across {top.get('rows')} qualifying row(s).",
-            "The ordering makes this an actionable circular-funding lead, although it does not establish that the same dollars returned.",
-            "Inspect every grant row in the path, purposes, dates, restrictions, and governing-person overlap before drawing a conclusion.",
-        ))
+        outgoing.update(overlap.intersection(paid))
+        incoming.update(overlap.intersection(received))
+        years = sorted(outgoing | incoming)
+        facts = []
+        if outgoing:
+            facts.append(f"paid {_money(sum(paid[y] for y in outgoing))} in {_year_values_text(outgoing)}")
+        if incoming:
+            facts.append(f"received {_money(sum(received[y] for y in incoming))} in {_year_values_text(incoming)}")
+        evidence = f"{item.get('name')} ({peer}) · filer " + " and ".join(facts) + "."
+        if strongest:
+            evidence += " At least $10,000 each way within two tax years."
+            if outgoing.intersection(incoming):
+                evidence += " A shared tax year cannot establish payment order."
+        if overlap:
+            evidence += f" The same EIN appears as related on Schedule R in {_year_values_text(overlap)}."
+        lead = _indicator(
+            "High" if strongest >= 100_000 else "Medium", "Network",
+            "Reciprocal grant relationship" if strongest else "Financial flow overlaps an identity or control link",
+            max(years), evidence,
+            "Compare the awards and approvals. Tax years alone cannot show that the same funds returned."
+            if strongest else "The filer identifies the grant counterparty as related in a payment year.",
+            "Check the reported and resolved EINs. Compare grant purposes, restrictions, payment dates, "
+            "common decision-makers, recusals and independent approvals against both filings.",
+        )
+        ids, links = set(), set()
+        for role, dates in (("Grant paid", outgoing), ("Grant received", incoming), ("Schedule R", overlap)):
+            for year in dates:
+                for fid in item.get("filings", {}).get(role, {}).get(year, ()):
+                    ids.add(fid)
+                    if role == "Grant received":
+                        link = _risk_queue.source_url(peer, fid)
+                        if link:
+                            links.add(link)
+        lead.update(
+            network_ein=peer, network_years=years, filing_ids=sorted(ids), source_urls=sorted(links),
+            track="Investigate", confidence="Medium",
+            alternative="Independent awards, cost sharing or a documented fiscal sponsorship can explain the pattern.",
+            resolution="Reconcile the award agreements, bank dates and minutes with each payment and its purpose.",
+        )
+        indicators.append(lead)
     return indicators
 
 
@@ -2540,18 +2653,34 @@ def _external_indicators(external: Dict, years: List[Dict]) -> List[Dict]:
                 continue
             severity = "High" if high else "Medium"
             audit_year = general.get("audit_year") or _text(general.get("fy_end_date"))[:4]
-            match_label = "primary EIN" if report.get("ein_match") == "primary_ein" else "additional EIN"
+            primary = report.get("ein_match") == "primary_ein"
+            match_label = "primary EIN" if primary else "additional or unconfirmed EIN"
+            repeats = []
+            for finding in _fac_finding_groups([report]):
+                if "Repeat finding" not in finding["flags"]:
+                    continue
+                awards = ", ".join(finding["award_references"]) or "unidentified"
+                status = "plan on file" if any(finding["actions"]) else "plan not in loaded detail"
+                repeats.append(f"{finding['reference'] or 'unnumbered'} (award {awards}, {status})")
+            repeat_text = " Repeat findings " + ", ".join(repeats) + "." if repeats else ""
+            report_id = general.get("report_id") or report.get("report_id")
             indicators.append(_indicator(
-                severity,
+                severity if primary else "Medium",
                 "Federal Audit",
-                "Federal Single Audit issues reported",
+                "Federal Single Audit issues reported" if primary else "Verify which entity the audit finding concerns",
                 audit_year,
-                f"FAC report {general.get('report_id') or report.get('report_id')} matched the {match_label}; "
-                f"federal awards expended were {_money(general.get('total_amount_expended')) or 'not stated'}; "
-                f"reported issues: {', '.join(issues)}.",
+                f"FAC report {report_id or 'ID unavailable'} matched the {match_label}. "
+                f"Federal awards expended were {_money(general.get('total_amount_expended')) or 'not stated'}. "
+                f"Reported issues include {', '.join(issues)}.{repeat_text}",
                 "FAC findings are direct audit evidence, but their scope, remediation status, and entity coverage require reading the report and corrective-action plan.",
                 "Review finding text, questioned-cost support, repeat-finding references, corrective actions, and the linked federal programs.",
             ))
+            indicators[-1].update(
+                report_id=report_id or str(audit_year), track="Investigate" if primary else "Research",
+                confidence="High" if primary else "Low", source_urls=[_fac_public_report_url(report)],
+                alternative="A consolidated report may cover other entities. A plan may have been completed since the audit.",
+                resolution="Match the program and finding to this entity. Check subsequent reports for implementation and closure.",
+            )
     elif fac.get("status") == "no_match":
         for row in years:
             threshold = _single_audit_threshold(row.get("period_start"))
@@ -2576,7 +2705,7 @@ def _external_indicators(external: Dict, years: List[Dict]) -> List[Dict]:
             "High",
             "Federal Exclusions",
             "Active SAM exclusion record returned for a FAC-linked UEI",
-            (years[0] if years else {}).get("tax_year"),
+            None,
             f"SAM returned {len(exclusions)} exclusion record(s) for exact FAC-linked UEI(s) {ueis}.",
             "The SAM exclusions API returns active records, and an exact UEI bridge is strong identity evidence; applicability can still be limited to particular programs, agencies, or dates.",
             "Verify the exclusion record's active dates, classification, excluding agency, and applicability in SAM.gov.",
@@ -2588,7 +2717,7 @@ def _external_indicators(external: Dict, years: List[Dict]) -> List[Dict]:
             "Low",
             "External Lead",
             "FEC committee name candidates require verification",
-            (years[0] if years else {}).get("tax_year"),
+            None,
             f"FEC committee search returned {len(fec.get('candidates') or [])} name/state candidate(s); FEC records do not provide a dependable EIN join.",
             "A name candidate can be a namesake, affiliated committee, or unrelated entity and is not a reporting inconsistency by itself.",
             "Verify committee IDs, addresses, treasurer, affiliation, dates, and source filings before linking activity to the nonprofit.",
@@ -2596,20 +2725,23 @@ def _external_indicators(external: Dict, years: List[Dict]) -> List[Dict]:
 
     lda = external.get("lda") or {}
     if lda.get("status") == "ok" and lda.get("clients"):
-        filing_count = sum(len(client.get("filings") or []) for client in lda.get("clients") or [])
+        filings = [f for client in lda["clients"] for f in client.get("filings") or []]
+        periods = sorted({int(f["filing_year"]) for f in filings if re.fullmatch(r"[12][0-9]{3}", str(f.get("filing_year")))})
         indicators.append(_indicator(
             "Low",
             "External Lead",
             "Federal lobbying client match",
-            (years[0] if years else {}).get("tax_year"),
-            f"The LDA search returned {len(lda.get('clients') or [])} exact/strong client match(es) with {filing_count} recent filing(s).",
+            max(periods, default=None),
+            f"The bounded LDA search returned {len(lda['clients'])} client name candidate(s) with {len(filings)} filing(s).",
             "A nonprofit may lawfully be a lobbying client even when a lobbying firm is the registrant; name matching and reporting periods still need verification.",
             "Compare client, registrant, issue areas, filing periods, and amounts with Schedule C lobbying disclosures.",
         ))
+        indicators[-1].update(evidence_years=periods, source_urls=[_lda_url(f) for f in filings],
+                              resolution="Verify the client and applicable version for each period. Check state records separately.")
     return indicators
 
 
-def _recent_people_for_screening(conn, years: List[Dict], limit: int = 8) -> List[Dict]:
+def _recent_people_for_screening(conn, years: List[Dict], limit: int = 8, *, coverage=None) -> List[Dict]:
     """Return a small exact-name set of recent filer-reported principals."""
     cte, params = ngo_core_data.filing_cte(years)
     source_specs = [
@@ -2620,22 +2752,23 @@ def _recent_people_for_screening(conn, years: List[Dict], limit: int = 8) -> Lis
         ("irs990_pf_officer_dir_trst_key_empl_info_grp", "person_nm", "Form 990-PF officer/director/trustee"),
     ]
     by_name: Dict[str, Dict] = {}
+    unavailable = []
     for table_name, name_col, role in source_specs:
         table = _object_ref(conn, table_name)
         if not table or name_col not in _object_columns(conn, table):
+            unavailable.append(table_name)
             continue
         sql = cte + f"""
         SELECT MAX(p.{name_col}), MAX(c.tax_year), COUNT(*)
-        FROM {table} p
-        JOIN candidate_filings c ON c.filing_id = p.filing_id
+        FROM candidate_filings c
+        JOIN {table} p ON c.filing_id = p.filing_id
         WHERE COALESCE(TRIM(p.{name_col}), '') <> ''
         GROUP BY UPPER(TRIM(p.{name_col}))
-        ORDER BY MAX(c.tax_year) DESC, COUNT(*) DESC
-        LIMIT ?
         """
         try:
-            rows = conn.execute(sql, [*params, max(1, min(limit, 12))]).fetchall()
+            rows = conn.execute(sql, params).fetchall()
         except Exception:
+            unavailable.append(table_name)
             continue
         for name, tax_year, occurrences in rows:
             normalized = re.sub(r"[^A-Z0-9]", "", _text(name).upper())
@@ -2650,11 +2783,11 @@ def _recent_people_for_screening(conn, years: List[Dict], limit: int = 8) -> Lis
             }
             if current is None or int(tax_year or 0) > int(current.get("tax_year") or 0):
                 by_name[normalized] = candidate
-    return sorted(
-        by_name.values(),
-        key=lambda item: (int(item.get("tax_year") or 0), item.get("occurrences") or 0),
-        reverse=True,
-    )[: max(1, min(limit, 12))]
+    if coverage is not None:
+        coverage.update(eligible=len(by_name), unavailable=unavailable)
+    return sorted(by_name.values(), key=lambda item: (
+        -int(item.get("tax_year") or 0), -item["occurrences"], item["name"],
+    ))[: max(1, min(limit, 12))]
 
 
 def _load_public_screening(conn, ein: str, years: List[Dict]) -> Dict:
@@ -2681,8 +2814,11 @@ def _screen_subjects(conn, ein, years, batch):
         organization = {"available": False, "results": [], "coverage": [], "error": "Organization screening lookup failed."}
 
     people = []
+    coverage = dict(attempted=0, failed=0)
+    candidates = _recent_people_for_screening(conn, years, coverage=coverage)
     if organization.get("available"):
-        for person in _recent_people_for_screening(conn, years):
+        for person in candidates:
+            coverage["attempted"] += 1
             try:
                 result = lookup_name_candidates(
                     person.get("name") or "",
@@ -2691,10 +2827,14 @@ def _screen_subjects(conn, ein, years, batch):
                 )
             except Exception:
                 result = {"available": False, "results": [], "coverage": [], "error": "Person screening lookup failed."}
+            if not result.get("available"):
+                coverage["failed"] += 1
             if result.get("results"):
                 people.append({"subject": person, "lookup": result})
+    coverage["skipped"] = coverage["eligible"] - coverage["attempted"]
     return {
         "available": bool(irs.get("available") or organization.get("available")),
+        "people_coverage": coverage,
         "irs": irs,
         "organization": organization,
         "people": people,
@@ -2715,7 +2855,6 @@ def _screening_coverage_keys(screening: Dict) -> Set[str]:
 
 def _screening_indicators(screening: Dict, years: List[Dict], bmf: Optional[Dict] = None) -> List[Dict]:
     indicators: List[Dict] = []
-    latest_year = (years[0] if years else {}).get("tax_year")
     irs_rows = (screening.get("irs") or {}).get("results") or []
     coverage_keys = _screening_coverage_keys(screening)
     pub78_covered = "irs_pub78" in coverage_keys
@@ -2761,15 +2900,20 @@ def _screening_indicators(screening: Dict, years: List[Dict], bmf: Optional[Dict
                 f"{latest.get('status_date') or 'unknown'}, but this partial sidecar does not include Pub. 78 and no current EO BMF status resolves the history."
             )
             why = "The revocation row is real historical evidence, but incomplete current-status coverage cannot support an adverse current-status inference."
+        try:
+            revoked_year = date.fromisoformat(str(latest.get("status_date"))[:10]).year
+        except ValueError:
+            revoked_year = None
         indicators.append(_indicator(
             severity,
             category,
             title,
-            latest_year,
+            revoked_year,
             evidence,
             why,
             "Open IRS Tax Exempt Organization Search, confirm the current determination/reinstatement record, effective dates, and whether deductible contributions are currently permitted.",
         ))
+        indicators[-1].update(snapshot=True, source_urls=[_SCREENING_SOURCE_URLS["irs_auto_revocation"]])
 
     candidate_sets = []
     org_lookup = screening.get("organization") or {}
@@ -2798,11 +2942,12 @@ def _screening_indicators(screening: Dict, years: List[Dict], bmf: Optional[Dict
             "Low",
             "External Lead",
             "OFAC or HHS exclusion name candidates require identity verification",
-            latest_year,
+            None,
             f"Exact conservative name matching returned {total} candidate(s) across {', '.join(datasets)}; {exact_locations} also matched all requested organization location fields.",
             "Even an exact normalized name is not identity proof. Common names, aliases, historical addresses, and list scope can produce false matches; HHS-OIG specifically requires online EIN/SSN verification.",
             "Compare source identifiers, aliases, addresses, dates, program scope, and the original official record before treating any candidate as a match.",
         ))
+        indicators[-1].update(snapshot=True, source_urls=[_SCREENING_SOURCE_URLS.get(k) for k in datasets])
     return indicators
 
 
@@ -2823,6 +2968,8 @@ def _load_indexed_network(ein: str, years: List[Dict]) -> Dict:
             max_tax_year=max(tax_years) if tax_years else None,
             outgoing_limit=500,
             incoming_limit=500,
+            include_unscored=True,
+            context_limit=100,
             shared_target_limit=100,
             shared_edge_limit=500,
         )
@@ -2878,13 +3025,16 @@ def _complete_network_names(conn, network):
                         edge[field] = label
 
 
-def _build_local_analysis(years: List[Dict]) -> Dict:
+def _build_local_analysis(years: List[Dict], *, compare_peers=False) -> Dict:
     conn = connect_ro(with_schedule_r=True)
     try:
         _attach_optional_sidecar(conn)
         ein = _text(years[0].get("ein")) if years else ""
         bmf = _load_bmf_profile(conn, ein, years) if ein else {"available": False, "matched": False}
-        governance = _load_governance_xml(ein, years) if ein else {"available": False, "records": []}
+        evidence = risk_filing_evidence.load(conn, ein, years) if ein else {}
+        governance = _risk_queue.governance(years, evidence)
+        peers = (_risk_queue.compare_peers(conn, years[0], bmf, _object_ref(conn, "org_identity"))
+                 if compare_peers and years else None)
         consistency = _grant_detail_consistency(conn, years)
         network = (_build_network(conn, ein, years, grant_consistency=consistency)
                    if ein else {"connections": [], "paths": [], "metrics": {}})
@@ -2901,6 +3051,7 @@ def _build_local_analysis(years: List[Dict]) -> Dict:
         indicators.extend(_grant_indicators(conn, years, detail_consistency=consistency))
         indicators.extend(_grant_identity_indicators(conn, years))
         indicators.extend(_contractor_indicators(conn, years))
+        indicators.extend(_officer_vendor_candidates(conn, evidence))
         indicators.extend(_related_org_indicators(conn, years))
         indicators.extend(_schedule_c_indicators(conn, years, bmf))
         indicators.extend(_schedule_l_indicators(conn, years))
@@ -2908,8 +3059,12 @@ def _build_local_analysis(years: List[Dict]) -> Dict:
         indicators.extend(_governance_indicators(governance, years))
         indicators.extend(_network_indicators(network, (years[0] if years else {}).get("tax_year")))
         indicators.extend(_screening_indicators(screening, years, bmf))
+        _risk_filing_rules.apply(indicators, years, evidence, grant_consistency=consistency)
+        _risk_queue.add_context(indicators, years, evidence, peers)
         _sort_indicators(indicators)
         return {
+            "source_status": _risk_queue.coverage(evidence),
+            "peers": peers,
             "indicators": indicators,
             "bmf": bmf,
             "governance": governance,
@@ -3008,7 +3163,7 @@ def _rows_from_report(report: Dict) -> List[Tuple]:
     if report.get("error") or report.get("search_results") is not None:
         return []
     counts = report.get("counts") or {}
-    indicators = report.get("indicators") or []
+    indicators = [i for i in report.get("leads", []) if i["track"] == "Investigate"]
     years = report.get("years") or []
     latest = years[0] if years else {}
     top = "; ".join(f"{i['severity']}: {i['title']} ({i.get('tax_year') or ''})" for i in indicators[:5])
@@ -3030,6 +3185,7 @@ def _build_report(form) -> Dict:
     if (form or {}).get("_action") == "search_org":
         return {
             "search_query": name,
+            "compare_peers": (form or {}).get("compare_peers") == "1",
             "search_results": _org_search.search(connect_ro(), name),
             "external_mode": external_mode,
             "years": [],
@@ -3050,7 +3206,7 @@ def _build_report(form) -> Dict:
     if not years:
         return {"error": f"No canonical filings found for EIN {ein}.", "years": []}
 
-    local = _build_local_analysis(years)
+    local = _build_local_analysis(years, compare_peers=(form or {}).get("compare_peers") == "1")
     external = fetch_external_checks(
         ein,
         years[0].get("org_name") or "",
@@ -3060,7 +3216,8 @@ def _build_report(form) -> Dict:
     indicators = list(local["indicators"])
     indicators.extend(_external_indicators(external, years))
     _sort_indicators(indicators)
-    counts = _severity_counts(indicators)
+    score, leads = _risk_queue.prepare(indicators, years)
+    counts = _severity_counts([lead for lead in leads if lead["track"] == "Investigate"])
     return {
         "ein": ein,
         "org_name": years[0].get("org_name"),
@@ -3073,7 +3230,10 @@ def _build_report(form) -> Dict:
         "external": external,
         "external_mode": external_mode,
         "counts": counts,
-        "risk_score": _risk_score(indicators),
+        "risk_score": score,
+        "leads": leads,
+        "source_status": local.get("source_status") or {},
+        "peers": local.get("peers"),
         "improvements": _improvement_notes(
             local.get("screening") or {},
             external,
@@ -3083,7 +3243,7 @@ def _build_report(form) -> Dict:
 
 
 def _cache_key(form) -> str:
-    release = grant_review_cache_key()
+    release = grant_review_cache_key() + ("peers|" if (form or {}).get("compare_peers") == "1" else "")
     external_mode = "live" if (form or {}).get("external_mode") == "live" else "local"
     action = _text((form or {}).get("_action")).strip() or "analyze"
     name = _org_name_search(form).casefold()
@@ -3104,8 +3264,12 @@ def run(form):
     return HEADERS, ReportRows(_rows_from_report(report), report, _cache_key(form))
 
 
+def export_headers(form):
+    return list(_risk_queue.HEADERS)
+
+
 def export_rows(form) -> Iterable[Tuple]:
-    return _rows_from_report(_report(form))
+    return _risk_queue.export(_report(form))
 
 
 def _render_search_results(report: Dict) -> str:
@@ -3130,6 +3294,7 @@ def _render_search_results(report: Dict) -> str:
                   <input type="hidden" name="qkey" value="fraud_risk_dashboard">
                   <input type="hidden" name="org_search" value="{_h(query)}">
                   <input type="hidden" name="ein" value="{_h(item.get("ein"))}">
+                  {'<input type="hidden" name="compare_peers" value="1">' if report.get("compare_peers") else ''}
                   <input type="hidden" name="external_mode" value="{_h(external_mode)}">
                   <button type="submit">Analyze</button>
                 </form>
@@ -3165,38 +3330,42 @@ def _score_band(score: int) -> str:
     return "Baseline Review Priority"
 
 
-def _indicator_cards(indicators: List[Dict]) -> str:
-    if not indicators:
-        return '<div class="empty-note">No configured indicators were triggered from the currently available data.</div>'
-    cards = []
-    for item in indicators:
-        sev = item.get("severity")
-        cards.append(f"""
-        <article class="risk-card risk-{_h(sev).lower()}">
-          <div class="risk-card-head">
-            <span class="badge">{_h(sev)}</span>
-            <span class="category">{_h(item.get("category"))}</span>
-            <span class="year">{_h(item.get("tax_year"))}</span>
-          </div>
-          <h3>{_h(item.get("title"))}</h3>
-          <p><b>Evidence:</b> {_h(item.get("evidence"))}</p>
-          <p><b>Why it matters:</b> {_h(item.get("why"))}</p>
-          <p><b>Next step:</b> {_h(item.get("next_step"))}</p>
-        </article>
-        """)
-    return "".join(cards)
+_REVIEW_CSS = (Path(__file__).resolve().parents[1] / "static" / "risk-review.css").read_text(encoding="utf-8")
+
+
+def _filing_coverage(report):
+    details = report.get("source_status") or {}
+    rows = []
+    for fid, record in details.items():
+        if record.get("status") == "unsupported":
+            continue
+        year = record.get("year") or ""
+        for key, status, version in [(fid, record["status"], "Selected"),
+                                     *((key, value, "Earlier") for key, value in record.get("prior", []))]:
+            url = _risk_queue.source_url(report["ein"], key)
+            link = (f'<a href="{_h(url)}" target="_blank" rel="noopener noreferrer">{_h(key)}</a>'
+                    if url else _h(key))
+            rows.append(f"<tr><td>{_h(year)}</td><td>{version}</td><td>{link}</td><td>{_h(status)}</td></tr>")
+    if not rows:
+        return '<p class="panel-footnote">Detailed filing comparisons unavailable for this selection.</p>'
+    return f"""<details><summary>Filing versions and evidence sources ({len(rows)})</summary>
+      <div class="table-scroll"><table class="risk-table">
+      <thead><tr><th>Year</th><th>Version</th><th>Filing</th><th>Evidence source or gap</th></tr></thead>
+      <tbody>{''.join(rows)}</tbody></table></div></details>"""
 
 
 def _year_summary_rows(years: List[Dict], indicators: List[Dict]) -> str:
     counts_by_year: Dict[int, Dict[str, int]] = defaultdict(lambda: {"High": 0, "Medium": 0, "Low": 0})
     for item in indicators:
-        year = int(item.get("tax_year") or 0)
-        if year:
-            counts_by_year[year][item.get("severity")] += 1
+        if _risk_queue.track(item) == "Investigate":
+            for year in item["years"]:
+                counts_by_year[year][item.get("severity")] += 1
     rows = []
     for row in years:
         year = int(row.get("tax_year") or 0)
         counts = counts_by_year[year]
+        flag = row.get("lobbying_activities_ind")
+        answer = "Yes" if _yes(flag) else "No" if str(flag).lower() in {"no", "n", "0", "false", "f"} else "—"
         rows.append(f"""
         <tr>
           <td>{_h(year)}</td>
@@ -3204,7 +3373,10 @@ def _year_summary_rows(years: List[Dict], indicators: List[Dict]) -> str:
           <td>{_money(row.get("total_revenue"))}</td>
           <td>{_money(row.get("total_expenses"))}</td>
           <td>{_money(row.get("grants_paid"))}</td>
-          <td>{_money(row.get("lobbying_expense"))}</td>
+          <td>{_money(row.get("government_grants")) or "—"}</td>
+          <td>{_pct(row.get("government_grants"), row.get("total_revenue")) if row.get("government_grants") is not None and _num(row.get("total_revenue")) > 0 else "—"}</td>
+          <td>{answer}</td>
+          <td>{_money(row.get("lobbying_expense")) or "—"}</td>
           <td>{counts["High"]}</td>
           <td>{counts["Medium"]}</td>
           <td>{counts["Low"]}</td>
@@ -3375,6 +3547,15 @@ def _screening_coverage_rows(screening: Dict) -> str:
 
 
 def _screening_panel(screening: Dict) -> str:
+    coverage = screening.get("people_coverage")
+    checks = ""
+    if coverage:
+        checks = (
+            f'<p class="panel-footnote">Principal name checks cover up to eight recent, distinct normalized names. '
+            f'{coverage["eligible"]} eligible · {coverage["attempted"]} attempted · '
+            f'{coverage["failed"]} unavailable · {coverage["skipped"]} skipped. '
+            f'{len(coverage["unavailable"])} source table(s) unavailable.</p>'
+        )
     if not screening.get("available"):
         errors = [
             (screening.get("irs") or {}).get("error"),
@@ -3384,6 +3565,7 @@ def _screening_panel(screening: Dict) -> str:
         return f"""
         <section class="risk-panel">
           <h3>IRS Eligibility, Revocation &amp; Sanctions Screening</h3>
+          {checks}
           <div class="source-state source-unavailable"><b>Local public-screening snapshots unavailable.</b> {_h(detail)}
           Run <code>python build_screening_sidecar.py --download</code>; no API key is required.</div>
         </section>
@@ -3477,6 +3659,7 @@ def _screening_panel(screening: Dict) -> str:
     <section class="risk-panel">
       <div class="panel-title-row"><h3>IRS Eligibility, Revocation &amp; Sanctions Screening</h3><span class="source-badge">Local official snapshots</span></div>
       {irs_html}
+      {checks}
       {candidates_html}
       {coverage_html}
       <p class="panel-footnote">IRS status rows use exact EIN. Sanctions and exclusion results are candidate retrieval, never an automatic fraud determination or final eligibility decision.</p>
@@ -3528,56 +3711,62 @@ def _network_tspans(lines: List[str], x: float, y: float, line_height: int) -> s
     return "".join(rendered)
 
 
+def _network_node(item):
+    relationships = item.get("relationships") or set()
+    scored = _connection_scored_relationships(item)
+    name = _text(item.get("name") or item.get("ein") or "Unknown")
+    label = _network_label_lines(name, width=12 if name.isupper() else 14, max_lines=2)
+    title = f"{name} · {', '.join(sorted(relationships))} · {_year_values_text(item.get('years'))}"
+    if not scored:
+        title += " · unscored context"
+    return title, label, _relationship_color(relationships, scored)
+
+
 def _network_svg(org_name: str, connections: List[Dict]) -> str:
     nodes = connections[:12]
     if not nodes:
-        return '<div class="empty-note">No bounded network connections were found in the available local sources.</div>'
-    width, height = 960, 520
-    cx, cy, radius = width / 2, height / 2, 200
+        return '<div class="empty-note">No connections were found in the available local sources.</div>'
     pieces = [
-        f'<svg class="network-map" viewBox="0 0 {width} {height}" role="img" aria-label="Relationship map centered on {_h(org_name)}">'
+        f'<svg class="network-map" viewBox="0 0 960 520" role="img" aria-label="Relationship map centered on {_h(org_name)}">',
+        '<defs><marker id="risk-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="5" '
+        'markerHeight="5" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10Z" fill="#173f5f"/></marker></defs>',
     ]
-    positions = []
-    for index, item in enumerate(nodes):
-        angle = -math.pi / 2 + (2 * math.pi * index / max(len(nodes), 1))
-        positions.append((cx + radius * math.cos(angle), cy + radius * math.sin(angle), item))
-    for x, y, item in positions:
-        color = _relationship_color(
-            item.get("relationships", set()), _connection_scored_relationships(item)
-        )
-        title = f"{item.get('name')}: {', '.join(sorted(item.get('relationships', set())))}"
-        pieces.append(
-            f'<line x1="{cx:.1f}" y1="{cy:.1f}" x2="{x:.1f}" y2="{y:.1f}" stroke="{color}" stroke-width="2.5"><title>{_h(title)}</title></line>'
-    )
     center_lines = _network_label_lines(org_name, width=18, max_lines=2)
-    center_y = cy - (7 if len(center_lines) > 1 else 1)
-    center_tspans = _network_tspans(center_lines, cx, center_y, 12)
     pieces.append(
         f'<g><title>{_h(_text(org_name))} · filer</title>'
-        f'<circle cx="{cx}" cy="{cy}" r="68" fill="#173f5f"/>'
-        f'<text x="{cx}" text-anchor="middle" class="network-center">{center_tspans}</text>'
-        f'<text x="{cx}" y="{cy + 28}" text-anchor="middle" class="network-center-sub">filer</text></g>'
+        '<circle cx="480" cy="260" r="68" fill="#173f5f"/>'
+        f'<text x="480" text-anchor="middle" class="network-center">{_network_tspans(center_lines, 480, 253, 12)}</text>'
+        '<text x="480" y="288" text-anchor="middle" class="network-center-sub">filer</text></g>'
     )
-    for x, y, item in positions:
-        relationships = item.get("relationships", set())
-        color = _relationship_color(relationships, _connection_scored_relationships(item))
-        full_label = _text(item.get("name") or item.get("ein") or "Unknown")
-        label_lines = _network_label_lines(full_label, width=15, max_lines=2)
-        label_y = y - (6 if len(label_lines) > 1 else 1)
-        label_tspans = _network_tspans(label_lines, x, label_y, 11)
-        title = f"{full_label} · {', '.join(sorted(relationships))}"
+    for index, item in enumerate(nodes):
+        angle = -math.pi / 2 + (2 * math.pi * index / len(nodes))
+        dx, dy = 335 * math.cos(angle), 200 * math.sin(angle)
+        length = math.hypot(dx, dy)
+        ux, uy = dx / length, dy / length
+        title, lines, color = _network_node(item)
+        relationships = item.get("relationships") or set()
+        markers = ' marker-start="url(#risk-arrow)"' if "Grant received" in relationships else ""
+        if "Grant paid" in relationships or "Contractor" in relationships:
+            markers += ' marker-end="url(#risk-arrow)"'
+        if not _connection_scored_relationships(item):
+            markers += ' stroke-dasharray="5 4"'
         pieces.append(
-            f'<g><title>{_h(title)}</title><circle cx="{x:.1f}" cy="{y:.1f}" r="46" fill="{color}"/>'
-            f'<text x="{x:.1f}" text-anchor="middle" class="network-node">{label_tspans}</text>'
-            f'<text x="{x:.1f}" y="{y + (21 if len(label_lines) > 1 else 15):.1f}" text-anchor="middle" class="network-node-sub">{_h(item.get("ein") or "entity")}</text></g>'
+            f'<g data-network-node=""><title>{_h(title)}</title>'
+            f'<line x1="{480+ux*71:.1f}" y1="{260+uy*71:.1f}" x2="{480+dx-ux*49:.1f}" '
+            f'y2="{260+dy-uy*49:.1f}" stroke="{color}" stroke-width="2.5"{markers}/>'
+            f'<g transform="translate({480+dx:.1f} {260+dy:.1f})"><circle r="46" fill="{color}"/>'
+            f'<text text-anchor="middle" class="network-node">{_network_tspans(lines, 0, -6, 11)}</text>'
+            f'<text y="21" text-anchor="middle" class="network-node-sub">{_h(item.get("ein") or "entity")}</text>'
+            '</g></g>'
         )
     pieces.append("</svg>")
     return "".join(pieces)
 
 
-def _relationship_badges(relationships: Set[str]) -> str:
+def _relationship_badges(relationships: Set[str], scored: Set[str]) -> str:
     return "".join(
-        f'<span class="relation-badge" style="--relation-color:{_relationship_color({relationship})}">{_h(relationship)}</span>'
+        f'<span class="relation-badge" style="--relation-color:{_relationship_color({relationship})}">'
+        f'{_h(relationship)}{" · context" if relationship not in scored else " · EIN"}</span>'
         for relationship in sorted(relationships)
     )
 
@@ -3586,15 +3775,26 @@ def _network_rows(connections: List[Dict], subject_ein: str) -> str:
     if not connections:
         return '<tr><td colspan="6" class="muted">No connections found.</td></tr>'
     rows = []
-    for item in connections[:30]:
+    for index, item in enumerate(connections):
         years = sorted(item.get("years") or [])
-        year_text = "" if not years else (str(years[0]) if len(years) == 1 else f"{years[0]}–{years[-1]}")
+        year_text = ", ".join(map(str, years)) or "No aligned date"
+        relationships = item.get("relationships") or set()
+        scored = _connection_scored_relationships(item)
+        title, lines, color = _network_node(item)
+        dates = item.get("scored_years") or {}
+        paid = dates.get("Grant paid") or (years if "Contractor" in relationships else ())
+        received = dates.get("Grant received") or ()
         amount_lines = [
             f"<div><span class=\"muted\">{_h(relationship)}:</span> {_money(amount)}</div>"
             for relationship, amount in sorted((item.get("amount_by_type") or {}).items())
             if _num(amount)
         ]
-        evidence = "<br>".join(_h(value) for value in (item.get("evidence") or [])[:4])
+        facts = item.get("evidence") or []
+        evidence = _h(facts[0]) if facts else ""
+        extra = [*facts[1:], *(item.get("grant_sources") or [])]
+        if extra:
+            details = "".join(f"<p>{_h(value)}</p>" for value in extra)
+            evidence += f"<details><summary>Source details ({len(extra)})</summary>{details}</details>"
         analyze = ""
         if item.get("ein"):
             analyze = f"""
@@ -3606,9 +3806,13 @@ def _network_rows(connections: List[Dict], subject_ein: str) -> str:
             </form>
             """
         rows.append(f"""
-        <tr>
+        <tr data-network-row="connections" data-ein="{_h(item.get('ein'))}" data-name="{_h(item.get('name'))}"
+            data-years="{' '.join(map(str, years))}" data-color="{color}" data-title="{_h(title)}"
+            data-line1="{_h(lines[0])}" data-line2="{_h(lines[1] if len(lines)>1 else '')}"
+            data-paid="{' '.join(map(str, paid))}" data-received="{' '.join(map(str, received))}"
+            data-unscored="{int(not scored)}"{' hidden' if index >= 30 else ''}>
           <td>{_h(item.get('name'))}<div class="muted">{_h(item.get('ein'))}</div></td>
-          <td data-label="Relationship">{_relationship_badges(item.get('relationships') or set())}</td>
+          <td data-label="Relationship">{_relationship_badges(relationships, scored)}</td>
           <td data-label="Years">{_h(year_text)}</td>
           <td data-label="Amounts by relationship">{''.join(amount_lines)}</td>
           <td data-label="Evidence">{evidence}</td>
@@ -3623,57 +3827,37 @@ def _grant_path_rows(paths: List[Dict], subject_ein: str) -> str:
         return ""
     rows = []
     displayed_paths = paths[:12]
-    return_count = sum(1 for path in paths if path.get("returns_to_subject"))
-    plausible_count = sum(
-        1
-        for path in paths
-        if path.get("returns_to_subject") and path.get("chronology_supported")
-    )
-    path_noun = "path" if len(paths) == 1 else "paths"
-    for path in displayed_paths:
+    for index, path in enumerate(paths):
+        first = path.get("first_years") or []
+        second = path.get("second_years") or []
         if path.get("returns_to_subject") and path.get("chronology_supported"):
-            first_years = _year_values_text(path.get("qualifying_first_years"))
-            second_years = _year_values_text(path.get("qualifying_second_years"))
-            assessment = '<span class="badge risk-path-badge">Plausible return — review lead</span>'
-        elif path.get("returns_to_subject"):
-            first_years = _year_values_text(path.get("first_years"))
-            second_years = _year_values_text(path.get("second_years"))
-            if path.get("second_max_year") and path.get("first_min_year") and path["second_max_year"] < path["first_min_year"]:
-                lead_text = "Reverse flow predates first hop"
+            first = path.get("qualifying_first_years") or first
+            second = path.get("qualifying_second_years") or second
+        if path.get("returns_to_subject"):
+            if not first or not second:
+                lead_text = "Context only — missing dates"
+            elif not any(0 <= y2 - y1 <= _GRANT_FLOW_WINDOW_YEARS for y1 in first for y2 in second):
+                lead_text = "Reverse flow predates first hop" if max(second) < min(first) else "Return outside two-year window"
+            elif not any(0 < y2 - y1 <= _GRANT_FLOW_WINDOW_YEARS for y1 in first for y2 in second):
+                lead_text = "Same tax year — order unknown"
+            elif path.get("material_ordered_pair", min(_num(path.get("amount")), _num(path.get("first_hop_amount"))) >= _FLOW_REVIEW_MINIMUM):
+                lead_text = "Plausible return — review lead"
             else:
-                lead_text = "Return outside two-year window"
+                lead_text = "Context only — below review threshold"
             assessment = f'<span class="relation-badge" style="--relation-color:#647084">{_h(lead_text)}</span>'
         else:
-            first_years = _year_values_text(path.get("first_years"))
-            second_years = _year_values_text(path.get("second_years"))
             assessment = '<span class="relation-badge" style="--relation-color:#647084">Context only — no return to filer</span>'
+        first_years, second_years = _year_values_text(first), _year_values_text(second)
         rows.append(f"""
-        <tr>
+        <tr data-network-row="paths" data-ein="{_h(path.get('via_ein'))} {_h(path.get('target_ein'))}"
+            data-years="{' '.join(map(str, first + second))}"{' hidden' if index >= 12 else ''}>
           <td>{_h(path.get('via_name'))}<div class="muted">{_h(path.get('via_ein'))}</div></td>
           <td>{_h(path.get('target_name'))}<div class="muted">{_h(path.get('target_ein'))}</div></td>
           <td>{_h(first_years)}</td><td>{_money(path.get('first_hop_amount'))}</td>
           <td>{_h(second_years)}</td><td>{_money(path.get('amount'))}</td><td>{assessment}</td>
         </tr>
         """)
-    if plausible_count:
-        return_verb = "returns" if plausible_count == 1 else "return"
-        marked_verb = "is" if plausible_count == 1 else "are"
-        lead_noun = "a review lead" if plausible_count == 1 else "review leads"
-        path_summary = (
-            f"{plausible_count} of {len(paths)} sampled {path_noun} {return_verb} to this filer in the same year "
-            f"or within the next two years and {marked_verb} marked as {lead_noun}."
-        )
-    elif return_count:
-        return_verb = "returns" if return_count == 1 else "return"
-        path_summary = (
-            f"{return_count} of {len(paths)} sampled {path_noun} {return_verb} to this filer, but none falls within "
-            "the two-year review window; none contributes to a grant-return review indicator."
-        )
-    else:
-        path_summary = (
-            f"0 of {len(paths)} sampled paths return to this filer; all are context only and do not "
-            "contribute to the Review Priority Score."
-        )
+    path_summary = "This sample adds no separate points. Shared tax years cannot prove payment order."
     display_note = (
         f" Showing {len(displayed_paths)} of {len(paths)} paths."
         if len(displayed_paths) < len(paths)
@@ -3683,9 +3867,9 @@ def _grant_path_rows(paths: List[Dict], subject_ein: str) -> str:
     <details class="network-paths" open>
       <summary><b>Two-step grant network sample ({len(paths)})</b></summary>
       <div class="panel-help-row">
-        <p class="panel-footnote"><b>{_h(path_summary)}</b>{_h(display_note)} Read each row left to right: the filer reported grants to the intermediary, and that intermediary separately reported grants to the second recipient. Each amount totals dated grant rows for the adjacent years shown; rows without a tax year are excluded. When an intermediary has multiple second recipients, its first-hop amount repeats on each row; do not sum that column. These rows show reported relationships; they do not trace the same dollars or establish pass-through funding.</p>
+        <p class="panel-footnote"><b>{_h(path_summary)}</b><span data-path-count>{_h(display_note)}</span> Read each row left to right: the filer reported grants to the intermediary, and that intermediary separately reported grants to the second recipient. Each amount totals dated grant rows for the adjacent years shown; rows without a tax year are excluded. When an intermediary has multiple second recipients, its first-hop amount repeats on each row; do not sum that column. These rows show reported relationships; they do not trace the same dollars or establish pass-through funding.</p>
         <details class="metric-help"><summary aria-label="About two-step grant paths">i</summary>
-          <div class="metric-help-card">The first-hop sample ranks up to eight direct recipients by dated grant totals, then shows up to four recipients reported by each intermediary. The first amount is reported from the filer to the intermediary; the second is separately reported from the intermediary to its recipient. Both displayed amounts exclude rows without a tax year. For a plausible-return row, both amounts and year lists are limited to the qualifying same-year-through-next-two-year window. Only a second hop back to the analyzed EIN in that window can create a review indicator. All other rows are context only.</div>
+          <div class="metric-help-card">The first-hop sample ranks up to eight direct recipients by dated grant totals, then shows up to four recipients reported by each intermediary. The first amount is reported from the filer to the intermediary; the second is separately reported from the intermediary to its recipient. Both displayed amounts exclude rows without a tax year. For a plausible-return row, both amounts and year lists are limited to the qualifying same-year-through-next-two-year window. The full reciprocal screen checks every eligible counterparty before display limits.</div>
         </details>
       </div>
       <div class="table-scroll grant-path-table-scroll" role="region" aria-label="Scrollable two-step grant paths" tabindex="0"><table class="risk-table grant-path-table">
@@ -3697,14 +3881,59 @@ def _grant_path_rows(paths: List[Dict], subject_ein: str) -> str:
     """
 
 
+def _indexed_network_row(edge, direction, contextual, beyond_limit):
+    role = "target" if direction == "Outgoing" else "source"
+    ein = edge.get(role + "_ein")
+    name = edge.get(role + "_name") or ein or edge.get("target_key")
+    shared = edge.get("shared_target_name") if direction == "Shared identity" else ""
+    label = direction
+    if (shared and edge.get("target_type") == "contractor" and edge.get("target_name")
+            and shared.casefold() != edge["target_name"].casefold()):
+        label = "Contractor names differ"
+        shared = f"{shared} / {edge['target_name']}"
+    via = f'<div class="muted">via {_h(shared)}</div>' if shared else ""
+    attributes = edge.get("attributes") or {}
+    evidence = [f"Filing {edge.get('filing_id') or 'unknown'} · {edge.get('confidence_basis') or 'match basis unavailable'}"]
+    if edge.get("focal_filing_id"):
+        evidence.append(f"Filer: {edge['focal_filing_id']} · {edge.get('focal_provenance_table')} "
+                        f"row {edge.get('focal_provenance_row_id')}")
+    if "recipient_reported_ein" in attributes or "purpose" in attributes:
+        evidence.append(f"Reported {attributes.get('recipient_reported_name') or 'name missing'} "
+                        f"({attributes.get('recipient_reported_ein') or 'EIN missing'}) · "
+                        f"resolved {edge.get('target_ein') or 'unresolved'} · purpose: {attributes.get('purpose') or 'unavailable'}")
+    if attributes.get("title"):
+        evidence.append(f"Role: {attributes['title']}")
+    evidence.extend(_schedule_r_detail(attributes))
+    for field, description in (("controlled_organization_ind", "Controlled organization"), ("transaction_type_txt", "Transaction type")):
+        if attributes.get(field) not in (None, ""):
+            evidence.append(f"{description}: {attributes[field]}")
+    year = edge.get("tax_year")
+    year_text = f"{year} · filer {edge['focal_tax_year']}" if edge.get("focal_tax_year") else year
+    score = "—" if edge.get("confidence") is None else round(_num(edge["confidence"]), 3)
+    candidate = shared or edge.get("target_type") in ("person", "contractor", "address")
+    basis = "Unscored context" if contextual else ("Candidate link" if candidate else "Indexed match")
+    amount = _money(edge["amount"]) if edge.get("amount") is not None else "—"
+    return f"""
+        <tr data-network-row="{direction}" data-ein="{_h(ein)}" data-years="{_h(year)} {_h(edge.get('focal_tax_year'))}"
+            data-context="{int(contextual)}"{' hidden' if contextual or beyond_limit else ''}>
+          <td>{_h(label)}</td><td>{_h(name)}<div class="muted">{_h(ein)}</div></td>
+          <td>{_h(edge.get('edge_type'))}{via}</td><td>{_h(year_text)}</td><td>{amount}</td>
+          <td>{_h(score)} · {basis}</td>
+          <td><details><summary>{_h(edge.get('provenance_table'))} · {_h(edge.get('provenance_row_id'))}</summary>
+          {'<br>'.join(_h(text) for text in evidence)}</details></td>
+        </tr>"""
+
+
 def _network_panel(network: Dict, org_name: str, subject_ein: str) -> str:
     metrics = network.get("metrics") or {}
     connections = network.get("connections") or []
     metric_items = [
         ("Connected entities", metrics.get("connected_entities", 0)),
         ("Multi-signal entities", metrics.get("multi_signal_entities", 0)),
-        ("Grants paid", _money(metrics.get("grants_paid"))),
-        ("Grants received", _money(metrics.get("grants_received"))),
+        ("Grant peers examined", metrics.get("grant_counterparties", 0)),
+        ("Outgoing years excluded", metrics.get("grant_years_excluded_data_quality", 0)),
+        ("Reported grants paid", _money(metrics.get("grants_paid"))),
+        ("Matched grants received", "Unavailable" if metrics.get("grant_coverage") else _money(metrics.get("grants_received"))),
         ("Shared person names", metrics.get("shared_people", 0)),
         ("Common-name hubs hidden", metrics.get("shared_people_hubs_suppressed", 0)),
         ("Shared addresses", metrics.get("shared_addresses", 0)),
@@ -3716,60 +3945,91 @@ def _network_panel(network: Dict, org_name: str, subject_ein: str) -> str:
         f'<div class="risk-metric compact"><span>{_h(label)}</span><strong>{_h(value)}</strong></div>'
         for label, value in metric_items
     )
-    truncated = '<p class="panel-footnote">Display is capped at the 50 highest-signal connections.</p>' if network.get("truncated") else ""
+    total = metrics.get("connected_entities", len(connections))
+    truncated = ""
+    if network.get("truncated"):
+        truncated = (f'<p class="panel-footnote">{len(connections):,} of {total:,} connections retained for display. '
+                     'Display limits apply after eligibility checks.</p>')
+    if metrics.get("grant_coverage"):
+        truncated += f'<p class="panel-footnote">{_h(metrics["grant_coverage"])}</p>'
     indexed = network.get("indexed") or {}
+    all_years = {year for item in connections for year in item.get("years", ())}
+    for path in network.get("paths") or []:
+        all_years.update(path.get("first_years") or [])
+        all_years.update(path.get("second_years") or [])
+    context_option = ""
     if indexed.get("available"):
         indexed_rows = []
+        counts = []
+        context_count = 0
         collections = [
             ("Outgoing", indexed.get("outgoing") or []),
             ("Incoming", indexed.get("incoming") or []),
             ("Shared identity", indexed.get("shared_neighbors") or []),
         ]
         for direction, rows in collections:
-            for edge in rows[:15]:
-                if direction == "Incoming":
-                    counterpart = edge.get("source_name") or edge.get("source_ein")
-                    counterpart_ein = edge.get("source_ein")
-                elif direction == "Shared identity":
-                    counterpart = edge.get("source_name") or edge.get("source_ein")
-                    counterpart_ein = edge.get("source_ein")
-                else:
-                    counterpart = edge.get("target_name") or edge.get("target_ein") or edge.get("target_key")
-                    counterpart_ein = edge.get("target_ein")
-                shared = edge.get("shared_target_name") if direction == "Shared identity" else ""
-                display_direction = direction
-                if (shared and edge.get("target_type") == "contractor" and edge.get("target_name")
-                        and shared.casefold() != edge["target_name"].casefold()):
-                    display_direction = "Contractor names differ"
-                    shared = f"{shared} / {edge['target_name']}"
-                score = "—" if edge.get("confidence") is None else round(_num(edge["confidence"]), 3)
-                indexed_rows.append(
-                    f"<tr><td>{_h(display_direction)}</td><td>{_h(counterpart)}<div class=\"muted\">{_h(counterpart_ein)}</div></td>"
-                    f"<td>{_h(edge.get('edge_type'))}{(f'<div class=\"muted\">via {_h(shared)}</div>' if shared else '')}</td>"
-                    f"<td>{_h(edge.get('tax_year'))}</td><td>{_money(edge.get('amount'))}</td>"
-                    f"<td>{_h(score)}</td>"
-                    f"<td>{_h(edge.get('provenance_table'))}<div class=\"muted\">{_h(edge.get('provenance_row_id'))}</div></td></tr>"
-                )
+            direct_count = 0
+            for edge in rows:
+                contextual = edge.get("is_scored") in (0, "0", False)
+                context_count += int(contextual)
+                direct_count += int(not contextual)
+                indexed_rows.append(_indexed_network_row(edge, direction, contextual, direct_count > 15))
+                all_years.update(_role_years(edge.get("tax_year")))
+                all_years.update(_role_years(edge.get("focal_tax_year")))
+            counts.append(f"{direction.lower()} {direct_count:,}")
+        if context_count:
+            context_option = (f'<label><input type="checkbox" data-network-context> '
+                              f'Include {context_count:,} unscored indexed records</label>')
+        cap_notes = []
+        for key, capped in (indexed.get("truncated") or {}).items():
+            if capped:
+                cap_notes.append(f"{key.replace('_', ' ')} at {indexed['limits'][key]}")
+        cap_text = " Additional results beyond these limits: " + ", ".join(cap_notes) + "." if cap_notes else ""
         source_count = sum(1 for source in indexed.get("sources") or [] if int(source.get("available") or 0))
         coverage = indexed.get("coverage") or {}
+        start, end = coverage.get("min_requested_tax_year"), coverage.get("max_requested_tax_year")
+        window = f" Indexed years {int(start)}–{int(end)}." if start and end else ""
         if indexed.get("coverage_complete"):
             coverage_note = "All filing years displayed by this dashboard are represented in the indexed filing-state coverage."
         else:
             covered_years = ", ".join(str(year) for year in coverage.get("covered_tax_years") or []) or "none"
             coverage_note = f"Partial sidecar for this EIN: covered years {covered_years}; build scope {_text(coverage.get('build_scope')) or 'unknown'}. Zero edges outside that coverage must not be read as no relationship."
         indexed_html = f"""
-        <details><summary><b>Indexed network evidence ({len(indexed.get('outgoing') or [])} outgoing, {len(indexed.get('incoming') or [])} incoming, {len(indexed.get('shared_neighbors') or [])} shared-neighbor rows)</b></summary>
-          <p class="panel-footnote">The refreshable sidecar has {source_count} available source group(s). {_h(coverage_note)} It adds indexed reverse traversal, exact source-row provenance, confidence, and precomputed hub suppression. Display below is bounded.</p>
+        <details data-network-index><summary><b>Indexed network evidence · {_h(', '.join(counts))} · {context_count} unscored</b></summary>
+          <p class="panel-footnote">Loaded from {source_count} source group(s).{window} {_h(coverage_note)}
+          <span data-indexed-count>Showing up to 15 per direction by default.</span>{_h(cap_text)} Shared records show the latest matched filer year and the counterparty year. Only a matching period can establish overlap. The stored index may predate corrections to Schedule R.</p>
           <div class="table-scroll"><table class="risk-table network-table"><thead><tr><th>Direction</th><th>Counterparty</th><th>Edge</th><th>Year</th><th>Amount</th><th>Confidence</th><th>Provenance</th></tr></thead><tbody>{''.join(indexed_rows) if indexed_rows else '<tr><td colspan="7" class="muted">No indexed edges for this EIN and filing-year window.</td></tr>'}</tbody></table></div>
         </details>
         """
     else:
-        indexed_html = '<p class="panel-footnote"><b>Indexed cache:</b> not installed yet. The bounded on-demand graph above remains active; see <code>docs/risk-network.md</code> for the maintenance-window build.</p>'
+        indexed_html = f'<p class="panel-footnote"><b>Indexed cache:</b> {_h(indexed.get("error") or "Unavailable.")} The on-demand graph remains active.</p>'
+    year_options = "".join(f"<option>{year}</option>" for year in sorted(all_years, reverse=True))
     return f"""
-    <section class="risk-panel">
+    <section class="risk-panel" id="risk-network" tabindex="-1">
       <h3>Relationship Network</h3>
-      <p class="panel-footnote">Bounded exact-match evidence from resolved grants, Form 990/990-EZ/990-PF officers and key people, normalized addresses, contractors, and Schedule R. On-demand person links are unscored name-only candidates because Form 990 provides no stable person identifier; common-name hubs are hidden across all person tables. Indexed person-name confidence describes match construction, not identity proof, and indexed edges are not used in the score. Shared identities are review leads, not proof of common control.</p>
+      <p class="panel-footnote">Arrows show reported grant or contractor payments. Dashed lines mark unscored context.
+      Schedule R income, ownership and assets are separate from payments. Name, address and shared vendor matches need identity checks.</p>
       <div class="risk-grid network-metrics">{metrics_html}</div>
+      <div class="risk-network-controls" hidden>
+        <label>Tax year <select data-network-year><option value="">All years</option>{year_options}</select></label>
+        <label>Search network <input type="search" data-network-query placeholder="Name, EIN or relationship"></label>
+        <label><input type="checkbox" data-network-all> Show all loaded rows</label>
+        {context_option}
+        <button type="button" data-network-reset>Clear filters</button>
+      </div>
+      <p class="panel-footnote" aria-live="polite" data-network-count>Map shows {min(12, len(connections))}
+      and table shows {min(30, len(connections))} of {len(connections):,} loaded connections.</p>
+      {truncated}
+      <details><summary>How coverage, dates and amounts work</summary>
+        <p>Filters select relationships. Amounts and source details retain all available years.
+        Grant details sample one row per counterparty, direction, filing and year.
+        Reciprocal screens use at least $10,000 each way within two tax years, with High at $100,000 each way.
+        Related-EIN overlap requires at least $10,000 in a year also reported on Schedule R as a related organization.
+        These cutoffs guide review. Indexed edges add no points.</p>
+        <p>People searches sample up to 18 names per filing table, up to eight non-PO-box addresses
+        and the 20 largest contractor names (12 for overlap). Common names and address hubs are suppressed.
+        Person names are candidates because Form 990 provides no stable person identifier. Filing years do not establish exact service dates.</p>
+      </details>
       <div class="network-layout">
         <div class="network-map-wrap">{_network_svg(org_name, connections)}</div>
         <div class="network-legend">
@@ -3782,7 +4042,6 @@ def _network_panel(network: Dict, org_name: str, subject_ein: str) -> str:
         <thead><tr><th>Connected entity</th><th>Relationship</th><th>Years</th><th>Amounts by relationship</th><th>Evidence</th><th></th></tr></thead>
         <tbody>{_network_rows(connections, subject_ein)}</tbody>
       </table></div>
-      {truncated}
       {_grant_path_rows(network.get('paths') or [], subject_ein)}
       {indexed_html}
     </section>
@@ -3876,6 +4135,8 @@ def _external_source_summary(key: str, result: Dict) -> str:
         if key == "lda":
             return f"{len(result.get('clients') or [])} exact/strong client match(es)"
     if status == "no_match":
+        if key == "lda":
+            return "No strong client name match on the first federal results page (up to 25 names)"
         if key == "sam" and _sam_coverage_details(result)["partial"]:
             return "Partial SAM check; no match within the queried coverage"
         return "Checked; no exact or vetted match" + demo_note
@@ -4221,6 +4482,39 @@ def _federal_program_note(usaspending: Dict) -> str:
     """
 
 
+def _lda_url(filing):
+    url = _text(filing.get("filing_document_url"))
+    if not re.fullmatch(r"https://(?:lda\.gov|lda\.senate\.gov)/[a-zA-Z0-9_./%-]+", url):
+        return ""
+    return url
+
+
+def _lda_rows(client):
+    rows = []
+    for filing in client.get("filings") or [{}]:
+        registrant = filing.get("registrant") or client.get("registrant")
+        if isinstance(registrant, dict):
+            registrant = registrant.get("name") or registrant.get("display_name") or registrant.get("id")
+        kind = _h(filing.get("filing_type_display") or filing.get("filing_type") or filing.get("filing_uuid") or "Filing")
+        if not filing:
+            kind = "Filing lookup failed" if client.get("filings_status") == "error" else "No filing returned"
+        url = _lda_url(filing)
+        if url:
+            kind = f'<a href="{_h(url)}" target="_blank" rel="noopener noreferrer">{kind}</a>'
+        issues = ", ".join(dict.fromkeys(
+            _text(item.get("general_issue_code_display") or item.get("general_issue_code"))
+            for item in filing.get("lobbying_activities") or [] if isinstance(item, dict)
+        ))
+        rows.append(
+            f"<tr><td>{_h(client.get('name'))} ({_h(client.get('state'))})<br>{_h(client.get('match_strength'))}</td>"
+            f"<td>{_h(registrant)}</td><td>{_h(filing.get('filing_year'))} "
+            f"{_h(filing.get('filing_period_display') or filing.get('filing_period'))}</td>"
+            f"<td>{kind}<br>{_h(filing.get('dt_posted'))}</td><td>{_h(issues)}</td>"
+            f"<td>{_money(filing.get('income'))}</td><td>{_money(filing.get('expenses'))}</td></tr>"
+        )
+    return "".join(rows)
+
+
 def _external_candidate_sections(external: Dict) -> str:
     sections = []
     usa = external.get("usaspending") or {}
@@ -4317,24 +4611,16 @@ def _external_candidate_sections(external: Dict) -> str:
         """)
     lda = external.get("lda") or {}
     if lda.get("clients"):
-        rows = []
-        for client in lda.get("clients") or []:
-            filing_years = sorted({_text(item.get("filing_year")) for item in client.get("filings") or [] if item.get("filing_year")}, reverse=True)
-            reported_income = sum(_num(item.get("income")) for item in client.get("filings") or [])
-            reported_expenses = sum(_num(item.get("expenses")) for item in client.get("filings") or [])
-            amount_parts = []
-            if reported_income:
-                amount_parts.append(f"Income {_money(reported_income)}")
-            if reported_expenses:
-                amount_parts.append(f"Expenses {_money(reported_expenses)}")
-            registrant = client.get("registrant") or {}
-            if isinstance(registrant, dict):
-                registrant = registrant.get("name") or registrant.get("display_name") or registrant.get("id")
-            rows.append(f"<tr><td>{_h(client.get('name'))}</td><td>{_h(client.get('state'))}</td><td>{_h(client.get('match_strength'))}</td><td>{_h(registrant)}</td><td>{len(client.get('filings') or [])}</td><td>{_h(', '.join(filing_years[:6]))}</td><td>{_h('; '.join(amount_parts))}</td></tr>")
+        rows = "".join(_lda_rows(client) for client in lda["clients"])
+        limited = lda.get("more_clients") or any(c.get("more_filings") for c in lda["clients"])
         sections.append(f"""
-        <details><summary><b>LDA client matches ({len(lda.get('clients') or [])})</b></summary>
-          <p class="panel-footnote">Only exact/strong client-name matches are shown. A nonprofit may be the client while its lobbying firm is the registrant.</p>
-          <div class="table-scroll"><table class="risk-table"><thead><tr><th>Client</th><th>State</th><th>Match</th><th>Registrant</th><th>Recent filings</th><th>Years</th><th>Reported amounts</th></tr></thead><tbody>{''.join(rows)}</tbody></table></div>
+        <details><summary><b>LDA client matches ({len(lda['clients'])})</b></summary>
+          <p class="panel-footnote">Federal candidate search covers up to 25 names, 3 clients and 10 recent records per client.
+          {"Additional results were omitted." if limited else ""}
+          Check aliases and state filings separately. Verify each registrant and use the applicable amendment before totaling a period.</p>
+          <div class="table-scroll"><table class="risk-table"><thead><tr><th>Client and match</th><th>Registrant</th>
+          <th>Period</th><th>Version and posting</th><th>Issues</th><th>Income</th><th>Expenses</th></tr></thead>
+          <tbody>{rows}</tbody></table></div>
         </details>
         """)
     return "".join(sections)
@@ -4382,14 +4668,14 @@ def _external_panel(external: Dict, mode: str) -> str:
 
 
 def _render_report(report: Dict, print_mode: bool = False) -> str:
-    indicators = report.get("indicators") or []
+    leads = report.get("leads") or []
     counts = report.get("counts") or {}
     score = int(report.get("risk_score") or 0)
     years = report.get("years") or []
     latest = years[0] if years else {}
-    data_quality_count = sum(1 for item in indicators if item.get("category") == "Data Quality")
-    disclosure_count = sum(1 for item in indicators if item.get("category") == "Disclosure Context")
-    external_lead_count = sum(1 for item in indicators if item.get("category") in {"External Coverage", "External Lead"})
+    band = "High Review Priority" if counts.get("High") else _score_band(score)
+    override = ('<p class="rq-emphasis">A High investigative lead takes precedence over the numerical band.</p>'
+                if counts.get("High") and score < 70 else "")
     print_css = """
       @page { size: letter portrait; margin: 0.4in; }
       @media print {
@@ -4525,6 +4811,7 @@ def _render_report(report: Dict, print_mode: bool = False) -> str:
         .risk-summary-grid {{ grid-template-columns:1fr; }}
         .metric-help-card {{ width:min(285px,calc(100vw - 48px)); }}
       }}
+      {_REVIEW_CSS}
       {print_css}
     </style>
     <div class="risk-dashboard">
@@ -4535,43 +4822,48 @@ def _render_report(report: Dict, print_mode: bool = False) -> str:
           <div class="risk-metric">
             <div class="metric-label">Review Priority Score
               <details class="metric-help"><summary aria-label="About the Review Priority Score">i</summary>
-                <div class="metric-help-card">Range 0–100. Scores 0–34 are baseline, 35–69 are moderate, and 70–100 are high review priority. This ranks review priority; it is not a fraud probability.</div>
+                <div class="metric-help-card">Range 0–100. Score bands are 0–34 baseline, 35–69 moderate and 70–100 high. An investigative High takes priority over the score.</div>
               </details>
             </div>
             <strong>{score}</strong>
           </div>
-          <div class="risk-metric"><span>Review Band</span><strong>{_h(_score_band(score))}</strong></div>
+          <div class="risk-metric"><span>Review Band</span><strong>{_h(band)}</strong></div>
           <div class="risk-metric"><span>High</span><strong>{counts.get("High", 0)}</strong></div>
           <div class="risk-metric"><span>Medium</span><strong>{counts.get("Medium", 0)}</strong></div>
           <div class="risk-metric"><span>Low</span><strong>{counts.get("Low", 0)}</strong></div>
         </div>
-        <p class="screening-note"><b>Screening result, not a fraud probability or determination.</b> The score ranges from 0–100: 0–34 baseline, 35–69 moderate, and 70–100 high review priority. This is an explainable review-priority heuristic, not a statistically validated model. Repeated yearly observations are grouped so longer filing histories do not score higher merely because they contain more returns. {data_quality_count} data-quality, {disclosure_count} routine disclosure-context, and {external_lead_count} external coverage/lead indicator(s) are displayed but excluded from the score.</p>
+        {override}
+        <details class="screening-note"><summary><b>Screening result, not a fraud probability or determination.</b> How priority works</summary>
+        <p>The score ranges from 0–100 and is not a statistically validated model. The counts cover distinct investigative leads.
+        High, Medium and Low start at 20, 9 and 3 points. Recurrence across filing years adds up to 8.
+        Each category contributes at most 30. Research, data quality and resolved items stay outside the score.
+        A High investigative lead always raises the review band to High.</p></details>
       </section>
 
+      {_risk_queue.render(report, print_mode)}
+      <section class="risk-panel" id="risk-years">
+        <h3>Filing history</h3>
+        <p class="panel-footnote">Government share uses total revenue. A dash indicates no usable figure.
+        The lobbying question and reported amounts are separate. A single investigation can span several years.</p>
+        <div class="table-scroll"><table class="risk-table">
+          <thead><tr><th>Tax year</th><th>Type</th><th>Revenue</th><th>Expenses</th><th>Grants paid</th>
+          <th>Government grants</th><th>Share</th><th>Lobbying / election</th><th>Lobbying amount</th><th>High</th><th>Medium</th><th>Low</th></tr></thead>
+          <tbody>{_year_summary_rows(years, leads)}</tbody>
+        </table></div>
+        {_filing_coverage(report)}
+      </section>
+      {_risk_queue.peer_panel(report.get("peers"))}
       {_bmf_panel(report.get("bmf") or {})}
 
       {_governance_panel(report.get("governance") or {})}
 
-      {_screening_panel(report.get("screening") or {})}
+      <div id="risk-screening">{_screening_panel(report.get("screening") or {})}</div>
 
-      {_external_panel(report.get("external") or {}, report.get("external_mode") or "local")}
+      <div id="risk-external">{_external_panel(report.get("external") or {}, report.get("external_mode") or "local")}</div>
 
       {_network_panel(report.get("network") or {}, report.get("org_name") or "Organization", report.get("ein") or "")}
 
-      <section class="risk-panel">
-        <h3>Year Summary</h3>
-        <table class="risk-table">
-          <thead><tr><th>Tax Year</th><th>Type</th><th>Revenue</th><th>Expenses</th><th>Grants Paid</th><th>Lobbying</th><th>High</th><th>Medium</th><th>Low</th></tr></thead>
-          <tbody>{_year_summary_rows(years, indicators)}</tbody>
-        </table>
-      </section>
-
-      <section class="risk-panel">
-        <h3>Triggered Indicators</h3>
-        <div class="risk-cards">{_indicator_cards(indicators)}</div>
-      </section>
-
-      <section class="risk-panel">
+      <section class="risk-panel" id="risk-coverage">
         <h3>Data Coverage &amp; Remaining Work</h3>
         <ul class="improvement-list">{_improvement_cards(report.get("improvements") or [])}</ul>
       </section>

@@ -1546,6 +1546,7 @@ def _fetch_lda(
             "status": "no_match",
             "clients": [],
             "candidate_count": len(payload["results"]),
+            "more_clients": bool(payload.get("next") or len(payload["results"]) > 25),
         }
 
     clients: list[dict[str, Any]] = []
@@ -1583,6 +1584,7 @@ def _fetch_lda(
                 if isinstance(row, Mapping)
             ]
             client["filings_status"] = "ok"
+            client["more_filings"] = bool(filing_payload.get("next") or len(filing_payload["results"]) > _MAX_LDA_FILINGS)
         except _ExternalRequestError:
             client["filings_status"] = "error"
             return client, True
@@ -1602,6 +1604,7 @@ def _fetch_lda(
         "status": "ok",
         "clients": clients,
         "authenticated": bool(token),
+        "more_clients": bool(payload.get("next") or len(payload["results"]) > 25 or len(matched) > len(clients)),
     }
     if partial_errors:
         result["partial_errors"] = partial_errors

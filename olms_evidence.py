@@ -8,6 +8,8 @@ from dataclasses import dataclass
 from datetime import date
 from functools import lru_cache
 
+import risk_filing_evidence
+
 
 def columns(db, table):
     # All table names here are internal schema constants.
@@ -75,11 +77,15 @@ def _irs_period_sql(irs):
         return None
 
     fields = set()
+    # Legacy 990-EZ rows may contain cash instead of assets and liabilities.
+    # Do not use unverified balances to corroborate a crosswalk candidate.
+    ez_key = risk_filing_evidence.ez_totals_key(irs, "r")
     for table, alias in (("irs990_root", "g"), ("irs990_ez_form990_total_assets_grp", "a"),
                          ("irs990_ez_sum_of_total_liabilities_grp", "l"), ("core_hot", "t")):
         cols = columns(irs, table)
         if "filing_id" in cols:
-            joins.append(f"LEFT JOIN {table} {alias} ON {alias}.filing_id=r.filing_id")
+            key = ez_key if alias in ("a", "l") else "r.filing_id"
+            joins.append(f"LEFT JOIN {table} {alias} ON {alias}.filing_id={key}")
             fields.update({f"{alias}.{col}" for col in cols})
     values = [col if col in fields else "NULL" for col in (
         "g.total_assets_eoyamt", "a.eoyamt", "g.total_liabilities_eoyamt", "l.eoyamt",

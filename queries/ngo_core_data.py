@@ -2,6 +2,7 @@ from typing import List, Tuple, Iterable, Optional
 from flask import has_request_context, request
 
 import common
+import risk_filing_evidence
 from queries import _filters, _rows
 from queries._rows import open_report as connect_ro
 from common import preview_limit
@@ -14,7 +15,9 @@ META = {
         "or check 'Return all Non-Profits' to ignore EINs. "
         "Optionally filter by state (2-letter code) and/or tax-year range. "
         "Extends v4 with filing-header flags, website, tax status, organization form, "
-        "expanded financial summary fields, preparer firm fields, and political/lobbying indicators."
+        "expanded financial summary fields, preparer firm fields, and political/lobbying indicators. "
+        "Older 990-EZ asset and liability totals are verified against local filings for lookups "
+        "of up to 100 EINs. Unverified amounts are blank."
     ),
 }
 
@@ -523,8 +526,8 @@ FROM (
     LEFT JOIN irs990_ez_root ez ON ez.filing_id = c.filing_id
     LEFT JOIN irs990_pf_root pf ON pf.filing_id = c.filing_id
     LEFT JOIN irs990_schedule_c_root sc ON sc.filing_id = c.filing_id
-    LEFT JOIN irs990_ez_form990_total_assets_grp ezta ON ezta.filing_id = c.filing_id
-    LEFT JOIN irs990_ez_sum_of_total_liabilities_grp eztl ON eztl.filing_id = c.filing_id
+    LEFT JOIN irs990_ez_form990_total_assets_grp ezta ON ezta.filing_id = {{ez_key}}
+    LEFT JOIN irs990_ez_sum_of_total_liabilities_grp eztl ON eztl.filing_id = {{ez_key}}
     LEFT JOIN irs990_pf_analysis_of_revenue_and_expenses pfa ON pfa.filing_id = c.filing_id
     LEFT JOIN irs990_pf_form990_pfbalance_sheets_grp pfbs ON pfbs.filing_id = c.filing_id
 ) t
@@ -536,8 +539,24 @@ def _query(form, *, limit=None):
     with connect_ro() as conn:
         source, prior = _filters.filing_source(conn, state, lo, hi, targeted=not return_all, optional=True)
         where, params = _filters.filing_where(return_all, eins, state, lo, hi, core=True)
-        sql = _SQL_SELECT.format(filing_source=source) + "\n" + where + "\nORDER BY t.ein, t.tax_year DESC, t.filing_id"
-        yield from _rows.stream(conn, [(sql, prior + params)], HEADERS, limit=limit, prefix="")
+        key = risk_filing_evidence.ez_totals_key(conn, "c")
+        key = f"CASE WHEN c.return_type='990EZ' THEN {key} END"
+        sql = _SQL_SELECT.format(filing_source=source, ez_key=key) + "\n" + where + "\nORDER BY t.ein, t.tax_year DESC, t.filing_id"
+        rows = _rows.stream(conn, [(sql, prior + params)], HEADERS, limit=limit, prefix="")
+        if return_all or len(eins) > 100:
+            yield from rows
+            return
+        fields = ("assets_boy", "assets", "liabilities_boy", "liabilities")
+        start = HEADERS.index("total_assets_boy")
+        end = start + len(fields)
+        for row in rows:
+            if row[HEADERS.index("return_type")] == "990EZ" and all(v is None for v in row[start:end]):
+                year = dict(zip(HEADERS, row))
+                record = risk_filing_evidence.load(conn, year["ein"], [year], include_prior=False)
+                data = record.get(str(year["filing_id"]), {})
+                if data.get("available"):
+                    row = (*row[:start], *(data.get(k) for k in fields), *row[end:])
+            yield row
 
 
 def run(form) -> Tuple[List[str], List[Tuple]]:
