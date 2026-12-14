@@ -4,6 +4,7 @@ from contextlib import closing
 from pathlib import Path
 from typing import Dict, Iterable, List, Optional, Tuple
 
+import common
 from common import connect_ro, grant_review_cache_key, normalize_eins
 from common import ReportRows, request_result
 from queries import _filing_sources as sources, _org_names, _org_search
@@ -187,6 +188,8 @@ def _top_grantors_by_year(conn, ein: str) -> Dict[int, List[Dict]]:
     try:
         return _top_grantors_from_enhanced_grants(ein)
     except Exception:
+        if common.GRANT_REVIEW_DB_PATH is not None:
+            raise  # The legacy aggregate cannot disclose provisional matches.
         return _top_grantors_from_legacy_grants(conn, ein)
 
 
@@ -194,13 +197,31 @@ def _top_grantees_by_year(conn, ein: str) -> Dict[int, List[Dict]]:
     try:
         return _top_grantees_from_enhanced_grants(ein)
     except Exception:
+        if common.GRANT_REVIEW_DB_PATH is not None:
+            raise
         return _top_grantees_from_legacy_grants(conn, ein)
+
+
+def _add_payment(item, row, idx, amount):
+    item["amount"] += amount
+    item["grant_count"] += 1
+    if "pending" in idx and row[idx["pending"]] in (1, "1"):
+        item["pending_amount"] = item.get("pending_amount", 0) + amount
+
+
+def _ranked_amount(item):
+    total = _money(item.get("amount"))
+    if "pending_amount" in item:
+        return f"{total} (includes {_money(item['pending_amount'])} pending payee review)"
+    return total
 
 
 def _top_grantors_from_enhanced_grants(ein: str) -> Dict[int, List[Dict]]:
     headers, rows = ngo_grants_in.profile_rows(ein)
     idx = {name: pos for pos, name in enumerate(headers)}
     required = {"tax_year", "grantor_ein", "grantor_org_name", "total_amount"}
+    if common.GRANT_REVIEW_DB_PATH is not None:
+        required.add("pending")
     if not required.issubset(idx):
         raise RuntimeError("Enhanced grants query did not return the expected columns.")
 
@@ -227,8 +248,7 @@ def _top_grantors_from_enhanced_grants(ein: str) -> Dict[int, List[Dict]]:
                 "grant_count": 0,
             },
         )
-        item["amount"] += amount
-        item["grant_count"] += 1
+        _add_payment(item, row, idx, amount)
 
     return _top_five_by_year(totals.values())
 
@@ -274,6 +294,8 @@ def _top_grantees_from_enhanced_grants(ein: str) -> Dict[int, List[Dict]]:
     headers, rows = ngo_grants_out.profile_rows(ein)
     idx = {name: pos for pos, name in enumerate(headers)}
     required = {"tax_year", "recipient_ein", "recipient_name", "total_amount"}
+    if common.GRANT_REVIEW_DB_PATH is not None:
+        required.add("pending")
     if not required.issubset(idx):
         raise RuntimeError("Enhanced grants-paid query did not return the expected columns.")
 
@@ -300,8 +322,7 @@ def _top_grantees_from_enhanced_grants(ein: str) -> Dict[int, List[Dict]]:
                 "grant_count": 0,
             },
         )
-        item["amount"] += amount
-        item["grant_count"] += 1
+        _add_payment(item, row, idx, amount)
 
     return _top_five_by_year(totals.values())
 
@@ -396,7 +417,7 @@ def _top_grantors_text(grantors: List[Dict]) -> str:
     bits = []
     for g in grantors:
         name = g.get("grantor_name") or g.get("grantor_ein") or "Unknown"
-        bits.append(f"{name}: {_money(g.get('amount'))}")
+        bits.append(f"{name}: {_ranked_amount(g)}")
     return "; ".join(bits)
 
 
@@ -404,7 +425,7 @@ def _top_grantees_text(grantees: List[Dict]) -> str:
     bits = []
     for g in grantees:
         name = g.get("grantee_name") or g.get("grantee_ein") or "Unknown"
-        bits.append(f"{name}: {_money(g.get('amount'))}")
+        bits.append(f"{name}: {_ranked_amount(g)}")
     return "; ".join(bits)
 
 
@@ -671,7 +692,7 @@ def _grantor_rows(items: List[Dict]) -> str:
     for g in items:
         rows.append(
             f'<tr><td>{_h(g.get("grantor_name") or "")}</td><td>{_h(g.get("grantor_ein") or "")}</td>'
-            f'<td class="num">{_money(g.get("amount"))}</td><td class="num">{_h(g.get("grant_count"))}</td></tr>'
+            f'<td class="num">{_ranked_amount(g)}</td><td class="num">{_h(g.get("grant_count"))}</td></tr>'
         )
     return "".join(rows)
 
@@ -683,7 +704,7 @@ def _grantee_rows(items: List[Dict]) -> str:
     for g in items:
         rows.append(
             f'<tr><td>{_h(g.get("grantee_name") or "")}</td><td>{_h(g.get("grantee_ein") or "")}</td>'
-            f'<td class="num">{_money(g.get("amount"))}</td><td class="num">{_h(g.get("grant_count"))}</td></tr>'
+            f'<td class="num">{_ranked_amount(g)}</td><td class="num">{_h(g.get("grant_count"))}</td></tr>'
         )
     return "".join(rows)
 

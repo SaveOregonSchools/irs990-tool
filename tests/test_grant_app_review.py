@@ -166,6 +166,34 @@ def test_pending_recipients_stay_visible_but_are_not_scored(staged):
         assert db.execute("SELECT count(*) FROM grants_compat_v1 WHERE recipient_ein=?", (RECIPIENT,)).fetchone()[0] == 3
 
 
+def test_pending_amount_is_identified_in_profile_rankings_and_sql_guidance(staged, monkeypatch):
+    from queries import nonprofit_deep_dive as profile
+
+    with closing(sqlite3.connect(staged[1])) as q:
+        q.execute("UPDATE payment SET pending=1 WHERE id=3")
+        q.commit()
+    with closing(common.connect_ro()) as db:
+        incoming = profile._top_grantors_by_year(db, RECIPIENT)[2023]
+        outgoing = profile._top_grantees_by_year(db, DONOR)[2023]
+        for display in (profile._grantor_rows(incoming), profile._top_grantors_text(incoming)):
+            assert "$235 (includes $100 pending payee review)" in display
+        for display in (profile._grantee_rows(outgoing), profile._top_grantees_text(outgoing)):
+            assert "$160 (includes $100 pending payee review)" in display
+            assert display.count("pending payee review") == 1
+        # Never fall back to unlabeled legacy aggregates under a reviewed release.
+        monkeypatch.setattr(ngo_grants_in, "profile_rows", lambda _: ([], []))
+        monkeypatch.setattr(ngo_grants_out, "profile_rows", lambda _: ([], []))
+        with pytest.raises(RuntimeError):
+            profile._top_grantors_by_year(db, RECIPIENT)
+        with pytest.raises(RuntimeError):
+            profile._top_grantees_by_year(db, DONOR)
+    assert "pending payee review" in ask_database.render_fields({})
+    assert "pending payee review" in ask_database._load_schema_guide()
+    monkeypatch.setattr(common, "GRANT_REVIEW_DB_PATH", None)
+    assert "pending payee review" not in ask_database.render_fields({})
+    assert "pending payee review" not in ask_database._load_schema_guide()
+
+
 def test_preview_routes_are_read_only_and_report_corrected_stats(staged, monkeypatch):
     import app
 
