@@ -13,6 +13,24 @@ import app as app_module
 import refresh_data_stats
 
 
+def test_large_html_is_delivered_in_bounded_writes_without_changing_bytes():
+    data = ("<html>" + "Oregon\u2019s grants " * 140000 + "</html>").encode()
+    response = app_module.Response(data, mimetype="text/html")
+    before = list(response.headers)
+    pieces = list(app_module._split_large_html(response).iter_encoded())
+    assert len(pieces) > 1 and max(map(len, pieces)) <= 16384
+    assert b"".join(pieces) == data
+    assert list(response.headers) == before and response.content_length == len(data)
+
+
+def test_report_delivery_preserves_small_pages_files_and_streams():
+    for payload, kind in [(b"OK", "text/html"), (b"x" * 65536, "text/csv"),
+                          (iter([b"x" * 65536]), "text/html")]:
+        response = app_module.Response(payload, mimetype=kind)
+        original = response.response
+        assert app_module._split_large_html(response).response is original
+
+
 def build_stats_fixture(path: Path) -> None:
     conn = sqlite3.connect(path)
     conn.executescript(

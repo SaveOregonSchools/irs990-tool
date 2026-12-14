@@ -20,6 +20,21 @@ from datetime import datetime
 app = Flask(__name__)
 DATA_IMPORT_MANAGER = ImportManager()
 
+
+@app.after_request
+def _split_large_html(response):
+    """Bound individual WSGI writes for large, buffered reports on loopback."""
+    # A single multi-megabyte write can lose its tail on Windows at close.
+    # Keep the original Content-Length and leave streaming downloads alone.
+    if (response.mimetype == "text/html" and not response.direct_passthrough
+            and response.is_sequence and len(response.response) == 1):
+        body = response.response[0]
+        chunk = 16 * 1024
+        if isinstance(body, bytes) and len(body) > chunk:
+            response.response = (body[i:i + chunk] for i in range(0, len(body), chunk))
+    return response
+
+
 PLUGIN_PACKAGE = "queries"
 PLUGIN_DIR = Path(__file__).parent / "queries"
 
