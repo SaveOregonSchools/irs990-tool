@@ -30,6 +30,12 @@ The source catalog in `queries/_ask_plan.py` checks local dependencies when the 
 
 Ask for one research task at a time. Unsupported calculations, external research and conclusions about misconduct require separate work. A valid plan cannot guarantee that every qualifier was understood. Check the scope, source and underlying rows.
 
+## Grant direction and historical questions
+
+Use “payments **to** 59-2885199 awaiting payee review in 2023” to see pending incoming grants. “Payments **from** 59-2885199” selects the donor side when you specify grants, payee review, or continue a grant search. A follow-up such as “Now show pending payments from them” carries the subject and period forward. “All grants received including pending ones” clears the pending-only filter. Ask for one side at a time. Questions about payroll, vendors and officer pay need their own sources.
+
+The database covers reported periods. Forecasts cannot be answered from these filings. Specify the tax years you want to compare. For example, “Show membership dues for 01-0085716 in 2023 and 2024, most recent first” distinguishes blank dues from an explicit zero.
+
 ## Advanced settings
 
 **Generate SQL** sends the question and approved IRS guide to Ollama. A repair can also include an invalid draft and SQLite error. **Run existing SQL** uses no model. Select **Validate SQL only** to compile a query plan without running the result query. Inspect the statement before relying on the answer.
@@ -44,8 +50,14 @@ The app keeps the exact rows in process memory under a random, session-scoped ru
 
 There is a 90-second cooperative budget across interpretation and retrieval. Cancellation stops waiting and discards the result. A model request already in progress can finish on the configured server. Optional sidecar operations may finish their current operation before observing cancellation.
 
+For officer compensation, the Part VII table also contains directors and other employees. For a single-role officer pay question, generated SQL must include a recognized positive officer flag filter. A missing filter can trigger one repair. Research uses the built-in role filter. In Advanced SQL, inspect the resulting role, year, and whether the ranking uses compensation from the filer or related organizations. A valid query can still answer the wrong question.
+
 ## Testing a model
 
-Run `python ask_benchmark.py --models qwen3.5:9b gemma4:12b` with local Ollama tags that are already installed. This opt-in benchmark sends 18 synthetic questions to each model independently of the normal deterministic routes. It prints the expected and actual topic, errors and median time. No model is installed or selected by this command.
+Keep `qwen3.5:9b` as the local default for this installation. The shared `OLLAMA_MODEL` setting also affects grant AI. A benchmark can choose a different installed tag without editing that setting. Leave the field blank to disable automatic model selection.
 
-The benchmark measures classification only. Test database correctness separately with `python -m pytest -q`, and compare representative staging answers against the specialty modules. Include ambiguous names, unsupported requests, amendments, missing fields, review holds, cross-source follow-ups, truncation, CSV parity and cancellation. Recheck the capability list and release identities after a monthly refresh. No new database build or external service is required for these changes.
+From the project root, run `python ask_benchmark.py --sql --models qwen3.5:9b`. With a configured default you can omit `--models qwen3.5:9b`. The CLI sends 18 original and 12 additional synthetic prompts directly to the topic classifier. The regular Research planner handles many of these without a model. The optional `--sql` flag adds 12 answer checks using a fresh query-only SQLite fixture for each attempt. It compares named columns, values and order, including superseded returns, one leading-zero EIN, missing and zero dues, and a director who earns more than the highest-paid officer. A different alias may require review. A missed answer gives a nonzero exit code.
+
+Use an idle Ollama server. The CLI uses only the first configured `/api/chat` endpoint. Space-separated `--models` tags run sequentially. The benchmark checks installed tags, refuses to start on a busy server and requests an unload after each model. If it cannot verify an empty model list, it stops. Avoid simultaneous queries while benchmarking. No model is downloaded.
+
+Run `python -m pytest tests -q` for the offline suite. In staging, check the subject and years, grant direction and pending status, amendments, blank amounts, officer roles, CSV headings and rows, cancellation and session isolation. Recheck the source catalog and release identity after a monthly data update.
