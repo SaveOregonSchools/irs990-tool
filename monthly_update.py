@@ -292,6 +292,7 @@ def stage(cfg, parent, todo, directory, observation_path):
         receipts["grant_verification"] = directory / "matching" / "run-state.json"
         inputs["prior_review_audit"] = str(directory / "matching" / "reviews.csv")
         if reviewed:
+            import grant_national_guard
             import monthly_grant_fields
             target("grant_review")
             payment_release = step("field-index", lambda: monthly_grant_fields.advance(
@@ -299,6 +300,8 @@ def stage(cfg, parent, todo, directory, observation_path):
                 inputs["bmf_dir"], cfg["min_free_gib"]))
             require(payment_release["stamp"] == bundle.stamp(paths["grant_review"])
                     and payment_release["source"] == bundle.stamp(paths["main"]), "Invalid reviewed payment index")
+            require(payment_release.get("national", {}).get("version") == grant_national_guard.VERSION,
+                    "Monthly grant projection lacks current national safeguards")
         raw_graph = "base_graph" if reviewed else "graph"
         target(raw_graph)
         step(

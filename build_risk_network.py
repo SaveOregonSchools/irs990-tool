@@ -624,6 +624,12 @@ def _enhanced_row_artifact_problem(row: sqlite3.Row) -> str:
         expected_confidence = row["__applied_confidence"]
         expected_source = _model_derived_enhanced_source(model)
 
+    # Mirror the source-review view before allowing documentary overrides.
+    if row["__base_match_status"] == nonspecific.NATIONAL_HOLD:
+        expected_ein, expected_name, expected_confidence, expected_source = "", "", 0.0, nonspecific.NATIONAL_HOLD
+    elif row["__base_match_status"] == "as_filed" and applied_grant_id is None:
+        expected_ein, expected_name, expected_confidence, expected_source = "", "", 0.0, "reported_ein_review"
+
     if "__label_reason" in row.keys() and row["__label_reason"] is not None:
         reason = nonspecific.reason(row["__base_recipient_reported_name"], row["__base_grantor_name"])
         if reason != row["__label_reason"]:

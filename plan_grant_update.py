@@ -21,7 +21,7 @@ import rebuild_irs990_slim_clean as loader
 import resolve_grant_recipients as resolver
 from grant_resolver_updates import (
     TABLE as RESOLVER_CHECKPOINT, grant_hits, filed_policy_changed, filed_conflict_ids,
-    policy_upgrades, filed_policy_ids,
+    policy_upgrades, filed_policy_ids, national_policy_ids,
 )
 
 
@@ -198,6 +198,8 @@ def plan(conn, xml_dirs=(), bmf_before=None, bmf_after=None, *, staged_filings_d
         checkpoint = conn.execute(f"SELECT policy FROM main.{RESOLVER_CHECKPOINT} WHERE id=1").fetchone()
         prior_version = json.loads(checkpoint[0])[0] if checkpoint else nonspecific.POLICY
         upgrade_filed, upgrade_self, upgrade_eins, upgrade_names = policy_upgrades(prior_version)
+        if prior_version != nonspecific.POLICY:
+            policy_grants.update(national_policy_ids(conn))
         if upgrade_filed:
             policy_grants.update(filed_policy_ids(conn, self_links=upgrade_self))
         if upgrade_eins:

@@ -8,6 +8,7 @@ import pytest
 
 import monthly_grant_fields as projection
 import monthly_field_rules as rules
+from grant_national_guard import NATIONAL, VERSION
 from grant_field_stage import FIELDS, ORGANIZATION, FOREIGN
 from release_bundle import stamp, ro
 from rebuild_irs990_slim_clean import build_schema
@@ -226,3 +227,182 @@ def test_bmf_only_and_unchanged_replay_reuse_original_fields(tmp_path):
         with closing(ro(main)) as d:
             assert d.execute("SELECT recipient_person_nm FROM grants WHERE id=2").fetchone()[0]=="Northside Museum"
         old,index=main,target
+
+
+@pytest.mark.parametrize("method", [NATIONAL, "deterministic"])
+def test_new_formation_evidence_rechecks_unchanged_national_link_once(tmp_path, method):
+    previous, index = tmp_path / "old.db", tmp_path / "review.db"
+    database(previous, False)
+    with closing(sqlite3.connect(previous)) as c, c:
+        c.executescript("""
+            ALTER TABLE grant_recipient_resolved ADD COLUMN resolved_state TEXT DEFAULT 'MI';
+            UPDATE returns SET period_end='2021-12-31' WHERE filing_id='old';
+            UPDATE returns SET tax_year=2023 WHERE filing_id='owner';
+            UPDATE canonical_by_ein_year SET tax_year=2023 WHERE filing_id='owner';
+        """)
+        c.execute("""UPDATE grant_recipient_resolved SET resolved_ein='810000002',
+            match_method=?, match_status='name_exact', confidence=0.88""", (NATIONAL,))
+    seed(index, previous)
+    with closing(sqlite3.connect(index)) as c, c:
+        c.execute("UPDATE payment SET method=?,recipient_ein='810000002',confidence=0.88", (method,))
+        c.execute("UPDATE summary SET linked=1,linked_dollars=100")
+    for month in (1, 2):
+        directory = tmp_path / str(month)
+        directory.mkdir()
+        main, next_index = directory / "main.db", directory / "review.db"
+        with closing(ro(previous)) as old, closing(sqlite3.connect(main)) as db, db:
+            old.backup(db)
+            if month == 1:
+                db.execute("INSERT INTO irs990_root(filing_id,formation_yr) VALUES('owner',2023)")
+        rules.install(main, previous, index, directory, directory, 0.01)
+        before = stamp(previous), stamp(index), stamp(main)
+        receipt = projection.advance(main, previous, index, next_index, directory, 0.01)
+        assert before == (stamp(previous), stamp(index), stamp(main))
+        assert receipt["totals"] == [1, 0, 100, 0]
+        guard = receipt["national"]
+        assert guard["version"] == VERSION
+        assert guard["examined"] == guard["removed_links"] == (1 if month == 1 else 0)
+        with closing(ro(next_index)) as db:
+            assert db.execute("SELECT recipient_ein,method,confidence FROM payment").fetchall() == [
+                ("", "national_hold_before_formation", None)]
+            assert db.execute("SELECT previous,chosen FROM ledger").fetchall() == [("810000002", "")]
+            assert db.execute("SELECT chosen,hold FROM effective").fetchall() == [("", 1)]
+        previous, index = main, next_index
+
+
+@pytest.mark.parametrize("source,expected", [
+    ("national_hold", ""),
+    ("ai_assisted", ""),
+    ("deterministic", ""),
+    ("filed_recipient_confirmed", "810000002"),
+])
+def test_new_resolver_hold_rejects_fallback_and_respects_documentary_review(tmp_path, source, expected):
+    previous, main, index, target = [tmp_path / x for x in ("old.db", "main.db", "old-index.db", "review.db")]
+    database(previous, False)
+    database(main, True)
+    seed(index, previous)
+    with closing(sqlite3.connect(main)) as db, db:
+        db.execute("""UPDATE grant_recipient_resolved SET match_status='national_hold',
+            match_method='national_hold_short_name' WHERE grant_id=3""")
+        db.executescript(f"""
+            ALTER TABLE grant_recipient_resolved ADD COLUMN resolved_state TEXT DEFAULT 'MI';
+            DROP VIEW grant_recipient_resolved_plus_ai_v1;
+            CREATE VIEW grant_recipient_resolved_plus_ai_v1 AS
+                SELECT *, '810000002' final_resolved_ein, 'Prior inference' final_resolved_org_name,
+                    0.99 final_confidence, '{source}' final_match_source, 'Sample' recipient_reported_name
+                FROM grant_recipient_resolved;
+        """)
+    rules.install(main, previous, index, tmp_path, tmp_path, 0.01)
+    result = projection.advance(main, previous, index, target, tmp_path, 0.01)
+    assert result["totals"] == ([2, 2, 200, 200] if expected else [2, 1, 200, 100])
+    with closing(ro(target)) as db:
+        value = db.execute("SELECT recipient_ein,method,confidence,recipient_name FROM payment WHERE id=3").fetchone()
+        assert value == ((expected, source, 0.99, "Prior inference") if expected else
+                         ("", "national_hold_short_name", None, "Sample"))
+
+
+def test_bootstrap_checks_only_unsupervised_national_payments(tmp_path):
+    from release_bundle import digest, write
+
+    main = tmp_path / "main.db"
+    target = tmp_path / "target.db"
+    inputs = {name: tmp_path / (name + ".db") for name in ("review", "prior", "base", "historic")}
+    database(main, False)
+    with closing(sqlite3.connect(main)) as db, db:
+        db.executescript("""
+            INSERT INTO grants(id,filing_id,filer_ein,business_name_line1_txt,cash_grant_amt)
+                VALUES(2,'old','810000001','Sample',100);
+            UPDATE grants SET recipient_ein='810000003';
+            INSERT INTO grant_recipient_resolved VALUES(2,'810000001','old',2021,100,'','','none','unresolved',0);
+            ALTER TABLE grant_recipient_resolved ADD COLUMN resolved_state TEXT DEFAULT 'MI';
+            ALTER TABLE grant_recipient_resolved ADD COLUMN recipient_reported_name TEXT DEFAULT 'Sample';
+        """)
+        db.execute("""UPDATE grant_recipient_resolved SET resolved_ein='810000002',match_method=?,
+            match_status='name_exact',confidence=0.88""", (NATIONAL,))
+    with closing(ro(main)) as src, closing(sqlite3.connect(inputs["historic"])) as dst:
+        src.backup(dst)
+    seed(inputs["review"], main)
+    with closing(sqlite3.connect(inputs["base"])) as db, db:
+        db.execute("CREATE TABLE payment(id INTEGER PRIMARY KEY,yr,amount,sig,recipient_ein)")
+        db.executemany("INSERT INTO payment VALUES(?,2021,100,zeroblob(20),'810000002')", [(1,), (2,)])
+    with closing(sqlite3.connect(inputs["prior"])) as db, db:
+        db.execute("CREATE TABLE supervised_member(id INTEGER PRIMARY KEY,chosen)")
+        db.execute("INSERT INTO supervised_member VALUES(2,'810000002')")
+    write(tmp_path / "published.json", dict(
+        version=projection.RULESET, digest=digest(inputs["review"]), previous_plan=digest(inputs["prior"]),
+        stamps={p.name: stamp(p)[2:4] for p in inputs.values()},
+        after=dict(n=2, linked_grants=2, dollars=200, linked_dollars=200)))
+    result = projection.bootstrap(main, target, inputs, 0.01)
+    assert result["totals"] == [2, 1, 200, 100]
+    assert result["national"]["examined"] == 1
+    with closing(ro(target)) as db:
+        assert db.execute("SELECT id,recipient_ein,method FROM payment ORDER BY id").fetchall() == [
+            (1, "", "national_hold_different_filed_ein"), (2, "810000002", "historical")]
+
+
+def test_new_deterministic_short_names_require_site_support(tmp_path):
+    previous, main, index, target = [tmp_path / x for x in ("old.db", "main.db", "old-index.db", "review.db")]
+    database(previous, False)
+    database(main, True)
+    seed(index, previous)
+    with closing(sqlite3.connect(main)) as db, db:
+        db.executescript("""
+            INSERT INTO returns(filing_id,ein,tax_year,return_type,org_name)
+                VALUES('other','810000003',2021,'990','Other donor');
+            INSERT INTO canonical_by_ein_year(ein,tax_year,filing_id,return_type)
+                VALUES('810000003',2021,'other','990');
+            UPDATE returns SET org_name='NABC' WHERE filing_id='owner';
+            UPDATE grants SET business_name_line1_txt='NABC',us_address_line1_txt='10 Main St',
+                us_city_nm='Albany',us_state_abbreviation_cd='NY',us_zip_cd='12207' WHERE id=3;
+            INSERT INTO grants(id,filing_id,filer_ein,business_name_line1_txt,us_address_line1_txt,
+                    us_city_nm,us_state_abbreviation_cd,us_zip_cd,cash_grant_amt,recipient_ein) VALUES
+                (4,'new','810000001','NABC','20 Main St','Albany','NY','12207',300,NULL),
+                (5,'other','810000003','NABC','10 Main Street','Albany','NY','12207',400,'810000002');
+            INSERT INTO grant_recipient_resolved VALUES
+                (4,'810000001','new',2021,300,'','','none','unresolved',0),
+                (5,'810000003','other',2021,400,'810000002','NABC','ein_exact','resolved',1);
+            ALTER TABLE grant_recipient_resolved ADD COLUMN resolved_state TEXT DEFAULT 'MI';
+            DROP VIEW grant_recipient_resolved_plus_ai_v1;
+            CREATE VIEW grant_recipient_resolved_plus_ai_v1 AS SELECT *, resolved_ein final_resolved_ein,
+                resolved_org_name final_resolved_org_name,confidence final_confidence,
+                'deterministic' final_match_source,'NABC' recipient_reported_name FROM grant_recipient_resolved;
+        """)
+        db.execute("""UPDATE grant_recipient_resolved SET resolved_ein='810000002',
+            resolved_org_name='NABC',match_method=?,match_status='name_exact',confidence=0.88
+            WHERE grant_id IN (3,4)""", (NATIONAL,))
+    rules.install(main, previous, index, tmp_path, tmp_path, 0.01)
+    result = projection.advance(main, previous, index, target, tmp_path, 0.01)
+    assert result["national"]["examined"] == 2
+    assert result["national"]["removed_dollars"] == 300
+    with closing(ro(target)) as db:
+        assert db.execute("SELECT id,recipient_ein,method FROM payment WHERE id IN (3,4) ORDER BY id").fetchall() == [
+            (3, "810000002", NATIONAL), (4, "", "national_hold_short_name")]
+
+
+def test_upgrade_keeps_supervised_choice_when_old_national_answer_becomes_as_filed(tmp_path):
+    previous, main, index, target = [tmp_path / x for x in ("old.db", "main.db", "old-index.db", "review.db")]
+    for path in (previous, main):
+        database(path, False)
+        with closing(sqlite3.connect(path)) as c, c:
+            c.execute("UPDATE grants SET recipient_ein='810000003'")
+            if path == previous:
+                c.execute("UPDATE grant_recipient_resolved SET resolved_ein='810000002',match_method=?",
+                          (NATIONAL,))
+            else:
+                c.execute("""UPDATE grant_recipient_resolved SET resolved_ein='',match_method='grantor_reported_ein',
+                         match_status='as_filed'""")
+                c.executescript("""
+                    DROP VIEW grant_recipient_resolved_plus_ai_v1;
+                    CREATE VIEW grant_recipient_resolved_plus_ai_v1 AS SELECT *,'' final_resolved_ein,
+                        '' final_resolved_org_name,0 final_confidence,'reported_ein_review' final_match_source,
+                        'Sample' recipient_reported_name FROM grant_recipient_resolved;
+                """)
+    seed(index, previous)
+    with closing(sqlite3.connect(index)) as c, c:
+        c.execute("UPDATE payment SET method='historical',recipient_ein='810000004'")
+        c.execute("UPDATE summary SET linked=1,linked_dollars=100")
+    rules.install(main, previous, index, tmp_path, tmp_path, 0.01)
+    receipt = projection.advance(main, previous, index, target, tmp_path, .01)
+    assert receipt["totals"] == [1, 1, 100, 100]
+    with closing(ro(target)) as db:
+        assert db.execute("SELECT recipient_ein,method FROM payment").fetchone() == ("810000004", "historical")

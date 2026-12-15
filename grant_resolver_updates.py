@@ -118,11 +118,27 @@ def paired_rows(old_conn, new_conn, sql, key, old_digest, new_digest, *, new_sql
 
 
 def policy_upgrades(prior_version):
-    filed = prior_version != nonspecific.POLICY
+    filed = prior_version not in (nonspecific.POLICY, nonspecific.PRESERVE_POLICY)
     self_links = filed and prior_version != nonspecific.SELF_LINK_POLICY
     invalid_eins = self_links and prior_version != nonspecific.FILED_EIN_POLICY
     names = invalid_eins and prior_version != nonspecific.ATTACHMENT_POLICY
     return filed, self_links, invalid_eins, names
+
+
+def national_conflict(row, check):
+    return check(row["filing_id"], resolver.normalize_name(row["recipient_reported_name"]),
+                 row["recipient_state"], row["recipient_reported_ein"],
+                 row["resolved_ein"], row["resolved_state"])
+
+
+def national_policy_ids(conn):
+    """Preview the same newly unsafe national matches as the incremental refresh."""
+    check = resolver.national_check(conn)
+    cols = "grant_id,filing_id,recipient_reported_name,recipient_state,recipient_reported_ein,resolved_ein,resolved_state"
+    for row in conn.execute(f"SELECT {cols} FROM main.{resolver.RESOLVED_TABLE} WHERE match_method=?",
+                            (resolver.national.NATIONAL,)):
+        if national_conflict(row, check):
+            yield row["grant_id"]
 
 
 def recheck_filed_result(row, *, self_links):
@@ -249,19 +265,24 @@ def _update_locked(conn, prior, args, discoveries=None):
     # Millions of former first-pass holds can retain a grantor-supplied EIN.
     # Store ordered IDs compactly and merge them during the normal grant scan.
     filed_ids = array("Q")
-    if upgrade_filed:
-        digest = hashlib.sha256()
-        for row in digest_rows(conn, OUTPUT, digest):
-            if recheck_filed_result(row, self_links=upgrade_self):
-                filed_ids.append(row["grant_id"])
-        output_hash = digest.hexdigest()
-    else:
-        output_hash = fingerprint(conn, OUTPUT)
+    # Formation evidence, other names in the recipient's state history and a
+    # donor's exact period end can change without changing any name lookup.
+    # Revalidate these dependencies in the required output pass on every run,
+    # including retries. Only newly conflicting selections need full scoring.
+    check = resolver.national_check(conn)
+    digest = hashlib.sha256()
+    for row in digest_rows(conn, OUTPUT, digest):
+        if row["match_method"] == resolver.national.NATIONAL and national_conflict(row, check):
+            reopened.add(row["grant_id"])
+        if upgrade_filed and recheck_filed_result(row, self_links=upgrade_self):
+            filed_ids.append(row["grant_id"])
+    del check
+    output_hash = digest.hexdigest()
     if output_hash != checkpoint["resolved"]:
         # A crash can follow the database commit but precede the runner's
         # progress marker. Only accept an independently certified current stage.
         current = conn.execute(f"SELECT * FROM {TABLE} WHERE id=1").fetchone()
-        if (current is not None and current["policy"] == policy(args) and current["resolved"] == output_hash
+        if (not reopened and current is not None and current["policy"] == policy(args) and current["resolved"] == output_hash
                 and certified_exclusions(current) == exclusion_fingerprint(conn)
                 and fingerprint(conn, current_sql) == current["identities"] and fingerprint(conn, current_grants) == current["grants"]):
             conn.rollback()
