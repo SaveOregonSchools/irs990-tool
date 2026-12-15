@@ -229,7 +229,7 @@ class AppPagesAndStatsTests(unittest.TestCase):
         self.assertIn('class="module-group module-group-irs"', body)
         self.assertIn('class="module-group module-group-maintenance"', body)
         self.assertIn("Select a module from the list below", body)
-        self.assertIn("Ask a plain-English question involving nonprofit tax data.", body)
+        self.assertIn("Explore filings, grants, federal audits, union records and risk indicators in plain English.", body)
         self.assertIn("Check coverage, record counts and freshness across the active databases.", body)
         self.assertIn("Fixture Query", body)
         self.assertIn("Runs a fixture query for tests.", body)

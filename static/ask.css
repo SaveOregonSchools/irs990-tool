@@ -1,0 +1,50 @@
+.ask-db .ask-input, .ask-db .ask-answer { font-size: 14px; }
+.ask-input textarea { margin: 6px 0 10px; }
+.ask-input #question { font-size: 16px; min-height: 76px; }
+.ask-db .ask-flex { display: flex; flex-wrap: wrap; gap: 9px; align-items: center; }
+.ask-db .ask-examples, .ask-caption, .ask-note, .ask-submit span, .ask-scope { color: var(--muted); font-size: 13px; }
+.ask-db .ask-examples { gap: 6px; margin: 10px 0 14px; }
+.ask-db .ask-examples button { padding: 4px 10px; font-size: 13px; border-radius: 15px; min-height: 30px; }
+.ask-db details { margin: 6px 0; }
+.ask-db summary { color: var(--primary-dark); cursor: pointer; padding-block: 3px; }
+.ask-db .ask-help ul { columns: 2; column-gap: 32px; padding-left: 20px; }
+.ask-help li { break-inside: avoid; margin-bottom: 4px; }
+.ask-context, .ask-advanced[open], .ask-help[open], .ask-empty {
+  background: var(--panel); border-radius: 8px; padding: 12px 15px; margin-bottom: 14px;
+}
+.ask-context a { margin-left: 10px; }
+.ask-input details .ask-flex { align-items: end; margin: 10px 0; }
+.ask-input details .ask-flex label { display: grid; gap: 4px; font-weight: 600; min-width: 0; }
+.ask-input .ask-flex label input, .ask-input .ask-flex label select { min-width: 0; width: 100%; font-weight: 400; }
+.ask-input #manual_sql, .ask-answer pre { font: 13px/1.5 Consolas, monospace; }
+.ask-answer pre { white-space: pre-wrap; overflow-wrap: anywhere; padding: 14px; background: var(--panel); }
+.ask-submit { border-top: 1px solid var(--border); padding-top: 15px; margin-top: 14px; }
+.ask-db .ask-answer { margin-top: 18px; border-top: 3px solid #087484; }
+.ask-answer h2 { font-size: 19px; line-height: 1.45; margin: 12px 0 8px; text-wrap: pretty; }
+.ask-eyebrow { font-size: 12px; font-weight: 650; color: #085f70; letter-spacing: .055em; text-transform: uppercase; }
+.ask-original { font-size: 15px; margin-block: 8px 3px; }
+.ask-note { margin: 4px 0; }
+.ask-actions { border-top: 1px solid var(--border); padding-top: 13px; margin: 15px 0 10px; }
+.ask-actions form { margin: 0 0 0 auto; }
+.ask-actions a { font-weight: 600; }
+.ask-db .ask-answer td { max-width: 310px; white-space: normal; overflow-wrap: anywhere; min-width: 90px; }
+.ask-db .ask-answer td.ask-number { font-variant-numeric: tabular-nums; text-align: right; white-space: nowrap; }
+.ask-db .ask-answer td.ask-id { font-variant-numeric: tabular-nums; white-space: nowrap; }
+.ask-db .ask-answer td.ask-long { min-width: 210px; }
+.ask-db .ask-blank { color: var(--muted); font-style: italic; }
+.ask-db .ask-warning { color: #814007; background: #fff2d9; border-radius: 6px; padding: 5px 9px; }
+.ask-db .ask-caption { margin-top: 8px; }
+.ask-db .running-msg button { margin-left: 12px; }
+.ask-db .ask-answer:has(#ask-all:not(:checked)) .ask-extra { display: none; }
+.ask-db .ask-answer:has(#ask-all:not(:checked)) table { width: 100%; }
+.ask-db .ask-answer td { overflow: visible; }
+@media (max-width: 700px) {
+  .ask-db .ask-help ul { columns: 1; }
+  .ask-actions form { margin-left: 0; }
+  .ask-db .ask-examples button { min-height: 41px; }
+  .ask-db .ask-answer:has(#ask-all:not(:checked)) :is(tbody, tr, table) { display: block; }
+  .ask-db .ask-answer:has(#ask-all:not(:checked)) thead { position: absolute; clip-path: inset(50%); width: 1px; height: 1px; overflow: hidden; }
+  .ask-db .ask-answer:has(#ask-all:not(:checked)) tr { padding: 8px 0; border-bottom: 1px solid var(--border); }
+  .ask-db .ask-answer:has(#ask-all:not(:checked)) td:not(.ask-extra) { display: grid; grid-template-columns: minmax(90px, 42%) minmax(0, 1fr); gap: 8px; padding: 4px 12px; border: 0; white-space: normal; max-width: none; }
+  .ask-db .ask-answer:has(#ask-all:not(:checked)) td::before { content: attr(data-label); color: var(--muted); text-align: left; font-style: normal; }
+}

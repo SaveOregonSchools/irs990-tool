@@ -191,8 +191,7 @@ def test_ask_sql_preview_preserves_complete_export_and_query_guard(tmp_path, mon
     calls = []
     sql = "SELECT ein FROM returns ORDER BY ein LIMIT 3"
     monkeypatch.setattr(ask, "_call_ollama", lambda *a: (calls.append(a) or ("ok", sql)))
-    monkeypatch.setattr(ask, "_GENERATED", ask.OrderedDict())
-    form = dict(question="Example", model="fixture", _limit="1")
+    form = dict(question="Example", model="fixture", _limit="1", sql_mode="generate")
     app = Flask(__name__)
     with app.test_request_context("/"):
         assert ask.run(form)[1] == [(sql, "1")]
@@ -200,7 +199,8 @@ def test_ask_sql_preview_preserves_complete_export_and_query_guard(tmp_path, mon
         assert ask.export_headers(form) == ["ein"]
         assert list(ask.export_rows(form)) == [("1",), ("2",), ("3",)]
     assert len(calls) == 1
-    assert ask.run(dict(form, sql_mode="manual", manual_sql="SELECT ein FROM returns"))[1][0][1] == "validation_error"
+    failed = ask.run(dict(form, sql_mode="manual", manual_sql="SELECT ein FROM returns"))[1]
+    assert not failed and "LIMIT" in failed.report.error
 
 
 def test_csv_batches_quoted_headers_and_closes_cancelled_iterator(monkeypatch):

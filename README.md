@@ -298,7 +298,7 @@ database.
 
 | Module | Primary use |
 |---|---|
-| Ask Database | Generate, inspect, validate, and optionally run read-only SQLite from a plain-English question. |
+| Ask Database | Explore local IRS, grant, union, audit and risk evidence in plain English. Refine a result or inspect validated SQL. |
 | Core Data Lookup | Organization, filing, financial, address, mission, status, and indicator data. |
 | Find EINs by Organization Name | Deterministic normalized-name matching with optional fuzzy fallback. |
 | Grants Paid / Received / Paid-Received | Research grantor and recipient relationships and export results. |
@@ -393,17 +393,15 @@ first full network-build checklist are consolidated in the
 
 ## Ask Database and Ollama
 
-Ask Database uses `queries/ask_database.py`, `ai/irs990_ai_schema.md`, and the
-configured Ollama endpoint/model. Generated SQL must:
+Research mode runs common questions directly against local, read-only sources.
+Enter an EIN and a year, or choose one of the sample questions. Use follow-ups
+to refine the result or check the selected organizations in a different source.
+The available topics reflect installed data. External searches are separate.
 
-- start with `SELECT` or `WITH`;
-- use approved tables and views;
-- avoid forbidden write/admin keywords;
-- use approved qualified columns; and
-- include a numeric `LIMIT`.
-
-The SQL is displayed for review. See [AI Schema Guide](ai/README.md) and
-[Ollama Configuration](config/README.md).
+Advanced settings include manual SQL and generation through configured Ollama
+servers. Existing SQL validation and read-only restrictions apply throughout.
+See the [research guide](docs/ask-database.md), [SQL schema guide](ai/README.md)
+and [Ollama configuration](config/README.md).
 
 ## Enhanced grant-recipient matching
 

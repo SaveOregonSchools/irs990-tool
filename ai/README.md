@@ -6,7 +6,9 @@ This folder contains the compact schema guide used by the Ask Database query mod
 ai/irs990_ai_schema.md
 ```
 
-The guide is included in the prompt sent to Ollama when the user asks a plain-English database question.
+Advanced SQL generation and repair include this guide. Research mode uses
+the [local topic catalog](../queries/_ask_plan.py) and bounded evidence lookups.
+See [Ask Database](../docs/ask-database.md) for the differences.
 
 ---
 

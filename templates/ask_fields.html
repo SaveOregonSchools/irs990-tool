@@ -1,0 +1,57 @@
+{% set mode = form.get('sql_mode','research') %}
+<input type="hidden" name="job" value="{{ job }}">
+<div class="ask-input">
+  {% if plan %}
+  <div class="ask-context">
+    <input type="hidden" name="context" value="{{ form.context }}">
+    <label><input type="checkbox" name="continue" value="1" checked> Continue with {{ scope(plan) }}</label>
+    <a href="{{ root }}/query/ask_database">Start over</a>
+    <details>
+      <summary>Edit subjects and years</summary>
+      <div class="ask-flex">
+        <label>{{ 'Result EINs' if plan.topic == 'ranking' else 'EINs' }}<input name="subjects" value="{{ (plan.cohort if plan.topic == 'ranking' else plan.eins)|join(', ') }}"></label>
+        <label>From<input type="number" name="start" min="1900" max="2099" value="{{ plan.start or '' }}"></label>
+        <label>Through<input type="number" name="end" min="1900" max="2099" value="{{ plan.end or '' }}"></label>
+      </div>
+    </details>
+  </div>
+  {% endif %}
+  <label for="question"><b>{{ 'Ask a follow-up' if plan else 'Your question' }}</b></label>
+  <textarea id="question" name="question" maxlength="1200" rows="2" placeholder="Ask about an EIN or a group of organizations. Include a year or range.">{{ '' if plan and form.run_id else form.get('question','') }}</textarea>
+  <div class="ask-flex ask-examples" aria-label="Example questions">
+    <span>Try</span>
+    {% for label, example in examples.items() %}
+    <button type="button" class="secondary" data-question="{{ example }}" data-new="1">{{ label }}</button>
+    {% endfor %}
+  </div>
+  <details class="ask-help">
+    <summary>What can I ask?</summary>
+    <p>Use a nine-digit EIN or a full organization name in quotes. Use donor tax years for grants and audit years for federal findings. Research uses local records, with Ollama for unfamiliar phrasing or advanced SQL.</p>
+    <ul>{% for key, title in topics.items() %}
+      <li>{{ title }}{% if availability.get(key) %} <b>Unavailable · {{ availability[key] }}</b>{% endif %}</li>
+    {% endfor %}</ul>
+    {% if reviewed %}<p>Payments pending payee review are shown separately in grant research. Advanced SQL includes provisional links in the grant view.</p>{% endif %}
+  </details>
+  <details class="ask-advanced" {% if mode != 'research' or form.get('generate_only') %}open{% endif %}>
+    <summary>Advanced settings &amp; SQL</summary>
+    <div class="ask-flex">
+      <label>Mode<select name="sql_mode">{% for key,title in [('research','Research'),('generate','Generate SQL'),('manual','Run existing SQL')] %}
+        <option value="{{ key }}" {% if key==mode %}selected{% endif %}>{{ title }}</option>
+      {% endfor %}</select></label>
+      <label>Ollama model<input name="model" maxlength="128" value="{{ form.get('model') or default_model }}"></label>
+      <label>Complexity<select name="query_complexity">{% for key,cfg in options.items() %}
+        <option value="{{ key }}" {% if key==form.get('query_complexity',default_complexity) %}selected{% endif %}>{{ cfg.label }}</option>
+      {% endfor %}</select></label>
+      <label>Preview rows<input type="number" name="_limit" min="1" max="500" value="{{ form.get('_limit',50) }}"></label>
+    </div>
+    <label for="manual_sql">Existing SQL · select “Run existing SQL” to use this statement</label>
+    <textarea name="manual_sql" id="manual_sql" rows="4" maxlength="32000" spellcheck="false" placeholder="SELECT … FROM … LIMIT 100">{{ form.get('manual_sql','') }}</textarea>
+    <label><input type="checkbox" name="generate_only" value="1" {% if form.get('generate_only') %}checked{% endif %}> Validate SQL only, without running it</label>
+    <p>Read-only SELECT or WITH using approved IRS columns. End with LIMIT 1 to 10,000. SQL cannot access review flags or other databases.</p>
+    {% if reviewed %}<p>The SQL grant view includes matches pending payee review. Check Grants Received before attributing payments.</p>{% endif %}
+  </details>
+  <div class="ask-flex ask-submit">
+    <button type="submit" id="ask-submit">{{ 'Run SQL' if mode == 'manual' else 'Ask Database' }}</button>
+    <span>Local records · Read-only</span>
+  </div>
+</div>

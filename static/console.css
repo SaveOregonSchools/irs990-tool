@@ -354,7 +354,6 @@ table, .stats-summary, .stats-figures, .metrics { font-variant-numeric: tabular-
 th, td { text-align: left; vertical-align: top; padding: 10px 13px; border-bottom: 1px solid #e3eaf1; }
 td { max-width: 300px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 td.org-name { min-width: 16rem; white-space: normal; overflow-wrap: anywhere; }
-.ask-db td:nth-child(3) { max-width: 900px; white-space: pre-wrap; overflow: visible; font: 13px/1.5 Consolas, monospace; }
 thead th { position: sticky; top: 0; background: #e9f0f7; color: #28445e; font-size: .94em; font-weight: 650; }
 tbody tr:nth-child(even) { background: #f8fafc; }
 tbody tr:hover { background: #eaf7fb; }

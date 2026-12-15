@@ -1,33 +1,22 @@
-# queries/ask_database.py
-# Natural language -> SQL generator/runner for IRS 990 database.
-#
-# Phase 2 behavior:
-# - Takes a plain-English question.
-# - Loads ai/irs990_ai_schema.md.
-# - Calls Ollama on the AI server.
-# - Shows the generated SQL.
-# - Optionally validates and runs the SQL preview.
-#
-# Safety:
-# - Uses read-only connect_ro().
-# - Allows only SELECT / WITH queries.
-# - Blocks write/admin SQL keywords.
-# - Allows only approved tables/views.
-# - Requires LIMIT.
-# - Validates qualified column references against approved table/view schemas.
-# - Includes query-complexity selector plus automatic repair for truncated or incomplete SQL.
+"""Research questions, structured local evidence and advanced read-only SQL."""
+from time import monotonic
+import logging
+from queries import _ask_model, _ask_runs as runs
+from queries._ask_runs import job_status
+from queries._ask_types import Answer
+from queries._ask_ui import render_fields, render_results
+DISABLE_ROW_LIMIT = True
+HIDE_PREVIEW_LIMIT = True
+HIDE_CSV_EXPORT = True
+INLINE_RUN_BUTTON = True
 
-from typing import Iterable, Tuple, List
+from typing import Tuple, List
 from contextlib import closing
-from collections import OrderedDict
-from threading import Lock
 from pathlib import Path
 import os
 import json
 import re
 import sqlite3
-import urllib.request
-import urllib.error
 
 try:
     from dotenv import load_dotenv
@@ -48,16 +37,12 @@ if load_dotenv:
 
 META = {
     "key": "ask_database",
-    "name": "Ask Database - Generate/Run SQL",
-    "description": (
-        "Ask a plain-English question about the IRS 990 database. "
-        "Can generate SQL only, or validate and run a preview. Includes column-level validation, calculation hints, a query-complexity selector, and automatic repair for incomplete SQL."
-    ),
+    "name": "Ask Database",
+    "description": "Ask about a nonprofit, compare organizations or follow a lead across local records.",
 }
 
-HEADERS = ["question", "status", "generated_sql"]
+HEADERS = ["status"]
 META["headers"] = HEADERS
-
 
 def _env_list(name: str, default: str = "") -> List[str]:
     raw = os.getenv(name, default) or ""
@@ -71,11 +56,6 @@ OLLAMA_ENDPOINTS = _env_list(
 
 OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "").strip()
 
-
-# Only the generated statement survives a request, so exporting can repeat
-# the displayed query without retaining rows or asking the model again.
-_GENERATED = OrderedDict()
-_SQL_LOCK = Lock()
 
 APPROVED_TABLES = {
     "returns",
@@ -178,21 +158,6 @@ FORBIDDEN_KEYWORDS = {
 }
 
 
-def _html(s: str) -> str:
-    return (
-        (s or "")
-        .replace("&", "&amp;")
-        .replace("<", "&lt;")
-        .replace(">", "&gt;")
-        .replace('"', "&quot;")
-    )
-
-
-def _app_root() -> Path:
-    # queries/ask_database_v2.py -> parent is queries, parent.parent is app folder
-    return Path(__file__).resolve().parent.parent
-
-
 def _schema_path() -> Path:
     return _app_root() / "ai" / "irs990_ai_schema.md"
 
@@ -203,7 +168,7 @@ def _load_schema_guide() -> str:
         raise FileNotFoundError(f"Schema guide not found: {path}")
     guide = path.read_text(encoding="utf-8")
     if common.GRANT_REVIEW_DB_PATH is not None:
-        guide += ("\nIn this staged release, grants_compat_v1 contains canonical paid grants "
+        guide += ("\nIn this release, grants_compat_v1 contains canonical paid grants "
                   "after field corrections. recipient_ein includes provisional matches pending payee review. "
                   "The view has no pending column. Never describe its matches as confirmed. "
                   "An empty value means unlinked. Never infer an EIN from the recipient name.\n")
@@ -303,92 +268,6 @@ def _ollama_options_for_complexity(complexity: str) -> dict:
         "timeout": int(os.getenv("OLLAMA_TIMEOUT", str(c["timeout"]))),
     }
 
-def render_fields(form) -> str:
-    f = form or {}
-    question = f.get("question", "")
-    model = (f.get("model", OLLAMA_MODEL) or "").strip()
-    generate_only = f.get("generate_only") in (True, "true", "on", "1")
-    sql_mode = f.get("sql_mode", "generate")
-    manual_sql = f.get("manual_sql", "")
-    complexity = _normalize_complexity(f.get("query_complexity", DEFAULT_COMPLEXITY))
-    complexity_options_html = "\n".join(
-        f'<option value="{key}" {"selected" if key == complexity else ""}>{_html(cfg["label"])}</option>'
-        for key, cfg in COMPLEXITY_OPTIONS.items()
-    )
-    complexity_help = _html(COMPLEXITY_OPTIONS[complexity]["description"])
-    grant_note = ""
-    if common.GRANT_REVIEW_DB_PATH is not None:
-        grant_note = (
-            '<p><b>Grant matches can be provisional.</b> Results and exports from '
-            '<code>grants_compat_v1</code> include matches pending payee review. '
-            'Check the pending and review_reason columns in enhanced Grants Paid or '
-            'Grants Received before attributing a payment.</p>'
-        )
-
-    return f"""
-    {grant_note}
-    <div class="row" style="display:flex; gap:20px; align-items:center; flex-wrap:wrap;">
-      <label>
-        <input type="radio" name="sql_mode" value="generate" {"checked" if sql_mode != "manual" else ""}>
-        <b>Ask question / generate SQL</b>
-      </label>
-
-      <label>
-        <input type="radio" name="sql_mode" value="manual" {"checked" if sql_mode == "manual" else ""}>
-        <b>Run existing SQL</b>
-      </label>
-    </div>
-
-    <div class="row">
-      <label for="question"><b>Ask a database question:</b></label><br>
-      <textarea id="question" name="question" rows="5"
-        placeholder="Example: Show Oregon nonprofits with more than $1 million in government grants in 2022.">{_html(question)}</textarea>
-      <div style="color:#666; font-size:90%; margin-top:4px;">
-        Used when “Ask question / generate SQL” is selected. By default, the app generates SQL and runs a validated preview.
-      </div>
-    </div>
-
-    <div class="row">
-      <label for="manual_sql"><b>Existing SQL to validate and run:</b></label><br>
-      <textarea id="manual_sql" name="manual_sql" rows="10"
-        placeholder="Paste a SELECT query here. It must use approved tables/views and include LIMIT.">{_html(manual_sql)}</textarea>
-      <div style="color:#666; font-size:90%; margin-top:4px;">
-        Used when “Run existing SQL” is selected. This does not call Ollama.
-      </div>
-    </div>
-
-    <div class="row" style="display:flex; gap:16px; flex-wrap:wrap; align-items:center;">
-      <label>
-        <b>Ollama model:</b>
-        <input type="text" name="model" value="{_html(model)}" style="width:260px;">
-          <div style="color:#666; font-size:90%; margin-top:4px;">
-            Leave blank to use the model configured in .env as OLLAMA_MODEL.
-          </div>
-      </label>
-
-      <label>
-        <b>Query complexity:</b>
-        <select name="query_complexity" style="min-width:260px;">
-          {complexity_options_html}
-        </select>
-      </label>
-
-      <label>
-        <input type="checkbox" name="generate_only" {"checked" if generate_only else ""}>
-        <b>Generate SQL only — do not run preview</b>
-      </label>
-    </div>
-
-    <div class="row" style="color:#666; font-size:90%;">
-      Default behavior: generate SQL, validate it, and run a preview.
-      Safety rules: SELECT/WITH only, approved tables only, LIMIT required.
-      For “Run existing SQL,” the SQL is always validated and run directly.<br>
-      Selected complexity: {complexity_help}
-    </div>
-    """
-
-
-
 def _question_hints(question: str) -> str:
     """
     Add narrow, task-specific hints for common questions where small local models
@@ -397,7 +276,7 @@ def _question_hints(question: str) -> str:
     q = (question or "").lower()
     hints = []
 
-    if any(w in q for w in ("growth", "grew", "increase", "decrease", "change", "from", "between")):
+    if any(w in q for w in ("growth", "grew", "increase", "decrease", "change", "between")):
         hints.append("""
 For multi-year comparisons, do not invent growth columns. Build one CTE per year from canonical_by_ein_year + filer_names + core_hot, then join the CTEs on EIN. For revenue growth, use h.total_revenue. For expense growth, use h.total_expenses. For grant growth, use h.grants_paid or h.government_grants depending on the question.
 """.strip())
@@ -450,181 +329,19 @@ Return only the complete SQLite SQL query. Make sure it ends with a numeric LIMI
     ]
 
 
-def _extract_ollama_content(data: dict) -> str:
-    """
-    Extract assistant text from Ollama /api/chat response variants.
-    Normal response shape is {"message": {"content": "..."}}.
-    This also tolerates legacy-ish shapes so an unusual response does not look empty.
-    """
-    if not isinstance(data, dict):
-        return ""
-    msg = data.get("message") or {}
-    if isinstance(msg, dict):
-        content = msg.get("content") or ""
-        if content:
-            return str(content).strip()
-    for key in ("response", "content", "text"):
-        val = data.get(key)
-        if val:
-            return str(val).strip()
-    return ""
+def _call_ollama(question, model, complexity="standard"):
+    from queries._ask_plan import _EIN
+    question = _EIN.sub(r"\1\2", question)
+    return "ok", _clean_sql(_ask_model.chat(
+        OLLAMA_ENDPOINTS, model, _ollama_options_for_complexity(complexity),
+        _build_prompt(_load_schema_guide(), question)))
 
 
-def _ollama_empty_detail(data: dict) -> str:
-    """Small diagnostic string for empty Ollama responses."""
-    if not isinstance(data, dict):
-        return "non-JSON response object"
-    bits = []
-    for k in ("model", "done", "done_reason", "total_duration", "load_duration", "prompt_eval_count", "eval_count"):
-        if k in data:
-            bits.append(f"{k}={data.get(k)}")
-    msg = data.get("message")
-    if isinstance(msg, dict):
-        bits.append("message_keys=" + ",".join(sorted(msg.keys())))
-    return "; ".join(bits) if bits else "no diagnostic fields returned"
+def _repair_sql_with_ollama(question, bad_sql, error_message, model, complexity="standard"):
+    return _call_ollama(
+        f"{question}\nCorrect this failed query. Return only SQL.\n{bad_sql}\nSQLite reported {error_message}",
+        model, complexity)
 
-def _call_ollama(question: str, model: str, complexity: str = "standard") -> Tuple[str, str]:
-    schema_guide = _load_schema_guide()
-    messages = _build_prompt(schema_guide, question)
-
-    ollama_opts = _ollama_options_for_complexity(complexity)
-
-    payload = {
-        "model": model,
-        "messages": messages,
-        "stream": False,
-        "keep_alive": "30m",
-        "options": {
-            "temperature": 0.1,
-            "top_p": 0.9,
-            "num_ctx": ollama_opts["num_ctx"],
-            "num_predict": ollama_opts["num_predict"],
-        },
-    }
-
-    body = json.dumps(payload).encode("utf-8")
-    errors = []
-
-    for endpoint in OLLAMA_ENDPOINTS:
-        req = urllib.request.Request(
-            endpoint,
-            data=body,
-            headers={"Content-Type": "application/json"},
-            method="POST",
-        )
-
-        try:
-            with urllib.request.urlopen(req, timeout=ollama_opts["timeout"]) as resp:
-                raw = resp.read().decode("utf-8", errors="replace")
-                data = json.loads(raw)
-                content = _extract_ollama_content(data)
-
-                if not content:
-                    # Do not stop on the first empty endpoint. Record diagnostics and
-                    # try the LAN fallback before returning an error.
-                    errors.append(f"{endpoint}: empty response ({_ollama_empty_detail(data)})")
-                    continue
-
-                return "ok", _clean_sql(content)
-
-        except urllib.error.URLError as e:
-            errors.append(f"{endpoint}: {e}")
-        except TimeoutError as e:
-            errors.append(f"{endpoint}: timeout: {e}")
-        except Exception as e:
-            errors.append(f"{endpoint}: {type(e).__name__}: {e}")
-
-    return "error", "Could not get a usable response from Ollama.\n\n" + "\n".join(errors)
-
-def _repair_sql_with_ollama(question: str, bad_sql: str, error_message: str, model: str, complexity: str = "standard") -> Tuple[str, str]:
-    """
-    One-shot SQL repair.
-    Sends the original question, failed SQL, SQLite error, and schema guide back to Ollama.
-    Returns (status, repaired_sql_or_error).
-    """
-    schema_guide = _load_schema_guide()
-
-    system_msg = f"""
-You are an expert SQLite SQL repair assistant for an IRS 990 research database.
-
-Your job:
-- Fix the SQL query so it runs in SQLite.
-- Return SQL only.
-- Do not explain the SQL.
-- Do not wrap the SQL in markdown.
-- Do not include backticks.
-- Use only the schema guide below.
-- Only return one SELECT or WITH query.
-- Always include LIMIT 500 unless the original question asks for fewer rows.
-- Return a complete query. Do not stop mid-query. The final query must include a numeric LIMIT.
-
-SCHEMA GUIDE:
-{schema_guide}
-""".strip()
-
-    user_msg = f"""
-Original user question:
-{question}
-
-The SQL below failed:
-
-{bad_sql}
-
-SQLite error:
-{error_message}
-
-Return only the corrected SQLite SQL query.
-""".strip()
-
-    ollama_opts = _ollama_options_for_complexity(complexity)
-
-    payload = {
-        "model": model,
-        "messages": [
-            {"role": "system", "content": system_msg},
-            {"role": "user", "content": user_msg},
-        ],
-        "stream": False,
-        "keep_alive": "30m",
-        "options": {
-            "temperature": 0.05,
-            "num_ctx": ollama_opts["num_ctx"],
-            "num_predict": ollama_opts["num_predict"],
-            "top_p": 0.9,
-        },
-    }
-
-    body = json.dumps(payload).encode("utf-8")
-    errors = []
-
-    for endpoint in OLLAMA_ENDPOINTS:
-        req = urllib.request.Request(
-            endpoint,
-            data=body,
-            headers={"Content-Type": "application/json"},
-            method="POST",
-        )
-
-        try:
-            with urllib.request.urlopen(req, timeout=ollama_opts["timeout"]) as resp:
-                raw = resp.read().decode("utf-8", errors="replace")
-                data = json.loads(raw)
-                content = _extract_ollama_content(data)
-
-                if not content:
-                    errors.append(f"{endpoint}: empty repair response ({_ollama_empty_detail(data)})")
-                    continue
-
-                return "ok", _clean_sql(content)
-
-        except urllib.error.URLError as e:
-            errors.append(f"{endpoint}: {e}")
-        except TimeoutError as e:
-            errors.append(f"{endpoint}: timeout: {e}")
-        except Exception as e:
-            errors.append(f"{endpoint}: {type(e).__name__}: {e}")
-
-    return "error", "Could not get a usable SQL repair response from Ollama.\n\n" + "\n".join(errors)
 
 def _clean_sql(text: str) -> str:
     """
@@ -693,7 +410,7 @@ def _extract_table_refs(cleaned_sql: str) -> List[Tuple[str, str]]:
     no_strings = _strip_string_literals(cleaned_sql)
     pattern = re.compile(
         r"\b(?:FROM|JOIN)\s+([a-zA-Z_][a-zA-Z0-9_]*)"
-        r"(?:\s+(?:AS\s+)?([a-zA-Z_][a-zA-Z0-9_]*))?",
+        r"(?:\s+(?:AS\s+)?(?!join\b)([a-zA-Z_][a-zA-Z0-9_]*))?",
         flags=re.IGNORECASE,
     )
     reserved = {
@@ -780,6 +497,10 @@ def _validate_sql(sql: str) -> Tuple[bool, str]:
     if not re.search(r"\blimit\s+\d+\b", lowered):
         return False, "Generated SQL must include a numeric LIMIT."
 
+    limit = _sql_limit(cleaned)
+    if limit is None or limit < 1 or limit > runs.MAX_ROWS:
+        return False, "End the statement with a numeric LIMIT between 1 and 10000."
+
     cte_names = _extract_cte_names(cleaned)
     refs = _extract_table_refs(cleaned)
     refs_lower = {table for table, alias in refs}
@@ -798,306 +519,238 @@ def _validate_sql(sql: str) -> Tuple[bool, str]:
     return True, "SQL passed validation."
 
 
-def _run_sql_preview(sql: str, limit=None) -> Tuple[List[str], List[Tuple]]:
-    names = any(table == "filer_names" for table, _ in _extract_table_refs(sql))
-    schedule = "sched_r_related_orgs_expanded" in sql.lower()
-    with closing(connect_ro(with_filer_names=names, with_schedule_r=schedule)) as conn:
-        try:
-            cur = conn.execute(sql)
-            headers = [d[0] for d in cur.description] if cur.description else []
-            return headers, cur.fetchall() if limit is None else cur.fetchmany(limit)
-        except sqlite3.OperationalError as exc:
-            if names and "user-defined function raised exception" in str(exc):
-                raise ValueError(
-                    "Narrow filer_names by EIN, first_line prefix, or a smaller set of filing IDs. "
-                    "One query can check up to 500 legacy XML headers."
-                ) from exc
-            raise
+def _sql_limit(sql):
+    cleaned = _strip_string_literals(_strip_sql_comments(sql)).rstrip(";").rstrip()
+    match = re.search(r"\blimit\s+([0-9]{1,6})(?:\s+offset\s+[0-9]{1,9})?\s*$", cleaned, re.I)
+    return int(match[1]) if match else None
 
 
-def _generate_only(question: str, model: str, complexity: str = "standard") -> Tuple[List[str], List[Tuple]]:
-    status, generated = _call_ollama(question, model, complexity)
-    return HEADERS, [(question, status, generated)]
+def _authorize(db, sql):
+    """Enforce direct column access inside SQLite, including unqualified names.
 
-
-def _looks_truncated_sql(sql: str) -> bool:
+    Record access needed to expand each trusted view on this exact connection.
+    The temp grant and name views read private backing tables internally. Those
+    permissions do not apply to direct reads from user SQL.
     """
-    Best-effort detection for SQL that was cut off by the model before it completed.
-    This catches cases like ending in "ON r18.ein = r24" or having unbalanced
-    parentheses. It is intentionally conservative; valid SQL still goes through
-    normal validation/execution.
-    """
-    s = _strip_sql_comments(sql or "").strip()
-    if not s:
-        return True
+    dependencies = set()
 
-    lowered = s.lower().rstrip("; \n\t")
+    def observe(action, table, column, schema, source):
+        if action == sqlite3.SQLITE_READ and source:
+            dependencies.add((table, column, schema, source))
+        return sqlite3.SQLITE_OK
 
-    # Common dangling endings when generation is cut off.
-    dangling_patterns = [
-        r"\b(on|where|and|or|join|from|order\s+by|group\s+by|having|limit)\s*$",
-        r"[.=,+\-*/(]\s*$",
-        r"\b[a-zA-Z_][a-zA-Z0-9_]*\.$",
-    ]
-    if any(re.search(p, lowered, flags=re.IGNORECASE) for p in dangling_patterns):
-        return True
+    db.execute("PRAGMA query_only=ON")
+    if hasattr(db, "setlimit"):
+        db.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, 1024 * 1024)
+    db.set_authorizer(observe)
+    views = {row[0] for row in db.execute(
+        "SELECT name FROM sqlite_master WHERE type='view' UNION SELECT name FROM sqlite_temp_master WHERE type='view'")}
+    for table in views & APPROVED_TABLES & {t for t, _ in _extract_table_refs(sql)}:
+        db.execute(f'SELECT * FROM "{table}" LIMIT 0')
 
-    # Parentheses balance outside string literals.
-    no_strings = _strip_string_literals(s)
-    if no_strings.count("(") != no_strings.count(")"):
-        return True
+    def allow(action, table, column, schema, source):
+        if action == sqlite3.SQLITE_SELECT:
+            return sqlite3.SQLITE_OK
+        if action == sqlite3.SQLITE_FUNCTION and (column or "").lower() not in {
+                "load_extension", "readfile", "writefile", "fts3_tokenizer", "edit", "shell"}:
+            return sqlite3.SQLITE_OK
+        if action == sqlite3.SQLITE_READ:
+            cols = APPROVED_COLUMNS.get((table or "").lower())
+            if cols is not None and (not column or column.lower() in cols):
+                return sqlite3.SQLITE_OK
+            if (table, column, schema, source) in dependencies:
+                return sqlite3.SQLITE_OK
+        return sqlite3.SQLITE_DENY
 
-    # WITH queries need a final SELECT after the CTE declarations.
-    if lowered.startswith("with") and not re.search(r"\)\s*select\b|\),\s*[a-zA-Z_][a-zA-Z0-9_]*\s+as\s*\(", lowered, flags=re.IGNORECASE):
-        # This is a weak signal, so only call it truncated if it also lacks LIMIT.
-        if not re.search(r"\blimit\s+\d+\b", lowered):
-            return True
-
-    return False
-
-
-def _repair_or_return_validation_error(question: str, generated: str, validation_message: str, model: str, complexity: str) -> Tuple[str, str, str]:
-    """
-    For invalid generated SQL, try one repair pass instead of immediately showing
-    a validation error. This is especially useful when Ollama truncates output
-    before the LIMIT or final JOIN condition is complete.
-
-    Returns (status, sql_or_error, note).
-    status is "ok" when repaired SQL passed validation.
-    """
-    repair_context = validation_message
-    if _looks_truncated_sql(generated):
-        repair_context = (
-            "The generated SQL appears incomplete or truncated. Finish the query, "
-            "repair any dangling JOIN/ON/WHERE clauses, and include a numeric LIMIT. "
-            f"Validator message: {validation_message}"
-        )
-
-    repair_status, repaired = _repair_sql_with_ollama(
-        question=question,
-        bad_sql=generated,
-        error_message=repair_context,
-        model=model,
-        complexity=complexity,
-    )
-
-    if repair_status != "ok":
-        return (
-            "error",
-            f"Generated SQL failed validation:\n{validation_message}\n\n"
-            f"Generated SQL:\n{generated}\n\n"
-            f"Repair failure:\n{repaired}",
-            "",
-        )
-
-    valid2, message2 = _validate_sql(repaired)
-    if not valid2:
-        return (
-            "error",
-            f"Generated SQL failed validation:\n{validation_message}\n\n"
-            f"Generated SQL:\n{generated}\n\n"
-            f"Repaired SQL failed validation:\n{message2}\n\n"
-            f"Repaired SQL:\n{repaired}",
-            "",
-        )
-
-    note = (
-        "-- NOTE: The original generated SQL failed validation and was repaired once.\n"
-        f"-- Original validation message: {validation_message}\n\n"
-    )
-    return "ok", repaired, note
+    db.set_authorizer(allow)
 
 
-def _generate_and_run(question: str, model: str, complexity: str = "standard", *, limit=None) -> Tuple[List[str], List[Tuple]]:
-    status, generated = _call_ollama(question, model, complexity)
-
-    if status != "ok":
-        return HEADERS, [(question, status, generated)]
-
-    valid, message = _validate_sql(generated)
-    if not valid:
-        repair_status, repaired_or_error, repair_note = _repair_or_return_validation_error(
-            question=question,
-            generated=generated,
-            validation_message=message,
-            model=model,
-            complexity=complexity,
-        )
-        if repair_status != "ok":
-            return HEADERS, [(question, "validation_error_repair_failed", repaired_or_error)]
-        generated = repaired_or_error
-
-    try:
-        result_headers, result_rows = _run_sql_preview(generated, limit)
-        final_sql = generated
-        repair_note = locals().get("repair_note", "")
-    except Exception as e:
-        first_error = f"{type(e).__name__}: {e}"
-
-        # One repair attempt only.
-        repair_status, repaired = _repair_sql_with_ollama(
-            question=question,
-            bad_sql=generated,
-            error_message=first_error,
-            model=model,
-            complexity=complexity,
-        )
-
-        if repair_status != "ok":
-            return HEADERS, [
-                (
-                    question,
-                    "sql_error_repair_failed",
-                    f"Original SQL error:\n{first_error}\n\n"
-                    f"Original generated SQL:\n{generated}\n\n"
-                    f"Repair failure:\n{repaired}",
-                )
-            ]
-
-        valid2, message2 = _validate_sql(repaired)
-        if not valid2:
-            return HEADERS, [
-                (
-                    question,
-                    "repair_validation_error",
-                    f"Original SQL error:\n{first_error}\n\n"
-                    f"Original generated SQL:\n{generated}\n\n"
-                    f"Repaired SQL failed validation:\n{message2}\n\n"
-                    f"Repaired SQL:\n{repaired}",
-                )
-            ]
-
-        try:
-            result_headers, result_rows = _run_sql_preview(repaired, limit)
-            final_sql = repaired
-            repair_note = (
-                "-- NOTE: The original generated SQL failed and was repaired once.\n"
-                f"-- Original SQLite error: {first_error}\n\n"
-            )
-        except Exception as e2:
-            second_error = f"{type(e2).__name__}: {e2}"
-            return HEADERS, [
-                (
-                    question,
-                    "sql_error_after_repair",
-                    f"Original SQL error:\n{first_error}\n\n"
-                    f"Original generated SQL:\n{generated}\n\n"
-                    f"Repaired SQL error:\n{second_error}\n\n"
-                    f"Repaired SQL:\n{repaired}",
-                )
-            ]
-
-    # For run mode, return the actual query results.
-    # Add a first column showing the final generated/repaired SQL so app.py can display it once.
-    headers = ["generated_sql"] + result_headers
-    display_sql = repair_note + final_sql
-
-    if not result_rows:
-        return headers, [(display_sql, *["" for _ in result_headers])]
-
-    rows = [(display_sql, *row) for row in result_rows]
-    return headers, rows
-
-
-def _cache_key(form) -> tuple:
-    f = form or {}
-    sql_mode = f.get("sql_mode", "generate")
-
-    return (
-        common.grant_review_cache_key(),
-        sql_mode,
-        (f.get("question", "") or "").strip(),
-        (f.get("manual_sql", "") or "").strip(),
-        (f.get("model", OLLAMA_MODEL) or OLLAMA_MODEL).strip(),
-        _normalize_complexity(f.get("query_complexity", DEFAULT_COMPLEXITY)),
-        f.get("generate_only") in (True, "true", "on", "1"),
-    )
-
-
-def _run_manual_sql(sql: str, limit=None) -> Tuple[List[str], List[Tuple]]:
-    sql = (sql or "").strip()
-
-    if not sql:
-        return HEADERS, [("", "error", "Please paste a SQL query.")]
-
+def _run_sql_preview(sql, limit=None, *, explain=False):
     valid, message = _validate_sql(sql)
     if not valid:
-        return HEADERS, [("", "validation_error", message + "\n\nSQL:\n" + sql)]
+        raise ValueError(message)
+    names = any(table == "filer_names" for table, _ in _extract_table_refs(sql))
+    schedule = "sched_r_related_orgs_expanded" in sql.lower()
+    with closing(connect_ro(with_filer_names=names, with_schedule_r=schedule, disk_temp=True)) as db:
+        _authorize(db, sql)
+        cur = db.execute(("EXPLAIN QUERY PLAN " if explain else "") + sql)
+        headers = [d[0] for d in cur.description]
+        rows, size = [], 0
+        cap = runs.MAX_ROWS if limit is None else min(limit, runs.MAX_ROWS)
+        while len(rows) < cap:
+            batch = cur.fetchmany(min(128, cap - len(rows)))
+            if not batch:
+                break
+            size += sum(len(repr(row).encode()) for row in batch)
+            if size > runs.MAX_BYTES:
+                raise ValueError("Too much result data. Reduce the LIMIT or select fewer columns.")
+            rows.extend(batch)
+            runs.check()
+        return headers, rows
 
-    try:
-        result_headers, result_rows = _run_sql_preview(sql, limit)
-    except Exception as e:
-        return HEADERS, [("", "sql_error", f"{type(e).__name__}: {e}\n\nSQL:\n{sql}")]
 
-    headers = ["generated_sql"] + result_headers
+def _check_generated(question, sql):
+    from queries._ask_plan import _EIN
+    for a, b in _EIN.findall(question):
+        if not re.search(rf"(?<!\d){a}{b}(?!\d)", sql):
+            raise ValueError("The proposed SQL does not include the nine-digit EIN. Review the scope.")
+    if re.search(r"\b(?:coalesce|ifnull)\s*\(\s*(?:\w+\.)?(?:employees_count|volunteers_count|"
+                 r"membership_dues|investment_income|program_service_revenue|government_grants|"
+                 r"lobbying_expense|total_revenue|total_expenses)\s*,\s*0\b", sql, re.I):
+        raise ValueError("Preserve missing reported amounts and counts as NULL.")
+    if (re.search(r"\b(?:19|20)\d{2}\b", question) and "core_hot" in sql.lower()
+            and "canonical_by_ein_year" not in sql.lower()
+            and not re.search(r"\b(original|amended|versions)\b", question, re.I)):
+        raise ValueError("Use one canonical filing per EIN and year.")
 
-    if not result_rows:
-        return headers, [(sql, *["" for _ in result_headers])]
 
-    return headers, [(sql, *row) for row in result_rows]
-
-
-def _evaluate(form, limit, *, exporting):
-    f = form or {}
-    sql_mode = f.get("sql_mode", "generate")
-    question = (f.get("question", "") or "").strip()
-    manual_sql = (f.get("manual_sql", "") or "").strip()
-    model = (f.get("model") or OLLAMA_MODEL or "").strip()
-    complexity = _normalize_complexity(f.get("query_complexity", DEFAULT_COMPLEXITY))
-    generate_only = f.get("generate_only") in (True, "true", "on", "1")
-
-    key = _cache_key(form)
-
-    if exporting and sql_mode != "manual" and not generate_only:
-        with _SQL_LOCK:
-            saved = _GENERATED.get(key)
-        if saved:
-            # Revalidate on export, including model-repaired SQL.
-            return _run_manual_sql(saved)
-
-    if sql_mode == "manual":
-        headers, rows = _run_manual_sql(manual_sql, limit)
+def _sql_result(form, model, complexity, question):
+    draft = form.get("generate_only") in (True, "true", "on", "1")
+    manual = form.get("sql_mode") == "manual"
+    sql = form.get("manual_sql", "").strip()
+    if not manual:
+        if re.search(r"\b(?:audit\w*|olms|unions?|pending|on hold|review status|lobbying activity|"
+                     r"lobbying activities|risk indicators?|screening|revocation|network)\b", question, re.I):
+            raise ValueError("This question needs a specialized source. Choose Research and turn off SQL-only validation.")
+        status, sql = _call_ollama(question, model, complexity)
+        if status != "ok":
+            raise ValueError(sql)
+    for attempt in range(2):
+        runs.check("Checking the SQL" if draft else "Running a read-only query")
+        try:
+            if not manual:
+                _check_generated(question, sql)
+            headers, rows = _run_sql_preview(sql, explain=draft)
+            break
+        except (sqlite3.Error, ValueError) as exc:
+            runs.check()
+            if manual or draft or attempt:
+                raise ValueError(f"SQL did not pass validation or execution. {exc}") from exc
+            status, sql = _repair_sql_with_ollama(question, sql, str(exc), model, complexity)
+            if status != "ok":
+                raise ValueError(sql)
+    cap = _sql_limit(sql)
+    notes = []
+    if attempt:
+        notes.append("The original SQL failed. The revised statement passed validation.")
+    if not manual:
+        notes.append("Model-generated SQL. Check the selected fields and filters before relying on these rows.")
+    if "grants_compat_v1" in sql.lower():
+        notes.append("Includes provisional matches. Use Grants Received or Grants Paid to separate pending payments.")
+    if draft:
+        answer = Answer("Validated SQL draft. No result rows requested.", [], [], "SQLite query plan", notes)
     else:
-        if not question:
-            headers, rows = HEADERS, [("", "error", "Please enter a question.")]
-        elif not model:
-            headers, rows = HEADERS, [
-                (
-                    question,
-                    "error",
-                    "No Ollama model was provided. Enter a model in the form or set OLLAMA_MODEL in .env."
-                )
-            ]
-        elif generate_only:
-            headers, rows = _generate_only(question, model, complexity)
-        else:
-            headers, rows = _generate_and_run(question, model, complexity, limit=limit)
-            if headers and headers[0] == "generated_sql":
-                with _SQL_LOCK:
-                    _GENERATED[key] = rows[0][0]
-                    _GENERATED.move_to_end(key)
-                    if len(_GENERATED) > 16:
-                        _GENERATED.popitem(last=False)
-    return headers, rows
+        notes.append(f"SQL row limit {cap:,}. The export contains the rows this query returned.")
+        answer = Answer("Read-only SQL results." if rows else "No matching records.",
+                        headers, rows, "IRS · validated SQL", notes, len(rows) == cap and cap > 0)
+    return runs.Result(answer, {"topic": "sql"}, sql=sql, draft=draft)
 
 
-def _result(form, *, exporting=False):
-    limit = None if exporting else common.preview_limit(form)
-    key = (_cache_key(form), limit, exporting)
-    return common.request_result(__name__, key, lambda: _evaluate(form, limit, exporting=exporting))
+def _infer(model, complexity):
+    from queries._ask_plan import _INTENTS
+    choices = list(_INTENTS)
+
+    def infer(system, user):
+        return _ask_model.chat(OLLAMA_ENDPOINTS, model, _ollama_options_for_complexity(complexity),
+                               [{"role": "system", "content": system}, {"role": "user", "content": user}],
+                               topics=choices)
+    return infer
+
+
+def _research(form, model, complexity, question):
+    from queries import _ask_plan, _ask_core, _ask_sources
+    previous, history = None, ()
+    if form.get("context") and form.get("continue") == "1":
+        _, _, previous, history = runs.lookup(form["context"])
+        previous = dict(previous)
+        for key in ("start", "end"):
+            if key in form:
+                value = form[key].strip()
+                if value and not re.fullmatch(r"(?:19|20)\d\d", value):
+                    raise ValueError("Use four-digit years.")
+                previous[key] = int(value) if value else None
+        if "subjects" in form:
+            subjects = form["subjects"].strip()
+            if subjects and not re.fullmatch(r"(?:\d{2}-?\d{7}[\s,]*)+", subjects):
+                raise ValueError("Use one or more nine-digit EINs separated by commas.")
+            key = "cohort" if previous["topic"] == "ranking" else "eins"
+            previous[key] = common.normalize_eins(subjects)
+        if previous.get("start") and previous.get("end") and previous["end"] < previous["start"]:
+            raise ValueError("The end year must be on or after the first year.")
+    plan = _ask_plan.plan_question(question, previous, _infer(model, complexity) if model else None)
+    topic = plan["topic"]
+    _ask_plan.require_available(topic)
+    runs.check("Checking " + _ask_plan.TOPICS[topic])
+    adapter = _ask_core if topic in _ask_core._ADAPTERS else _ask_sources
+    answer = adapter.execute(plan)
+    return runs.Result(answer, plan, history=(*history[-5:], question))
+
+
+def _run(form):
+    question = form.get("question", "").strip()
+    mode = form.get("sql_mode", "research")
+    model = (form.get("model") or OLLAMA_MODEL).strip()
+    complexity = _normalize_complexity(form.get("query_complexity", DEFAULT_COMPLEXITY))
+    if mode not in ("manual", "generate", "research"):
+        raise ValueError("Choose Research, Generate SQL or Manual SQL.")
+    if mode != "manual" and not question:
+        raise ValueError("Enter a question or choose an example.")
+    if len(question) > 1200 or len(form.get("manual_sql", "")) > 32000:
+        raise ValueError("Please shorten your question or SQL statement.")
+    stamp = runs.release()
+    with runs.running(form.get("job")) as job:
+        try:
+            if mode == "research" and form.get("generate_only") not in (True, "true", "on", "1"):
+                result = _research(form, model, complexity, question)
+            else:
+                result = _sql_result(form, model, complexity, question)
+        except Exception:
+            job.check()
+            raise
+        job.check()
+        if not result.draft:
+            runs.freeze(result, stamp)
+        return result
 
 
 def run(form):
-    return _result(form)
+    started = monotonic()
+    form.pop("run_id", None)
+    try:
+        result = _run(form)
+    except ValueError as exc:
+        result = runs.Result(Answer("", [], [], ""), {}, error=str(exc))
+    except Exception:
+        logging.getLogger(__name__).exception("Ask Database could not complete the request")
+        result = runs.Result(Answer("", [], [], ""), {}, error="This lookup could not be completed. Check the local data or narrow the question.")
+    result.elapsed = monotonic() - started
+    # Only server-produced results are passed to the renderer. Keep the posted
+    # context unchanged on a clarification so the researcher can retry it.
+    if result.token:
+        form["run_id"] = result.token
+        if result.history:
+            form["context"] = result.token
+        else:
+            form.pop("context", None)
+    answer = result.answer
+    preview = common.preview_limit(form) or runs.MAX_ROWS
+    headers, rows = answer.headers, answer.rows[:min(preview, 500) if "_limit" in form else preview]
+    if result.sql and not result.draft:
+        headers = ["generated_sql", *headers]
+        rows = [(result.sql, *row) for row in rows]
+    return headers or HEADERS, common.ReportRows(rows, result, result.token)
+
+
+def prepare_export(form):
+    # Capture once before Flask starts the streaming response. An expired or
+    # foreign run fails with HTTP 409, never a CSV containing diagnostics.
+    token = form.get("run_id", "")
+    return common.request_result(__name__, ("export", token), lambda: runs.lookup(token))
 
 
 def export_headers(form):
-    headers, _ = _result(form, exporting=True)
-    return headers[1:] if headers and headers[0] == "generated_sql" else headers
+    return list(prepare_export(form)[0])
 
 
-def export_rows(form) -> Iterable[Tuple]:
-    headers, rows = _result(form, exporting=True)
-    if headers and headers[0] == "generated_sql":
-        return (row[1:] for row in rows)
-    return rows
+def export_rows(form):
+    return iter(prepare_export(form)[1])

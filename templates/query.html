@@ -1,4 +1,10 @@
 {% extends "base.html" %}
+{% block head %}
+  {% if qkey == 'ask_database' %}
+    <link rel="stylesheet" href="{{ url_for('static', filename='ask.css') }}">
+    <script defer src="{{ url_for('static', filename='ask.js') }}"></script>
+  {% endif %}
+{% endblock %}
 {% block content %}
 <div class="query-title">
   {{ page_heading(module_icon, heading) }}
@@ -27,6 +33,7 @@
     <div class="fields">
       {{ registry[qkey].render_fields(form or {}) | safe }}
     </div>
+    {% if not (hide_preview_limit and inline_run_button and hide_csv_export) %}
     <div class="toolbar actions">
       {% if not hide_preview_limit %}
         <label class="limit">Preview row limit
@@ -56,8 +63,12 @@
       {% endif %}
     </div>
 
+    {% endif %}
     <div class="running-msg" role="status">
-      Running query. Please wait...
+      {% if qkey == 'ask_database' %}
+        <span data-ask-progress="{{ url_for('ask_status') }}">Starting research…</span>
+        <button type="button" class="secondary" data-ask-cancel>Cancel</button>
+      {% else %}Running query. Please wait...{% endif %}
     </div>
   </form>
 
