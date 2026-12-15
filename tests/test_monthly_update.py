@@ -106,6 +106,29 @@ def test_once_per_month_current_release_needs_no_database_copy(tmp_path, monkeyp
     assert len(checked) == 2
 
 
+@pytest.mark.parametrize("policy", [{}, {"national": {"version": "obsolete"}}])
+def test_resume_rejects_stale_national_projection_before_graph(tmp_path, policy):
+    directory = (tmp_path / "stage").resolve()
+    directory.mkdir()
+    files = {k: {"path": str(tmp_path / f"old-{k}.db")} for k in ("main", "grant_review")}
+    parent = {"files": files, "inputs": {}}
+    cfg = dict(field_review="seed.json", ai_enabled=False, min_free_gib=0.01,
+               bmf_cache=tmp_path / "bmf", acquisition_root=tmp_path / "acquired")
+    for key in files:
+        Path(files[key]["path"]).touch()
+        with closing(sqlite3.connect(directory / f"{key}.db")) as db:
+            db.execute("CREATE TABLE stub(id INTEGER)")
+    bundle.write(directory / "acquisition.json", {"filings": 1, "holds": []})
+    bundle.write(directory / "append.json", {"filings": 1})
+    for step in ("field-inputs", "grant-update"):
+        bundle.write(directory / f"{step}.json", {"verified": True})
+    bundle.write(directory / "field-index.json", dict(
+        stamp=bundle.stamp(directory / "grant_review.db"),
+        source=bundle.stamp(directory / "main.db"), **policy))
+    with pytest.raises(ValueError, match="national safeguards"):
+        monthly.stage(cfg, parent, dict(holds=[], groups={}), directory, tmp_path / "observations.json")
+
+
 def test_failed_stage_does_not_advance_head_and_resumes_pinned_observations(tmp_path, monkeypatch):
     path, parent = sealed(tmp_path, monkeypatch)
     conf = {

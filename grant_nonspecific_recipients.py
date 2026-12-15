@@ -14,8 +14,10 @@ PREVIOUS_POLICY = "nonfuzzy_v5_aggregate_disclosures"
 ATTACHMENT_POLICY = "nonfuzzy_v6_attachment_labels"
 FILED_EIN_POLICY = "nonfuzzy_v7_valid_reported_ein"
 SELF_LINK_POLICY = "nonfuzzy_v8_no_self_links"
-LABEL_POLICIES = (SOURCE_POLICY, PREVIOUS_POLICY, ATTACHMENT_POLICY, FILED_EIN_POLICY, SELF_LINK_POLICY)
-POLICY = "nonfuzzy_v9_preserve_reported_ein"
+PRESERVE_POLICY = "nonfuzzy_v9_preserve_reported_ein"
+LABEL_POLICIES = (SOURCE_POLICY, PREVIOUS_POLICY, ATTACHMENT_POLICY, FILED_EIN_POLICY, SELF_LINK_POLICY, PRESERVE_POLICY)
+POLICY = "nonfuzzy_v10_national_name_guard"
+NATIONAL_HOLD = "national_hold"
 
 # Entire labels must describe a document, a list, or an unnamed group. Additional
 # organization names and specific beneficiary descriptions remain available for matching.

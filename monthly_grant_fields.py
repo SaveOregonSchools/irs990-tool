@@ -134,6 +134,21 @@ def copy_fields(db, alias):
     db.commit()
 
 
+def guard_projection(db, reserve, expected):
+    """Rescreen all automatic national links, including unchanged resolver rows.
+
+    A new filing by another donor can contradict an older link. The guard only
+    removes unsupported links. Reconcile its deltas against the resulting index
+    in verify_totals instead of trusting a new count as the baseline.
+    """
+    import grant_national_guard as national
+
+    result = national.apply(db, reserve)
+    require(result["version"] == national.VERSION, "Unexpected national grant policy")
+    grants, linked, dollars, linked_dollars = expected
+    return result, [grants, linked - result["removed_links"], dollars, linked_dollars - result["removed_dollars"]]
+
+
 def source_parity(main, historic):
     """Require a lossless mapping when attaching a separately rebuilt grant history."""
     with closing(sqlite3.connect(Path(main).resolve().as_uri() + "?mode=ro", uri=True)) as db:
@@ -150,6 +165,8 @@ def source_parity(main, historic):
 
 def bootstrap(main, target, inputs, min_free_gib=200):
     """Index the verified historical outcome once. The old release stays independently readable."""
+    from grant_national_guard import NATIONAL
+
     path = Path(inputs["review"])
     receipt = load(path.with_name("published.json"))
     require(receipt["version"] == RULESET and digest(path) == receipt["digest"], "Changed historical field review")
@@ -177,25 +194,28 @@ def bootstrap(main, target, inputs, min_free_gib=200):
                   r.resolved_ein,r.resolved_org_name,r.match_method,r.confidence,
                   CASE WHEN f.id IS NULL THEN r.recipient_reported_name
                        ELSE trim(coalesce(f.business_name_line1_txt,'')||' '||coalesce(f.business_name_line2_txt,'')) END label,
-                  f.reason,f.actor,f.hold,f.previous
+                  f.reason,f.actor,f.hold,f.previous,m.chosen prior_review
                 FROM base.payment b CROSS JOIN src.grant_recipient_resolved r ON r.grant_id=b.id
                 LEFT JOIN prior.supervised_member m ON m.id=b.id
                 LEFT JOIN review.effective f ON f.id=b.id
                 WHERE b.id>? AND b.id<=? AND r.tax_year=b.yr AND coalesce(r.total_amount,0)=b.amount)
                 INSERT INTO payment SELECT id,filing_id,grantor_ein,yr,amount,chosen,sig,
                    CASE WHEN reason IS NOT NULL THEN reason WHEN chosen='' THEN 'unlinked'
+                        WHEN prior_review<>'' AND match_method=? THEN 'historical'
                         WHEN chosen=resolved_ein THEN coalesce(match_method,'historical') ELSE 'historical' END,
                    CASE WHEN chosen<>'' AND chosen=resolved_ein AND reason IS NULL THEN confidence END,
                    CASE WHEN chosen<>'' AND chosen=resolved_ein AND reason IS NULL
                         THEN coalesce(nullif(resolved_org_name,''),label) ELSE label END,
                    CASE WHEN actor<>'foreign' AND hold=1 AND chosen<>'' AND previous=chosen THEN 1 ELSE 0 END
-                FROM rows""", (first, first + 500000))
+                FROM rows""", (first, first + 500000, NATIONAL))
             db.commit()
             if first % 2500000 == 0:
                 print(utc(), "Indexed through", first + 500000, flush=True)
         ref = receipt["after"]
         expected = [ref[k] for k in ("n", "linked_grants", "dollars", "linked_dollars")]
-        return finish(db, tmp, reserve, original, main, target, expected, inputs.get("bmf_dir"))
+        guard, expected = guard_projection(db, reserve, expected)
+        receipt = finish(db, tmp, reserve, original, main, target, expected, inputs.get("bmf_dir"))
+        return dict(receipt, national=guard)
 
     finally:
         db.close()
@@ -208,6 +228,8 @@ def advance(main, prior, previous, target, bmf_dir, min_free_gib=200):
     and no full history of resolver outputs or source XML needs to be copied.
     """
     from grant_field_stage import effective_signature
+    from grant_national_guard import NATIONAL
+    from grant_recipient_source_reviews import CONFIRMED, PENDING, UNRESOLVED
     from grant_reported_ein import valid_ein
     from release_bundle import ro
     main, prior, previous, target = map(Path, (main,prior,previous,target))
@@ -269,12 +291,20 @@ def advance(main, prior, previous, target, bmf_dir, min_free_gib=200):
                   FROM effective f CROSS JOIN src.grant_recipient_resolved r ON r.grant_id=f.id
                  WHERE r.tax_year=f.yr AND r.filing_id=f.filing AND coalesce(r.total_amount,0)=f.amount;
         """)
+        # Older monthly runs stored just "deterministic". Recover the rule
+        # only when the underlying EIN still agrees and no review controls it.
+        db.execute("""UPDATE payment AS p SET method=? WHERE p.method='deterministic'
+            AND p.pending=0 AND p.recipient_ein<>''
+            AND NOT EXISTS (SELECT 1 FROM effective f WHERE f.id=p.id)
+            AND EXISTS (SELECT 1 FROM src.grant_recipient_resolved r WHERE r.grant_id=p.id
+                AND r.match_method=? AND r.resolved_ein=p.recipient_ein)""", (NATIONAL, NATIONAL))
         count = 0
         db.row_factory = sqlite3.Row
         for z in db.execute("""SELECT g.*,r.tax_year AS yr,r.grantor_ein,r.total_amount AS amount,
                 r.final_resolved_ein AS chosen,r.final_resolved_org_name AS owner,r.final_confidence,
-                r.final_match_source,r.recipient_reported_name AS label,
-                o.final_resolved_ein AS old_choice,p.recipient_ein AS retained,p.method AS old_method
+                r.final_match_source,r.match_method,r.recipient_reported_name AS label,
+                o.final_resolved_ein AS old_choice,o.match_method AS old_raw_method,
+                p.recipient_ein AS retained,p.method AS old_method,p.pending
             FROM changed ch CROSS JOIN src.grants g ON g.id=ch.id
             CROSS JOIN src.grant_recipient_resolved_plus_ai_v1 r ON r.grant_id=g.id
             LEFT JOIN payment p ON p.id=ch.id
@@ -283,9 +313,25 @@ def advance(main, prior, previous, target, bmf_dir, min_free_gib=200):
             chosen = z["chosen"] or ""
             method = z["final_match_source"] or "unlinked"
             confidence = z["final_confidence"]
+            if z["pending"]:
+                continue
+            raw = z["match_method"] or ""
+            if raw == NATIONAL and method == "deterministic":
+                method = NATIONAL
+            # A stale applied decision must not supply a recipient for an
+            # explicit hold. Independent filed reviews retain precedence.
+            documentary = method in (CONFIRMED, PENDING, UNRESOLVED)
+            blocked = raw.startswith("national_hold_") and not documentary
+            # A policy upgrade can demote the old raw national answer to
+            # reported_ein_review. Keep a separate supervised choice intact.
+            if (z["old_method"] == "historical" and not documentary
+                    and (blocked or method == NATIONAL or z["old_raw_method"] == NATIONAL)):
+                continue
+            if blocked:
+                chosen, method, confidence = "", raw, None
             # A blind historical decision that differed from the old app's
             # answer must not silently revert when a candidate is rescored.
-            if z["retained"] is not None and z["retained"] != (z["old_choice"] or ""):
+            elif z["retained"] is not None and z["retained"] != (z["old_choice"] or ""):
                 if chosen == (z["old_choice"] or ""):
                     continue
                 if chosen != z["retained"]:
@@ -305,6 +351,7 @@ def advance(main, prior, previous, target, bmf_dir, min_free_gib=200):
             WHERE g.id IS NULL OR g.filing_id<>p.filing_id OR
             coalesce(g.cash_grant_amt,0)+coalesce(g.non_cash_assistance_amt,0)<>p.amount LIMIT 1""").fetchone(),
             "Changed grant amount or source")
+        guard, payment_totals = guard_projection(db, reserve, payment_totals)
         verify_totals(db,payment_totals,bmf_dir)
         require(db.execute("PRAGMA main.quick_check").fetchone()[0]=="ok","Invalid updated payment index")
         require(inputs==[stamp(p) for p in (main,prior,previous)],"Source changed during monthly index build")
@@ -313,4 +360,5 @@ def advance(main, prior, previous, target, bmf_dir, min_free_gib=200):
         db.commit()
     tmp.rename(target)
     return dict(verified=True, path=str(target), stamp=stamp(target), source=inputs[0],
-                version=VERSION, totals=list(payment_totals), rematched=count, ai_enabled=False, finished=utc())
+                version=VERSION, totals=list(payment_totals), rematched=count, national=guard,
+                ai_enabled=False, finished=utc())

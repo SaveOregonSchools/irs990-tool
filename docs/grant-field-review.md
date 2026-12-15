@@ -38,6 +38,29 @@ The historical analysis utility `staging_view.open_stage()` reads the frozen imp
 5. The incremental graph update refreshes the base. The reviewed graph replaces its grant edges and verifies them against every payment. The updater checks source identities, receipts and totals. It rehearses the previous release, the candidate and a rollback in separate app processes before advancing the staging pointer. Repeating the calendar month reuses its result.
 6. Inspect `run.json`, `candidate.json` and `app-rehearsal.json`. For a failed or paused run, resolve the cause and use `--resume --month YYYY-MM` with the same config. Preserve incomplete files for inspection. A partial build without a receipt may need a clean private destination before retrying. Never change a sealed source or a completed receipt to force a resume.
 
+## Nationwide name-only assignments
+
+The national fallback gives a candidate a fixed rule weight of 0.88. A unique name in the filing index can still refer to several legal entities. The reviewed payment index applies these checks to automatic national assignments, including earlier grants whose donor or recipient evidence has changed.
+
+| Payment reason | Evidence for withholding the assignment |
+|---|---|
+| `national_hold_before_formation` | The donor's period ended before the assigned EIN's consistent Form 990 formation year. Earlier recipient returns or conflicting years disable the check. |
+| `national_hold_different_filed_ein` | The donor supplied a usable different EIN. Preserve it in the original and input fields. |
+| `national_hold_competing_site` | At least two other grantors report one different EIN for a compatible name at the same address within two tax years. The assigned recipient lacks independent support there and a nearby return in that state. |
+| `national_hold_short_name` | A single two-to-five-letter name crosses state lines with no return history in that state or independent support at the address. |
+
+Address checks include the street, unit, city, state and five-digit ZIP. Witnesses come from donor filings on canonical payments. Inferred recipient IDs never serve as evidence. The standalone resolver checks dates and short names. The monthly resolver defers short names to the payment projection so it can check corroborating donors together with the address rule. Previously reviewed choices and pending rows stay protected. An explicit blank remains searchable on the donor side and cannot contribute to recipient totals or scored grant edges. A potential alternative in the ledger is only a lead.
+
+To replay this policy on a sealed release with a reviewed graph, use a new private staging folder. The following command builds a fresh payment copy and a verified graph overlay. Set the free-space floor for the staging host.
+
+```powershell
+python stage_national_grants.py <parent-manifest> <new-staging-directory> --min-free-gib 50
+```
+
+Optional `--reviewed <local-file>` accepts a JSON array of approved name-only unlinks. Each object must match the grant `id`, `filing`, `grantor`, `amount`, `previous` EIN, `label` and normalized `site`. It must also fail a safeguard and lack a supplied EIN. A stale, duplicated, missing or protected request stops publication. Keep these local decisions outside version control.
+
+Compare `projection.json` and `network.json` with the parent. Reconcile the unchanged payment count and dollars, the linked deltas, all prior decisions and pending grants. Check donor and recipient exports and risk scores, then rebuild release-bound name and substring indexes. The staging command leaves the app settings, scheduled runtime and production manifest unchanged.
+
 ## Rules for future corrections
 
 1. **Extract and preserve.** Keep the original XML, its digest, grantor, filing ID, group and row number. At parse time resolve shared address tags against their own XML parent, including foreign line two. Never guess who a grant was meant for while parsing it.

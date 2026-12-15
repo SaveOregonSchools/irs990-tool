@@ -93,7 +93,11 @@ def final_values_sql(base, applied, reviewed, *, references=False, guard_self=Fa
         # decision also checks the BMF, prior decisions and recipient exclusions.
         awaiting = f"{base}.match_status='as_filed' AND NOT ({use_applied})"
         empty = {"ein": "''", "name": "''", "confidence": "0.0", "source": "'reported_ein_review'"}
-        normal = {k: f"CASE WHEN {awaiting} THEN {empty[k]} ELSE ({v}) END" for k, v in normal.items()}
+        # A stale applied decision must not revive a withdrawn national match.
+        # Current documentary reviews below still take precedence.
+        held = dict(empty, source=f"'{nonspecific.NATIONAL_HOLD}'")
+        normal = {k: f"CASE WHEN {base}.match_status='{nonspecific.NATIONAL_HOLD}' THEN {held[k]} "
+                     f"WHEN {awaiting} THEN {empty[k]} ELSE ({v}) END" for k, v in normal.items()}
     if references:
         normal = nonspecific.guard_sql(base, normal)
     if reviewed:

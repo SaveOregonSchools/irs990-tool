@@ -20,7 +20,7 @@ process:
 4) Exact normalized recipient name + city/state.
 5) Address-only / address-narrowed matching when the address points to one EIN
    or narrows candidates enough for a clear name winner.
-6) Unique exact normalized recipient name nationally.
+6) Unique national name with a formation-year and interstate short-name check.
 7) Optional fuzzy fallback within address/ZIP/state/city-state candidate pools.
 
 In dry-run mode, nothing is written to the database; results are written to CSV.
@@ -53,6 +53,7 @@ import argparse
 import grant_filed_payees
 from grant_reported_ein import valid_ein
 import grant_nonspecific_recipients as nonspecific
+import grant_national_guard as national
 import csv
 import os
 import re
@@ -283,6 +284,46 @@ def accept_address_unique(name_norm: str, addr_norm: str, candidates: Sequence[O
     return None, nscore, 1, "address_unique_rejected_name_too_different"
 
 
+def national_check(conn=None):
+    """Read only the national fallback's dependencies, cached for this index build."""
+    from monthly_field_rules import installed
+
+    monthly = conn is not None and installed(conn)
+
+    def columns(table):
+        return {r[1] for r in conn.execute(f"PRAGMA main.table_info({table})")} if conn is not None else set()
+
+    available = columns("returns")
+    has_formation = "formation_yr" in columns("irs990_root")
+    field = "f.formation_yr" if has_formation else "NULL"
+    join = "LEFT JOIN main.irs990_root f ON f.filing_id=r.filing_id" if has_formation else ""
+
+    @lru_cache(maxsize=65536)
+    def period(filing):
+        if "period_end" in available:
+            row = conn.execute("SELECT period_end FROM main.returns WHERE filing_id=?", (filing,)).fetchone()
+            return row[0] if row else None
+
+    @lru_cache(maxsize=65536)
+    def history(ein):
+        if not {"ein", "state", "tax_year"} <= available:
+            return None, ()
+        rows = conn.execute(f"SELECT r.tax_year,{field},r.state FROM main.returns r {join} WHERE r.ein=?",
+                            (ein,)).fetchall()
+        return (national.formation_year((y, f) for y, f, _ in rows),
+                {clean_text(state).upper() for _, _, state in rows})
+
+    def check(filing, name, state, reported, proposed, assigned_state):
+        formed, states = history(proposed)
+        reason = national.national_reason(name=name, state=state, assigned_state=assigned_state,
+                                          proposed=proposed, reported=reported, states=states,
+                                          formation=formed, period_end=period(filing) if formed else None)
+        # Only the monthly projection has all canonical donors for the
+        # independent same-site support check. Standalone runs abstain here.
+        return "" if monthly and reason == "national_hold_short_name" else reason
+    return check
+
+
 class OrgIndex:
     def __init__(self, *, enable_fuzzy: bool = True) -> None:
         self.enable_fuzzy = enable_fuzzy
@@ -290,6 +331,7 @@ class OrgIndex:
         self.filed_by_ein: Dict[str, List[OrgCandidate]] = defaultdict(list)
         self.comparisons = {}
         self.disclosure_names = lambda filing: {}
+        self.national_check = national_check()
         self.by_name_zip: Dict[Tuple[str, str], List[OrgCandidate]] = defaultdict(list)
         self.by_name_state: Dict[Tuple[str, str], List[OrgCandidate]] = defaultdict(list)
         self.by_name_city_state: Dict[Tuple[str, str, str], List[OrgCandidate]] = defaultdict(list)
@@ -390,6 +432,7 @@ def comparison_key(row):
 
 def build_org_index(conn: sqlite3.Connection, progress_every: int = 250_000, *, enable_fuzzy: bool = True) -> OrgIndex:
     idx = OrgIndex(enable_fuzzy=enable_fuzzy)
+    idx.national_check = national_check(conn)
     idx.comparisons = filed_conflicts.read_comparisons(conn)
     idx.disclosure_names = disclosures.reader(conn, normalize_name)
     count = 0
@@ -575,7 +618,7 @@ def resolve_one(row: sqlite3.Row, idx: OrgIndex, enable_fuzzy: bool, fuzzy_thres
         checks: List[Tuple[str, Sequence[OrgCandidate], float]] = []
         if state:
             checks.append(("name_state_exact", idx.by_name_state.get((name_norm, state), []), 0.94))
-        checks.append(("name_unique_national_exact", idx.by_name.get(name_norm, []), 0.88))
+        checks.append((national.NATIONAL, idx.by_name.get(name_norm, []), 0.88))
 
         for label, pool, base_conf in checks:
             candidate_count = max(candidate_count, len(pool))
@@ -674,10 +717,22 @@ def resolve_one(row: sqlite3.Row, idx: OrgIndex, enable_fuzzy: bool, fuzzy_thres
         method = "self_link"
         warnings.append("inferred_self_link")
 
+    # Apply after the stronger filed-identity rules. An abstention is final for
+    # this automatic pass, so neither fuzzy matching nor another EIN can win.
+    national_hold = ""
+    if cand and method == national.NATIONAL:
+        national_hold = idx.national_check(row["filing_id"], name_norm, state, reported_ein, cand.ein, cand.state)
+        if national_hold:
+            cand = None
+            method = national_hold
+
     if cand is None:
         method = filed_reason or source_reason or method or "none"
         status = grant_filed_payees.STATUS if filed_reason else ("conflicting_ein_match" if method == filed_conflicts.HOLD else "unresolved")
-        if filed_reason:
+        if national_hold:
+            status = nonspecific.NATIONAL_HOLD
+            warnings.append(national_hold)
+        elif filed_reason:
             warnings.append(filed_reason)
         elif source_reason:
             # An independently supplied EIN can still be corroborated in BMF at the next stage.

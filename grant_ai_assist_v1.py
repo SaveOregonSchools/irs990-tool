@@ -1216,6 +1216,7 @@ def signature_from_parts(reported_ein: str, name_norm: str, street_norm: str, ci
 
 def target_where_for_signatures(args: argparse.Namespace) -> Tuple[str, List[Any]]:
     clauses: List[str] = [f"rr.match_status IS NOT '{grant_filed_payees.STATUS}' AND rr.match_status IS NOT '{nonspecific.FIRST_PASS_STATUS}'"]
+    clauses.append(f"rr.match_status IS NOT '{nonspecific.NATIONAL_HOLD}'")
     params: List[Any] = []
     low = args.low_confidence_threshold
     statuses = [s.strip() for s in (args.statuses or "unresolved,conflicting_ein_match,reported_ein_not_found_name_matched,address_unique,address_narrowed_name_match,fuzzy_probable").split(",") if s.strip()]
@@ -8560,6 +8561,11 @@ def remove_superseded_reported_shortcuts(conn: sqlite3.Connection) -> int:
 def _applied_source_sql(min_confidence: Optional[float], *, conn=None) -> Tuple[str, List[Any]]:
     where = "WHERE d.auto_accept=1 AND d.validation_status='ok' AND d.selected_ein IS NOT NULL AND d.selected_ein <> ''"
     columns = _table_columns(conn, RESOLVED_TABLE) if conn is not None else set()
+    if "match_status" in columns:
+        # Old decisions may cover several grants. Suppress only held members.
+        where += f""" AND NOT EXISTS (
+            SELECT 1 FROM main.{RESOLVED_TABLE} held
+            WHERE held.grant_id=sg.grant_id AND held.match_status='{nonspecific.NATIONAL_HOLD}')"""
     if conn is not None and "recipient_person_nm" in _table_columns(conn, "main.grants"):
         where += f" AND NOT EXISTS (SELECT 1 FROM main.grants person_payee WHERE person_payee.id=sg.grant_id AND {grant_filed_payees.person_only_sql('person_payee')})"
     # A reviewed signature can span many grantmakers. Reject only this
