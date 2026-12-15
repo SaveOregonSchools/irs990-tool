@@ -28,6 +28,8 @@ def test_benchmark_questions_route_even_if_ollama_is_down(topic, prompt):
      "and did it report lobbying?", dict(topic="financials", start=2020, end=2024, lobbying="")),
     ("Show grants received by 59-2885199 in 2023 still pending payee review",
      dict(topic="received", pending_only=True, start=2023, end=2023, eins=["592885199"])),
+    ("Review all grants received by 59-2885199 in 2023", dict(topic="received", pending_only=False)),
+    ("Include only pending grants paid by 59-2885199 in 2023", dict(topic="paid", pending_only=True)),
     ("Show grants made by 23-7315673 from 2020 to 2024", dict(topic="paid", pending_only=False)),
     ("Which disregarded entities were on 23-7315673's 2024 Schedule R?",
      dict(topic="related", disregarded_only=True, start=2024)),
@@ -55,6 +57,46 @@ def test_benchmark_questions_route_even_if_ollama_is_down(topic, prompt):
 def test_specific_filters_survive_parsing(prompt, expected):
     result = plan_question(prompt, infer=_unexpected)
     assert expected.items() <= result.items()
+
+
+@pytest.mark.parametrize("qualifier", [
+    "that need review", "with review holds", "requiring payee review",
+    "awaiting review", "under review", "still pending payee review", "on hold",
+])
+def test_grant_review_filters(qualifier):
+    plan = plan_question(f"List grants received by 59-2885199 in 2023 {qualifier}", infer=_unexpected)
+    assert (plan["topic"], plan["eins"], plan["pending_only"]) == ("received", ["592885199"], True)
+
+
+def test_grant_cohort_and_followup_direction():
+    paid = plan_question("Show grants from 27-2581852 and 23-7315673 between 2020 and 2024",
+                         infer=_unexpected)
+    assert paid["topic"] == "paid" and paid["eins"] == ["272581852", "237315673"]
+    assert (paid["start"], paid["end"]) == (2020, 2024)
+    held = plan_question("Only those with review holds", paid, infer=_unexpected)
+    assert held["topic"] == "paid" and held["pending_only"]
+    incoming = plan_question("Now show grants paid to them including pending ones", held, infer=_unexpected)
+    assert incoming["topic"] == "received" and not incoming["pending_only"]
+    assert incoming["eins"] == paid["eins"]
+    direct = plan_question("Show grants received by EIN 27-2581852 OR EIN 23-7315673", infer=_unexpected)
+    assert direct["topic"] == "received" and direct["eins"] == paid["eins"]
+
+
+@pytest.mark.parametrize("question", [
+    "Which grants did 27-2581852 give to 23-7315673 in 2024?",
+    "Which grants did 27-2581852 receive from 23-7315673 in 2024?",
+    "Show grants paid by 27-2581852 to 23-7315673",
+    "Show grants received by 23-7315673 from 27-2581852",
+    "Show grants paid between 27-2581852 and 23-7315673",
+    "Show grants received by 59-2885199 from donors in OR",
+    "Show grants paid by 59-2885199 to NY recipients",
+    "Show grants received by 59-2885199 with no review holds",
+    "List grants received by 59-2885199 that don't need review",
+    "Show grants received by 59-2885199 with completed review",
+])
+def test_unsupported_grant_filters_do_not_expand_results(question):
+    with pytest.raises(ValueError):
+        plan_question(question, infer=_unexpected)
 
 
 def test_conversation_uses_only_returned_subjects_and_switches_sources():

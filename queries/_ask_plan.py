@@ -126,6 +126,10 @@ _STATES = dict(zip((
     "West Virginia|Wisconsin|Wyoming"
 ).lower().split("|"), US_STATES[1:], strict=True))
 _STATE = re.compile(r"\b(?:" + "|".join(sorted(_STATES, key=len, reverse=True)) + r")\b")
+_PAYEE_REVIEW = re.compile(
+    r"\b(?:pending|on hold|review holds?|provisional|"
+    r"(?:needs?|needing|requires?|requiring|awaits?|awaiting|under|held for|flagged for) "
+    r"(?:(?:payee|recipient|manual|further) )?review)\b")
 _MONEY = re.compile(r"(?:\$\s*|(?<=\bthan )|(?<=\bleast )|(?<=\bover )|(?<=\babove )|(?<=> )|(?<=≥ ))"
                     r"([0-9]+(?:,[0-9]{3})*(?:\.[0-9]+)?)\s*(billion|million|thousand|[kmb]\b)?"
                     r"(?![\d.]|\s*(?:%|percent))")
@@ -220,7 +224,7 @@ def _identify(text, previous_topic, ranking):
     risk = mentions(r"risks?|red flags?|fraud indicators?|warning signs?|(?:investigative|priority) leads?")
     related = mentions(r"schedule r|related (?:org\w*|entit\w*|companies|parties)|disregarded|subsidiar\w*")
     versions = mentions(r"amend\w*|original|versions?|all (?:returns|filings)")
-    payment = mentions(r"grants?|payees?|grantees?|donors?|funders?|funded|funds|pending|on hold|recipient\w*")
+    payment = mentions(r"grants?|payees?|grantees?|donors?|funders?|funded|funds|pending|on hold|review holds?|recipient\w*")
     official = mentions(r"government(?:al)?|govt|public funding|government[_ -]grants")
     lobbying = mentions(r"lobby\w*|schedule c")
     financial = official or lobbying or mentions(
@@ -268,7 +272,7 @@ def _identify(text, previous_topic, ranking):
         return "financials"
     if financial and payment:
         raise ValueError("Ask for annual financials and incoming or outgoing payments separately.")
-    if previous_topic in ("paid", "received") and mentions(r"paid|received"):
+    if not payment and previous_topic in ("paid", "received") and mentions(r"paid|received"):
         return "paid" if mentions("paid") else "received"
     if payment:
         incoming = mentions(r"receiv\w*|incoming|funds|funded|payees? of|donors?|funders?|"
@@ -281,7 +285,9 @@ def _identify(text, previous_topic, ranking):
             return "received"
         if outgoing or paid or mentions(r"grants from"):
             return "paid"
-        if incoming or mentions(r"pending|on hold|review"):
+        if incoming:
+            return "received"
+        if mentions(r"pending|on hold|review"):
             return previous_topic if previous_topic in ("received", "paid") else "received"
         if previous_topic in ("received", "paid"):
             return previous_topic
@@ -296,10 +302,14 @@ def _identify(text, previous_topic, ranking):
 def _topic_options(plan, text):
     topic = plan["topic"]
     if topic in ("received", "paid"):
-        if re.search(r"pending|on hold|still need review|under review|await(?:ing)? (?:payee )?review|provisional", text):
-            if re.search(r"excluding|except|without|not pending|non[- ]pending", text):
+        review = _PAYEE_REVIEW.search(text)
+        if review:
+            if re.search(r"\b(?:exclud\w*|except|without|not|no|non[- ]pending|don't|doesn't)\b", text):
                 raise ValueError("Ask for all grants to compare payments with and without pending review.")
-            plan["pending_only"] = not bool(re.search(r"including|include|breakdown|separate|and pending", text))
+            include_all = re.search(r"\b(?:include|including)\b(?! only\b)", text[:review.start()])
+            plan["pending_only"] = not (include_all or re.search(r"\b(?:breakdown|separate|and pending)\b", text))
+        elif re.search(r"\b(?:holds?|held|review\w*)\b", re.sub(r"^(?:please )?review ", "", text)):
+            raise ValueError("Ask for grants pending payee review or for all grants.")
         elif re.search(r"\ball\b", text):
             plan["pending_only"] = False
     if topic == "related" and "disregarded" in text:
@@ -410,6 +420,25 @@ def _subject(raw):
     return "", raw
 
 
+def _check_grant_scope(raw, clean, text):
+    # A list of EINs selects several donors OR several recipients. Do not
+    # combine both sides of a transfer once their identifiers are stripped.
+    subjects = list(_EIN.finditer(raw))
+    if len(subjects) > 1:
+        separators = (raw[a.end():b.start()] for a, b in zip(subjects, subjects[1:]))
+        if (re.search(r"\b(?:between(?! (?:(?:tax )?years? )?\d{4})|each other|one another)\b", text) or
+                any(not re.fullmatch(r"[\s,;/&+]*(?:(?:and|or|plus|versus|vs\.?)\s+)?(?:eins?[:#]?\s*)?",
+                                     separator, re.I) for separator in separators)):
+            raise ValueError("Choose one end of a payment to look up, then check its counterparty.")
+    # Keep the original capitalization for postal codes. Words like OR and
+    # IN can also be ordinary conjunctions or prepositions.
+    locations = re.findall(r"\b(?i:in|from|to|within|state(?: of)?) ([A-Z]{2})\b"
+                           r"|\b([A-Z]{2})(?=-based\b| (?i:donors?|funders?|recipients?|grantees?|payees?)\b)", clean)
+    if (_STATE.search(text) or "unlinked" in text or
+            any((before or after) in US_STATES for before, after in locations)):
+        raise ValueError("Use Grants Paid or Grants Received to filter by location or unlinked payments.")
+
+
 def _details(plan, text, named):
     topic, eins = plan["topic"], plan["eins"]
     if topic == "ranking" and (not plan["start"] or plan["start"] != plan["end"]):
@@ -432,10 +461,6 @@ def _details(plan, text, named):
         raise ValueError("Ask which grants paid or received are pending payee review.")
     if topic != "audits" and "questioned cost" in text:
         raise ValueError("Check questioned costs in federal audit findings for a specific EIN.")
-    if topic in ("paid", "received") and (_STATE.search(text) or "unlinked" in text):
-        raise ValueError("Use Grants Paid or Grants Received to filter by location or unlinked payments.")
-    if topic in ("paid", "received") and len(eins) > 1 and re.search(r"\b(?:between|from .+ to)\b", text):
-        raise ValueError("Choose one end of a payment to look up, then check its counterparty.")
     if topic in ("risk", "screening", "union", "audits") and _STATE.search(text):
         raise ValueError("This lookup is scoped by EIN. Select a state in a ranking first.")
     _topic_options(plan, text)
@@ -503,6 +528,8 @@ def plan_question(question: str, previous: dict | None = None, infer: Callable |
                          "Try a suggested question with a specific EIN and year.")
     if topic == "ranking" and not (population or prior == "ranking"):
         raise ValueError("Please specify the population and year to rank.")
+    if topic in ("paid", "received"):
+        _check_grant_scope(raw, clean, text)
 
     eins = explicit
     if named and topic != "people":
