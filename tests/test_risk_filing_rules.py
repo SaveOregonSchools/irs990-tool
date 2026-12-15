@@ -247,3 +247,99 @@ def test_xml_to_queue_preserves_source_versions_without_runtime_database():
     assert len(leads) == 2 and total == 9
     assert leads[0]["entity_ein"] == "222222222" and leads[1]["track"] == "Resolved"
     assert all("202500000000000001" in lead["sources"][0] for lead in leads)
+
+
+def test_public_funding_distinguishes_missing_fees_from_reported_zero():
+    original = record(2023, filing_id="old", government_grants=10_000_000, revenue=10_000_000,
+                      is_501c3=True, lobbying=False, schedule_c=True)
+    earlier = dict(original, filing_id="edited", prior=[original], government_grants=5_000_000)
+    latest = record(government_grants=1_000_000, revenue=1_000_000, is_501c3=True, lobbying=False,
+                    lobbying_fees=0, schedule_c=False)
+    lead, = run(latest, earlier)
+    assert [line["cells"] for line in lead["tables"][0]["rows"]] == [
+        ["$5,000,000", "$10,000,000", "50.0%", "No", "unreported", "Yes"],
+        ["$1,000,000", "$1,000,000", "100.0%", "No", "$0", "No"],
+    ]
+    assert "$6,000,000" in lead["evidence"] and "old" not in lead["filing_ids"]
+    assert queue.score([lead])[0] == 0
+
+
+def test_evidence_rows_match_sources_and_retain_amendment_direction():
+    previous = record(2023, filing_id="earlier", assets=400_000)
+    first = record(2023, amended=True, prior=[previous], assets=300_000, voting_members=3,
+                   independent_members=5, grant_records=False, grants_paid=40_000,
+                   individual_aid=[dict(cash=60_042, recipients=10)],
+                   separate_audit=True, audited=False, prior_adjustment=80_000,
+                   loans=[dict(person="Example", balance=0, approved=False)],
+                   program_expenses=200_000, management_expenses=0, fundraising_expenses=0,
+                   officer_pay=[dict(name="Example Officer", title="ED", officer=True, from_org=100_000)])
+    second = record(assets=500_000, prior_adjustment=-60_000, grant_records=True,
+                    individual_aid=[dict(cash=60_042, recipients=10)], program_expenses=50_000,
+                    management_expenses=75_000, fundraising_expenses=0,
+                    officer_pay=[dict(name="Example Officer", title="ED", officer=True, from_org=140_000)])
+    leads = {lead["event_key"]: lead for lead in run(second, first)}
+    assert {"board-counts", "audit-scope", "prior-adjustments", "grant-records", "grants-residual",
+            "repeated-aid", "amendment", "program-costs", "pay-program-EXAMPLE OFFICER-ED",
+            "loan-EXAMPLE-direction unknown"} <= leads.keys()
+    amendment = leads["amendment"]["tables"][0]["rows"]
+    assert amendment[0]["cells"] == ["Assets", "$400,000", "$300,000", "-$100,000"]
+    for lead in leads.values():
+        for table in lead["tables"]:
+            assert table["title"] and table["rows"]
+            for line in table["rows"]:
+                assert line["filing_id"] in lead["filing_ids"]
+                assert len(line["cells"]) == len(table["columns"])
+                assert all(isinstance(cell, str) for cell in line["cells"])
+                assert all(0 <= number < len(line["cells"]) for number in line.get("marks", {}))
+        assert all(url.startswith("https://www.irs.gov/") for _, url in lead.get("guidance", []))
+
+
+def test_ownership_table_preserves_versions_scope_and_unknown_amounts():
+    owner = dict(name="Campus LLC", ein="127891234", controller="Example", assets=1_000_000, income=0)
+    partial = dict(name="Property LLC", assets=0)
+    original = record(2023, filing_id="prior", disregarded_entity=True, ownership=[dict(owner, income=75_000)],
+                      related_entity=False, controlled_entity=False, schedule_r_related_rows=0)
+    excluded = dict(original, period_end="2023-06-30", filing_id="other period")
+    revised = record(2023, prior=[excluded, original], amended=True, ownership=[owner, partial],
+                     assets=4_000_000, disregarded_entity=False, related_entity=False,
+                     controlled_entity=True, schedule_r_related_rows=0)
+    latest = record(ownership=[dict(owner, assets=100_000, income=-500)], assets=500_000,
+                    disregarded_entity=False, related_entity=False, controlled_entity=True,
+                    schedule_r_related_rows=0)
+    lead = run(latest, revised)[-1]
+    checklist, entities = lead["tables"]
+    assert [r["filing_id"] for r in checklist["rows"]] == ["prior", "2023_public", "2024_public"]
+    assert "other period" not in lead["filing_ids"]
+    assert checklist["rows"][0]["cells"] == ["Yes", "1", "No", "0", "No"]
+    assert "marks" not in checklist["rows"][0]
+    assert checklist["rows"][1]["marks"] == {0: "issue", 1: "issue", 2: "check", 4: "check"}
+    assert checklist["rows"][1]["cells"] == ["No", "2", "No", "0", "Yes"]
+    assert [line["cells"] for line in entities["rows"]] == [
+        ["Campus LLC", "127891234", "Example", "$1,000,000", "unavailable", "$75,000"],
+        ["Campus LLC", "127891234", "Example", "$1,000,000", "25.0%", "$0"],
+        ["Property LLC", "unreported", "unreported", "$0", "0.0%", "unreported"],
+        ["Campus LLC", "127891234", "Example", "$100,000", "20.0%", "-$500"],
+    ]
+    assert len(lead["explanations"]) == 2 and "35a" in lead["explanations"][1][0]
+    assert "$1 million" in lead["priority_reason"] and "20%" in lead["priority_reason"]
+    assert lead["severity"] == "High"
+    for other in [dict(latest, assets=500_001), dict(latest, ownership=[partial]),
+                  dict(latest, ownership=[dict(owner, ein="999999999")])]:
+        assert run(other, revised)[-1]["severity"] == "Medium"
+
+
+def test_control_and_related_organization_conflicts_use_distinct_evidence():
+    control, = run(record(related_entity=False, controlled_entity=True, schedule_r_related_rows=0))
+    assert "35a" in control["explanations"][0][0]
+    assert "disregarded entity" in control["explanations"][0][1]
+    assert "deed" not in control["next_step"]
+    assert control["tables"][0]["rows"][0]["marks"] == {2: "check", 4: "check"}
+    related, = run(record(related_entity=False, controlled_entity=False, schedule_r_related_rows=3))
+    assert "Parts II–IV" in related["explanations"][0][0]
+    assert "35a" not in related["next_step"]
+    assert related["tables"][0]["rows"][0]["marks"] == {2: "check", 3: "check"}
+    missing, = run(record(related_entity=True, schedule_r_related_rows=0))
+    assert missing["track"] == "Data quality" and queue.score([missing])[0] == 0
+    assert missing["tables"][0]["rows"][0]["cells"] == ["unreported", "0", "Yes", "0", "unreported"]
+    assert not run(record(disregarded_entity=True, ownership=[dict(name="Property LLC")],
+                          related_entity=False, controlled_entity=False, schedule_r_related_rows=0))

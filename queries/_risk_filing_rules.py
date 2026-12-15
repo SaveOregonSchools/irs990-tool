@@ -21,6 +21,36 @@ def _money(n):
     return f"-${abs(n):,.0f}" if n < 0 else f"${n:,.0f}"
 
 
+def _answer(value):
+    return "unreported" if value is None else ("Yes" if value else "No")
+
+
+def _share(amount, total):
+    if amount is None or not total or total <= 0:
+        return "unavailable"
+    return f"{amount / total:.1%}"
+
+
+def _line(r, *cells, marks=None):
+    # Keep raw text out of HTML here. The queue escapes cells for each output.
+    line = dict(filing_id=r["filing_id"],
+                cells=["unreported" if v is None else str(v) for v in cells])
+    if marks:
+        line["marks"] = marks
+    return line
+
+
+def _table(title, columns, rows):
+    return dict(title=title, columns=list(columns), rows=list(rows))
+
+
+def _guidance(schedule):
+    return (f"IRS Schedule {schedule} instructions", f"https://www.irs.gov/instructions/i990s{schedule.lower()}")
+
+
+_FORM_GUIDE = ("IRS Form 990 instructions", "https://www.irs.gov/instructions/i990")
+
+
 def _years(rows):
     return ", ".join(map(str, sorted({r["tax_year"] for r in rows})))
 
@@ -34,7 +64,8 @@ def _label(row):
 
 
 def _add(items, rows, key, severity, category, title, evidence, why, action,
-         alternative, resolution, *, track="Investigate", confidence="High", entity=None):
+         alternative, resolution, *, track="Investigate", confidence="High", entity=None,
+         tables=(), headline=None, explanations=(), priority_reason=None, guidance=()):
     item = dict(
         severity=severity, category=category, title=title, tax_year=max(r["tax_year"] for r in rows),
         evidence=evidence, why=why, next_step=action, alternative=alternative, resolution=resolution,
@@ -44,6 +75,16 @@ def _add(items, rows, key, severity, category, title, evidence, why, action,
     )
     if entity:
         item["entity_ein"] = entity
+    if tables:
+        item["tables"] = list(tables)
+    if headline:
+        item["headline"] = headline
+    if explanations:
+        item["explanations"] = list(explanations)
+    if priority_reason:
+        item["priority_reason"] = priority_reason
+    if guidance:
+        item["guidance"] = list(guidance)
     items.append(item)
 
 
@@ -70,6 +111,40 @@ def _adjacent(a, b):
             and all(350 <= span.days + 1 <= 380 for span in (end - start, stop - following)))
 
 
+def _ownership_tables(rows):
+    """One checklist per filing, then one line per actual Part I entry."""
+    checklist, entities = [], []
+    for selected in rows:
+        for r in [*_versions(selected), selected]:
+            owners = r.get("ownership") or []
+            related = r.get("schedule_r_related_rows")
+            marks = {}
+            if r is selected:
+                if (r.get("disregarded_entity") is False and owners
+                        or r.get("disregarded_entity") is True and not owners):
+                    marks.update({0: "issue", 1: "issue"})
+                if (r.get("related_entity") is False and related
+                        or r.get("related_entity") is True and related == 0):
+                    marks.update({2: "check", 3: "check"})
+                if r.get("related_entity") is False and r.get("controlled_entity") is True:
+                    marks.update({2: "check", 4: "check"})
+            checklist.append(_line(r, _answer(r.get("disregarded_entity")), len(owners),
+                                   _answer(r.get("related_entity")), related,
+                                   _answer(r.get("controlled_entity")), marks=marks))
+            for e in owners:
+                entities.append(_line(r, e.get("name"), e.get("ein"), e.get("controller"),
+                                      _money(e.get("assets")), _share(e.get("assets"), r.get("assets")),
+                                      _money(e.get("income"))))
+    tables = [_table("Form 990 Part IV and Schedule R",
+                     ["33 · Owns a disregarded entity?", "Part I entries", "34 · Related organization?",
+                      "Parts II–IV entries", "35a · Controlled entity?"], checklist)]
+    if entities:
+        tables.append(_table("Schedule R Part I · Disregarded entities",
+                             ["Entity", "EIN", "Direct controller", "Year-end assets",
+                              "Share of filer assets", "Income"], entities))
+    return tables
+
+
 def _ownership(items, rows):
     conflicts = []
     missing = []
@@ -83,12 +158,15 @@ def _ownership(items, rows):
               or (r.get("related_entity") is True and related == 0)):
             missing.append(r)
     if missing:
-        _add(items, missing, "r-detail", "Medium", "Data Quality", "Check Schedule R coverage",
+        comparisons = [p for r in missing for p in _versions(r)]
+        _add(items, missing + comparisons, "r-detail", "Medium", "Data Quality", "Check Schedule R coverage",
              f"Part IV lines 33 or 34 indicate an entity, but the corresponding Schedule R rows are absent in {_years(missing)}.",
              "The source is insufficient to identify the entity.",
              "Check Schedule R Parts I–IV, source attachments and amended versions.",
              "The public copy or extraction may be incomplete.", "Locate the rows or document the missing schedule.",
-             track="Data quality")
+             track="Data quality", tables=_ownership_tables(missing),
+             headline="The filing indicates an entity but the corresponding details are missing",
+             guidance=[_FORM_GUIDE, _guidance("R")])
     if not conflicts:
         return
     statements = []
@@ -97,13 +175,12 @@ def _ownership(items, rows):
     entities = set()
     for r in conflicts:
         yr = r["tax_year"]
+        context.extend(_versions(r))
         ownership = r.get("ownership") or []
         if r.get("disregarded_entity") is False and ownership:
             largest = max(ownership, key=lambda e: e.get("assets") or 0)
             changed = any(p.get("disregarded_entity") is True for p in _versions(r))
             prior = "changed from Yes to No" if changed else "is No"
-            if changed:
-                context.extend(p for p in _versions(r) if p.get("disregarded_entity") is True)
             assets = largest.get("assets")
             total = r.get("assets")
             share = f" ({assets / total:.1%} of filer assets)" if assets is not None and total and total > 0 else ""
@@ -128,14 +205,49 @@ def _ownership(items, rows):
     if recurring:
         statements.append("Repeated substantial Part I assets for EIN " + ", ".join(recurring) + ".")
     focus = recurring if recurring else sorted(entities)
+    explanations = []
+    has_part_one = any(r.get("disregarded_entity") is False and r.get("ownership") for r in conflicts)
+    has_control = any(r.get("related_entity") is False and r.get("controlled_entity") is True for r in conflicts)
+    if has_part_one:
+        headline = "The filer’s ownership answer conflicts with Schedule R Part I"
+        explanations.append(("Line 33 conflicts with Part I",
+                             "Line 33 asks about 100% ownership of an entity treated as part of the filer "
+                             "for federal income tax. The filer answered No but listed at least one such entity "
+                             "in Part I. Its assets and income count toward the filer’s totals. Adding them "
+                             "again would double-count them."))
+    elif has_control:
+        headline = "The filer reported a controlled entity but no related organization"
+    else:
+        headline = "The filer reported no related organization but listed one on Schedule R"
+    if has_control:
+        explanations.append(("Lines 34 and 35a disagree",
+                             "A controlled entity under section 512(b)(13) must be a related organization. "
+                             "A disregarded entity of the filer does not count for line 35a. Naming a direct "
+                             "controller in Part I does not explain a Yes on this line."))
+    if any(r.get("related_entity") is False and r.get("schedule_r_related_rows") for r in conflicts):
+        explanations.append(("Line 34 conflicts with Parts II–IV",
+                             "These sections identify other related organizations. A Part I listing alone "
+                             "would be consistent with No on line 34."))
+    priority = "The conflict calls for checking which organizations the return covers."
+    if recurring:
+        priority = ("The same EIN met the app’s size test in at least two tax years with a line 33 conflict. "
+                    "Each year requires at least $1 million in entity assets, or at least $100,000 and 20% "
+                    "of the filer’s total assets. Prior versions serve only as comparisons.")
+    elif has_part_one:
+        priority += " No single EIN met the app’s recurring asset test in two years with a line 33 conflict."
+    action = ("Check dated membership changes, the operating agreement, any buyout, tax classification "
+              "elections and consolidation workpapers. For property, compare the deed, leases and rent ledger."
+              if has_part_one else "Compare the entity register, tax classifications and voting rights to Schedule R.")
+    if has_control:
+        action += " Ask which entity line 35a covers and where it appears in the return."
     _add(items, conflicts + context, "r-ownership", "High" if recurring else "Medium",
          "Ownership", "Conflicting ownership and control disclosures", " ".join(statements),
-         "The filing answers and entity disclosures disagree. Part I assets already enter the filer totals.",
-         "Compare the entity register, ownership agreements, tax classification and consolidating statements. "
-         "Identify which entity line 35a covers. For real estate, check the deed, leases and rent ledger.",
+         "The answers leave the scope of the filer’s financial reporting unclear.", action,
          "A checkbox error, change of classification or amendment could explain the difference.",
          "Verify ownership and accounting for each period and obtain the preparer's reconciliation.",
-         entity=focus[0] if len(focus) == 1 else None)
+         entity=focus[0] if len(focus) == 1 else None, tables=_ownership_tables(conflicts),
+         headline=headline, explanations=explanations, priority_reason=priority,
+         guidance=[_FORM_GUIDE, _guidance("R")])
 
 
 def _audit_and_board(items, rows):
@@ -171,20 +283,47 @@ def _audit_and_board(items, rows):
              "Compare the year-end roster, voting rights, appointment dates and compensation approvals with Part VII.",
              "An officer may vote in another capacity, or membership may have changed.",
              "Account for each voting seat and verify independence at year end.",
-             track="Investigate" if impossible else "Research", confidence="High" if impossible else "Medium")
+             track="Investigate" if impossible else "Research", confidence="High" if impossible else "Medium",
+             headline=("Independent voters exceed the reported number of voting members" if impossible else
+                       "The number of voting members exceeds the marked directors and trustees"),
+             tables=[_table("Board counts · Part VI lines 1a–b and Part VII",
+                            ["Voting members", "Independent members", "Marked directors or trustees"],
+                            (_line(r, r["voting_members"], r.get("independent_members"), r.get("directors"),
+                                   marks={0: "issue", 1: "issue"} if r.get("independent_members") is not None
+                                   and r["independent_members"] > r["voting_members"] else {0: "check", 2: "check"})
+                             for r in boards))],
+             priority_reason=("Independent voters are a subset of voting members. The counts cannot both "
+                              "be correct for the same date." if impossible else
+                              "A roster gap alone does not establish that a voting member was omitted."),
+             guidance=[_FORM_GUIDE])
     if audits:
-        def answer(value):
-            return "unreported" if value is None else ("Yes" if value else "No")
-
-        detail = " ".join(f"{r['tax_year']} Part IV 12a separate {answer(r.get('separate_audit'))}, "
-                          f"12b consolidated {answer(r.get('consolidated_audit'))}. "
-                          f"Part XII 2b audited {answer(r.get('audited'))}, basis {r.get('audit_basis') or 'unreported'}."
+        detail = " ".join(f"{r['tax_year']} Part IV 12a separate {_answer(r.get('separate_audit'))}, "
+                          f"12b consolidated {_answer(r.get('consolidated_audit'))}. "
+                          f"Part XII 2b audited {_answer(r.get('audited'))}, basis {r.get('audit_basis') or 'unreported'}."
                           for r in audits)
         _add(items, audits, "audit-scope", "Medium", "Governance", "Conflicting financial audit disclosures",
              detail, "The answers leave the audit scope uncertain. Federal award audit obligations require a separate test.",
              "Obtain the signed opinion and consolidation note. Compare covered entities, dates and adjusting entries.",
              "The preparer may have selected a different basis in each part.",
-             "Verify the entities and fiscal periods in the opinion and reconcile both answers.")
+             "Verify the entities and fiscal periods in the opinion and reconcile both answers.",
+             headline="Two parts of the return disagree about the financial statement audit",
+             tables=[_table("Audit answers · Parts IV and XII",
+                            ["12a · Separate?", "12b · Consolidated?", "2b · Audited?", "2b · Audit basis"],
+                            (_line(r, _answer(r.get("separate_audit")), _answer(r.get("consolidated_audit")),
+                                   _answer(r.get("audited")), r.get("audit_basis")) for r in audits))],
+             explanations=[("Which entities did the auditor cover?",
+                            "Separate statements cover the filer alone. Consolidated statements include other "
+                            "entities. Compare the scope in Part IV with the answer and basis in Part XII.")],
+             guidance=[_FORM_GUIDE])
+
+
+def _lobby_table(rows):
+    return _table("Public funding and lobbying disclosures",
+                  ["Government grants", "Total revenue", "Grant share", "IV 4 · Activity or election?",
+                   "IX 11d · Lobbying fees", "Schedule C present?"],
+                  (_line(r, _money(r.get("government_grants")), _money(r.get("revenue")),
+                         _share(r.get("government_grants"), r.get("revenue")), _answer(r.get("lobbying")),
+                         _money(r.get("lobbying_fees")), _answer(r.get("schedule_c"))) for r in rows))
 
 
 def _lobbying(items, rows, name):
@@ -200,14 +339,16 @@ def _lobbying(items, rows, name):
                  "Fees and the activity or election question cover different aspects of lobbying.",
                  "Check the applicable reporting method, contracts, invoices and activity descriptions.",
                  "Fee classification or an applicable exception could explain the difference.",
-                 "Document what the fees covered and how they were reported.")
+                 "Document what the fees covered and how they were reported.",
+                 headline="The return reports lobbying fees despite a No answer on lobbying",
+                 tables=[_lobby_table([r])], guidance=[_FORM_GUIDE, _guidance("C")])
         elif answer is True and r.get("schedule_c") is False:
             _add(items, [r], "lobby-attachment", "Medium", "Data Quality", "Check for missing Schedule C",
                  "Part IV line 4 is Yes with no Schedule C in the available filing.",
                  "The response may reflect a section 501(h) election even without expenditures.",
                  "Check the original return, attachments and any subsequent amendment.",
                  "Public copies may be incomplete.", "Locate Schedule C or document the missing attachment.",
-                 track="Data quality")
+                 track="Data quality", tables=[_lobby_table([r])], guidance=[_FORM_GUIDE, _guidance("C")])
         elif (answer is False and grants is not None and grants >= 1_000_000
               and revenue is not None and revenue > 0 and grants * 2 >= revenue):
             screen.append(r)
@@ -227,7 +368,12 @@ def _lobbying(items, rows, name):
              "Check Schedule C and any section 501(h) election. Assess funding restrictions separately.",
              "General education, personal statements and responses to technical requests may explain public appearances.",
              "Escalate only with attributable activity in the filing period after reviewing context and exceptions.",
-             track="Research")
+             track="Research", tables=[_lobby_table(screen)],
+             headline="Government grants fund at least half of revenue in years with a No on lobbying",
+             explanations=[("What does line 4 cover?",
+                            "The question includes lobbying activity or a section 501(h) election. The fees "
+                            "line covers outside services. Schedule C may cover other activity too.")],
+             guidance=[_FORM_GUIDE, _guidance("C")])
 
 
 def _grant_detail(items, r, consistency):
@@ -268,13 +414,24 @@ def _grant_detail(items, r, consistency):
         detail += " Recipient detail is excluded from scored outgoing network conclusions for this filing year."
     supported = (gap == 0 and not foreign and (reported or 0) == org
                  and domestic in (None, org) and individual in (None, cash + in_kind))
+    categories = _table("Part IX · Grants by recipient type",
+                        ["Domestic organizations", "Domestic individuals", "Foreign", "Total grants paid"],
+                        [_line(r, _money(domestic), _money(individual), _money(foreign), _money(g))])
+    source = _table("Schedule I and imported detail",
+                    ["Part II amounts", "Imported recipients", "Part III cash", "Part III noncash",
+                     "Remaining difference"],
+                    [_line(r, _money(reported), _money(summary.get("detail_total")),
+                           _money(cash if any(a.get("cash") is not None for a in aid) else None),
+                           _money(in_kind if any(a.get("noncash") is not None for a in aid) else None),
+                           _money(gap))])
     if supported:
         _remove(items, r, _NO_GRANTS, _MISMATCH)
         _add(items, [r], "grants-reconciled", "Low", "Data Quality", "Individual assistance reconciles grant total",
              detail, "Schedule I reports individual assistance by category.",
              "Retain the Part III breakdown separately from recipient EIN matching.",
              "An exact dollar tie does not establish how the funds were used.",
-             "Reopen if a different filing or corrected detail changes the reconciliation.", track="Resolved")
+             "Reopen if a different filing or corrected detail changes the reconciliation.", track="Resolved",
+             tables=[categories, source], guidance=[_guidance("I")])
     else:
         _remove(items, r, _NO_GRANTS, _MISMATCH)
         material = conflict or (gap is not None and abs(gap) >= max(10_000, g * .2))
@@ -286,7 +443,11 @@ def _grant_detail(items, r, consistency):
              "A scope difference can persist after counting aggregate assistance.",
              "Compare Part IX lines 1–3 to Schedules I and F. Check itemization thresholds and valuation.",
              "Unitemized or foreign grants can fall outside the recipient records.",
-             "Identify the uncovered amounts before assessing recipient matching.", track="Data quality")
+             "Identify the uncovered amounts before assessing recipient matching.", track="Data quality",
+             tables=[categories, source], guidance=[_guidance("I")],
+             explanations=[("How to read the difference",
+                            "The difference subtracts imported recipient detail and reported Part III aid "
+                            "from total grants paid. Foreign and unitemized grants can remain in the difference.")])
 
 
 def _aid_history(items, rows):
@@ -296,13 +457,17 @@ def _aid_history(items, rows):
             for a in version.get("individual_aid") or []:
                 count, cash, kind = a.get("recipients"), a.get("cash") or 0, a.get("noncash") or 0
                 if count and count >= 10 and cash + kind >= 10_000 and (cash + kind) % 100:
-                    signatures[(count, cash, kind)].append((version, a.get("category") or "unnamed category"))
+                    signatures[(count, cash, kind)].append((version, a))
     repeated = []
+    lines = []
     context = []
     for (count, cash, kind), entries in signatures.items():
         if len({v["tax_year"] for v, _ in entries}) < 2:
             continue
-        labels = ", ".join(dict.fromkeys(f"{_label(v)} {label}" for v, label in entries))
+        labels = ", ".join(dict.fromkeys(f"{_label(v)} {a.get('category') or 'unnamed category'}"
+                                         for v, a in entries))
+        lines.extend(_line(v, a.get("category"), f"{count:,}", _money(a.get("cash")),
+                           _money(a.get("noncash")), _money(cash + kind)) for v, a in entries)
         repeated.append(f"{count:,} recipients and {_money(cash + kind)} in {labels}.")
         context.extend(v for v, _ in entries)
     if repeated:
@@ -311,7 +476,9 @@ def _aid_history(items, rows):
              "Compare de-identified batch totals, period cutoffs, correction history and program definitions.",
              "Recurring program budgets or a reclassification could explain the same figures.",
              "Verify the period of each total. The pattern alone does not identify duplicate payments.",
-             track="Research", confidence="Medium")
+             track="Research", confidence="Medium", guidance=[_guidance("I")],
+             tables=[_table("Schedule I Part III · Repeated figures",
+                            ["Assistance", "Recipients", "Cash", "Noncash", "Reported total"], lines)])
     negative = [r for r in rows if r.get("grant_records") is False and (r.get("grants_paid") or 0) > 0]
     if negative:
         later = [r for r in rows if r.get("grant_records") is True and r["tax_year"] > negative[-1]["tax_year"]]
@@ -322,7 +489,12 @@ def _aid_history(items, rows):
              "Check grant recordkeeping", detail, "The return reports assistance and a recordkeeping gap.",
              "Check monitoring procedures, eligibility rules and a sample of de-identified award records.",
              "Later improvements may have addressed the issue.", "Verify record coverage for the affected periods.",
-             track="Research" if later else "Investigate")
+             track="Research" if later else "Investigate", guidance=[_guidance("I")],
+             tables=[_table("Schedule I Part I · Recordkeeping",
+                            ["Grants paid", "Line 1 · Records maintained?"],
+                            (_line(r, _money(r.get("grants_paid")), _answer(r.get("grant_records")),
+                                   marks={1: "issue"} if r.get("grant_records") is False else None)
+                             for r in negative + later))])
 
 
 def _excess(items, r):
@@ -336,6 +508,9 @@ def _excess(items, r):
     if not rows and True not in answers:
         return
     _remove(items, r, _EXCESS)
+    responses = _table("Excess-benefit responses",
+                       ["990-EZ 40b · Answer"] if ez else ["IV 25a · This year?", "IV 25b · Unreported prior year?"],
+                       [_line(r, *map(_answer, answers))])
     if valid:
         fixed = sum(e.get("corrected") is True for e in valid)
         names = ", ".join(dict.fromkeys(_party(e) for e in valid if _party(e)))
@@ -349,21 +524,27 @@ def _excess(items, r):
              "The return identifies a transaction involving a disqualified person.",
              "Read the transaction descriptions and verify the parties, correction dates and any excise tax reporting.",
              "A prior-year disclosure or a documented correction may explain the entry.",
-             "Match each transaction to supporting records and evidence of correction.")
+             "Match each transaction to supporting records and evidence of correction.",
+             tables=[responses, _table("Schedule L Part I · Reported excess benefits",
+                                      ["Party", "Relationship", "Transaction", "Corrected?"],
+                                      (_line(r, _party(e) or None, e.get("relationship"), e.get("description"),
+                                             _answer(e.get("corrected"))) for e in valid))],
+             guidance=[_guidance("L")])
     elif True in answers:
         _add(items, [r], "excess-detail", "High", "Interested Persons", "Reconcile affirmative excess-benefit answer",
              f"{question} includes Yes without substantive Schedule L Part I detail.",
              "The affirmative answer needs review even when the schedule lacks usable transaction fields.",
              "Check attachment completeness and obtain the transaction explanation and correction record.",
              "The disclosure may concern an earlier period or an omitted attachment.",
-             "Establish which period and transaction the answer covers and verify corrective action.")
+             "Establish which period and transaction the answer covers and verify corrective action.",
+             tables=[responses], guidance=[_guidance("L")])
     elif not negative or any(e.get("corrected") is True for e in rows):
         _add(items, [r], "excess-check", "Low", "Data Quality", "Check incomplete Schedule L lines",
              f"No party or transaction detail was identified. Verify {question}.",
              "A correction checkbox alone cannot identify a transaction.",
              "Inspect the source attachment and the main-form responses.",
              "Unused lines can retain default checkbox values.", "Verify the original filing fields.",
-             track="Data quality")
+             track="Data quality", tables=[responses], guidance=[_guidance("L")])
 
 
 def _loans(items, rows):
@@ -398,12 +579,20 @@ def _loans(items, rows):
         if risks:
             for r in context:
                 _contextualize(items, r, "Loans involving interested persons")
+            source_ids = {r["filing_id"] for r in context}
+            terms = _table("Schedule L Part II · Loan terms",
+                           ["Party", "Direction", "Principal", "Balance", "Default?", "Approved?", "Written?"],
+                           (_line(r, _party(loan), direction, _money(loan.get("original")),
+                                  _money(loan.get("balance")), _answer(loan.get("default")),
+                                  _answer(loan.get("approved")), _answer(loan.get("written")))
+                            for r, loan in entries if r["filing_id"] in source_ids))
             _add(items, context, f"loan-{name}-{direction}", "Medium", "Interested Persons",
                  "Review interested-person loan terms", f"Schedule L Part II, {name}, {direction}. " + " ".join(risks),
                  "Control or balance changes merit review. Balances are snapshots.",
                  "Check lender, borrower, note, approval minutes, repayment schedule and subsequent cure.",
                  "Separate advances or a name match can make distinct loans appear continuous.",
-                 "Verify each loan's identity, direction, authorization and payment status.", confidence="Medium")
+                 "Verify each loan's identity, direction, authorization and payment status.", confidence="Medium",
+                 tables=[terms], guidance=[_guidance("L")])
 
 
 def _business_links(items, r):
@@ -421,7 +610,11 @@ def _business_links(items, r):
              "Verify identity, period, services, contract, comparison bids and any recusal.",
              "Namesakes or an approved arm's-length contract may explain the match.",
              "Identify the decision-maker and document independent approval and terms.",
-             track="Research", confidence="Medium")
+             track="Research", confidence="Medium", guidance=[_guidance("L")],
+             tables=[_table("Part VII name match · Schedule L Part IV",
+                            ["Reported name", "Relationship", "Transaction", "Amount"],
+                            [_line(r, entry["person"], entry.get("relationship"), entry.get("description"),
+                                   _money(entry["amount"]))])])
 
 
 def _contextualize(items, row, title):
@@ -445,6 +638,12 @@ def _interested_groups(items, row):
                 if i.get("title") == title and i.get("tax_year") == row["tax_year"]:
                     amount = "balance" if field == "loans" else "amount"
                     reported = [line[amount] for line in meaningful if line.get(amount) is not None]
+                    i["tables"] = [_table(title,
+                                          ["Reported party", "Relationship",
+                                           {"loans": "Balance", "insider_assistance": "Cash grant"}.get(field, "Amount")],
+                                          (_line(row, _party(line) or None, line.get("relationship"),
+                                                 _money(line.get(amount))) for line in meaningful))]
+                    i["guidance"] = [_guidance("L")]
                     i["evidence"] = f"{len(meaningful)} substantive row(s). "
                     if reported:
                         i["evidence"] += (f"{len(reported)} reported amount(s) totaling {_money(sum(reported))}, "
@@ -485,10 +684,12 @@ def _amendment(items, row):
         return
     prior = versions[-1]
     changes = []
+    lines = []
 
     def compare(label, old, new):
         if old is not None and new is not None and abs(old - new) >= max(10_000, min(100_000, abs(old) * .05)):
             changes.append(f"{label} {_money(old)} to {_money(new)}")
+            lines.append(_line(row, label, _money(old), _money(new), _money(new - old)))
 
     for field, label in (("grants_paid", "Grants paid"), ("government_grants", "Government grants"),
                          ("land_equipment", "Net land, buildings and equipment"), ("other_securities", "Other securities"),
@@ -517,7 +718,10 @@ def _amendment(items, row):
              "Compare the two versions with Schedule O, the adjusting entries and the following opening balances.",
              "An amendment can correct earlier errors or move amounts between classifications.",
              "Tie the changes to the corrected financial statements and confirm later balances.",
-             track="Research")
+             track="Research", tables=[_table("Changes within the same filing period",
+                                              ["Item", "Earlier amount", "Amended amount", "Change"], lines)],
+             priority_reason="The comparison looks for changes of at least 5% of the earlier amount, "
+                             "with a minimum threshold of $10,000 and a maximum threshold of $100,000.")
 
 
 def _officer_amounts(row):
@@ -563,7 +767,11 @@ def _pay_vs_program(items, a, b):
              "Verify identity, full-year service, hours, Schedule J, board approval, benchmarks and service levels.",
              "An initial partial year, deferred pay, a one-time payment or a completed project could explain the change.",
              "Reconcile the payment and approval history, and verify program outcomes for both periods.",
-             track="Research", confidence="Medium")
+             track="Research", confidence="Medium", guidance=[_FORM_GUIDE],
+             tables=[_table(f"Parts VII and IX · {a['tax_year']} to {b['tax_year']}",
+                            ["Name", "Title", "Reportable pay from filer", "Program spending"],
+                            [_line(a, name, title, _money(prior), _money(old)),
+                             _line(b, name, title, _money(current), _money(new))])])
 
 
 def _program_costs(items, rows):
@@ -583,13 +791,22 @@ def _program_costs(items, rows):
             comparisons.append((a, b, f"{a['tax_year']} to {b['tax_year']} program {_money(old)} to {_money(new)}, "
                                       f"management and fundraising {_money(before)} to {_money(after)}."))
     if comparisons:
-        _add(items, [r for a, b, _ in comparisons for r in (a, b)], "program-costs", "Medium", "Financial",
+        periods = {r["filing_id"]: r for a, b, _ in comparisons for r in (a, b)}
+        amounts = []
+        for r in periods.values():
+            program, management, fundraising = (r[k] for k in (
+                "program_expenses", "management_expenses", "fundraising_expenses"))
+            amounts.append(_line(r, _money(program), _money(management), _money(fundraising),
+                                 _share(program, program + management + fundraising)))
+        _add(items, list(periods.values()), "program-costs", "Medium", "Financial",
              "Program expense fell while supporting costs rose", " ".join(s for _, _, s in comparisons),
              "The program share dropped at least five percentage points while costs shifted in opposite directions.",
              "Review Part IX allocations, service volumes, project timing, payroll and the program narrative.",
              "A completed project or a change in cost allocation can produce this pattern.",
              "Compare like services across the two periods and verify the allocation basis.",
-             track="Investigate" if len(comparisons) > 1 else "Research")
+             track="Investigate" if len(comparisons) > 1 else "Research", guidance=[_FORM_GUIDE],
+             tables=[_table("Part IX · Functional expenses",
+                            ["Program", "Management", "Fundraising", "Program share"], amounts)])
 
 
 def _adjustments(items, rows):
@@ -605,7 +822,11 @@ def _adjustments(items, rows):
              "The adjustments enter the reconciliation of ending net assets.",
              "Trace the adjustments to audit entries, amended returns and the following opening balances.",
              "Corrections and reclassifications can explain reported adjustments without any loss of funds.",
-             "Reconcile each entry to the supporting statements.", track="Research")
+             "Reconcile each entry to the supporting statements.", track="Research", guidance=[_FORM_GUIDE],
+             tables=[_table("Prior-period adjustments · Part XI",
+                            ["Adjustment", "Year-end assets", "Adjustment as share of assets"],
+                            (_line(r, _money(r["prior_adjustment"]), _money(r.get("assets")),
+                                   _share(r["prior_adjustment"], r.get("assets"))) for r in changes))])
 
 
 def apply(indicators, years, evidence, *, grant_consistency=None):

@@ -9,7 +9,7 @@ PowerShell.
 > finding. Name matches, network links, and external records are investigative
 > leads. Verify identity, dates, source records, and context before escalation.
 
-## Investigator queue, rules version 2.0
+## Investigator queue, rules version 2.1
 
 This section describes the branch and its validation gates. The older deployment
 log below applies to a different release.
@@ -41,6 +41,26 @@ rule version, evidence digest and suggested next steps. The digest lets
 reviewers compare the displayed evidence between exports. It does not
 record a review decision. Print / Save PDF opens a browser print view with
 all lead details expanded. Network evidence has separate display limits.
+
+The first 20 CSV fields retain their order. Version 2.1 appends the plain-language
+finding, labeled evidence lines, explanations, filing context, priority rationale,
+point calculation, records to check and reference links. Compare reports by lead ID.
+Evidence digests change with this version because they now include the tables and
+filing context. The priority weights, score limits and filing selection are unchanged.
+
+Read the original and amended versions as a comparison for **one period**. A
+signature date comes from the matching filing header and both period boundaries.
+A shared signature date can reflect a common preparation decision. It does not
+establish who made it. A missing signature date stays blank. A single comparison
+across several years earns no separate recurrence bonus. On small screens each
+table row becomes a card. Supporting detail retains the underlying observations.
+
+For ownership, reconcile Part IV line 33 with Schedule R Part I separately from
+lines 34 and 35a. Check the instructions in effect for each filing year. A direct
+controller in Part I does not by itself explain a Yes on line 35a. Part I amounts
+are portions of the filer totals. Keep property title, membership interests and
+federal classification separate. References open on request. The report does
+not look up deeds, state business records or social media automatically.
 
 ### Filing and source coverage
 
@@ -86,7 +106,7 @@ all lead details expanded. Network evidence has separate display limits.
 
 1. Run fixture tests with no configured production paths. Include
    `tests/test_risk_filing_evidence.py`, `tests/test_risk_filing_rules.py`,
-   `tests/test_risk_queue.py`, `tests/test_investigator_network.py`,
+   `tests/test_risk_queue.py`, `tests/test_risk_evidence_display.py`, `tests/test_investigator_network.py`,
    `tests/test_fraud_risk_dashboard.py` and the complete suite.
 2. When a coordinated rebuild is authorized, preserve the prior release and
    reimport all historical versions in staging. Compare per-form counts,

@@ -26,7 +26,7 @@ from queries._risk_network import (
 from queries._risk_screening import ScreeningBatch, lookup_irs_status, lookup_name_candidates
 from queries import ngo_core_data
 import risk_filing_evidence
-from queries import _risk_filing_rules, _risk_queue
+from queries import _risk_evidence, _risk_filing_rules, _risk_queue
 from queries import _filing_sources as sources, _org_names, _org_search
 
 
@@ -295,7 +295,8 @@ def _financial_indicators(years: List[Dict], bmf: Optional[Dict] = None) -> List
                 "Financial",
                 "Operating deficit",
                 year,
-                f"Revenue {_money(revenue)}; expenses {_money(expenses)}; net income {_money(net_income)}.",
+                f"Revenue {_money(row.get('total_revenue')) or 'unreported'}, "
+                f"expenses {_money(row.get('total_expenses')) or 'unreported'}, net income {_money(net_income)}.",
                 "Large or repeated deficits can indicate financial stress, timing issues, or sustainability concerns.",
                 "Review the return narrative, balance sheet, major revenue sources, and whether the deficit repeats.",
             ))
@@ -452,6 +453,16 @@ def _financial_indicators(years: List[Dict], bmf: Optional[Dict] = None) -> List
                     "Compare return narratives, major donors/grantees, and whether the change reverses in later years.",
                 ))
                 indicators[-1]["filing_ids"] = [prev.get("filing_id"), curr.get("filing_id")]
+                indicators[-1].update(
+                    priority_reason="The amount at least doubled or fell by half, with a change of $10,000 or more "
+                                    "across consecutive full periods on the same form.",
+                    tables=[dict(title=f"Change in {label} · {prev['tax_year']} to {curr['tax_year']}",
+                                 columns=[label.title(), "Change from prior period"],
+                                 rows=[dict(filing_id=prev.get("filing_id"), label=str(prev["tax_year"]),
+                                            cells=[_money(old), "Baseline"]),
+                                       dict(filing_id=curr.get("filing_id"), label=str(curr["tax_year"]),
+                                            cells=[_money(new), f"{change:+.1%}"])])],
+                )
     return indicators
 
 
@@ -616,6 +627,9 @@ def _grant_indicators(conn, years: List[Dict], *, detail_consistency=None) -> Li
                 "Inspect top grantees and compare recipient governance or related-organization status.",
             ))
             indicators[-1]["event_key"] = "concentration-" + peer
+            indicators[-1]["tables"] = [dict(
+                title="Recipient concentration", columns=["Recipient EIN", "Largest total", "Listed grants", "Share"],
+                rows=[dict(label=str(tax_year), cells=[peer, _money(largest), _money(total), _pct(largest, total)])])]
             if summary["row_count"] == 1 or missing or summary["core_total"] is None:
                 indicators[-1]["track"] = "Research"
 
@@ -2573,6 +2587,15 @@ def _network_indicators(network: Dict, latest_year) -> List[Dict]:
                             links.add(link)
         lead.update(
             network_ein=peer, network_years=years, filing_ids=sorted(ids), source_urls=sorted(links),
+            priority_reason=("Both directions reached $100,000 in a qualifying comparison window."
+                             if strongest >= 100_000 else
+                             "Both directions reached $10,000 within two tax years." if strongest else
+                             "The grant and related organization records overlap in a tax year."),
+            tables=[dict(title=f"Qualifying flows with {item.get('name') or peer} · {peer}",
+                         first_column="Tax year", columns=["Paid by filer", "Received by filer", "Schedule R overlap"],
+                         rows=[dict(label=str(y), cells=[_money(paid[y]) if y in outgoing else "Outside comparison",
+                                                        _money(received[y]) if y in incoming else "Outside comparison",
+                                                        "Yes" if y in overlap else "—"]) for y in years])],
             track="Investigate", confidence="Medium",
             alternative="Independent awards, cost sharing or a documented fiscal sponsorship can explain the pattern.",
             resolution="Reconcile the award agreements, bank dates and minutes with each payment and its purpose.",
@@ -2664,6 +2687,11 @@ def _external_indicators(external: Dict, years: List[Dict]) -> List[Dict]:
             ))
             indicators[-1].update(
                 report_id=report_id or str(audit_year), track="Investigate" if primary else "Research",
+                tables=[dict(title="Federal Audit Clearinghouse", first_column="Audit year",
+                             columns=["Report", "Match", "Awards expended", "Issues"],
+                             rows=[dict(label=str(audit_year or "Unknown"), cells=[
+                                 report_id or "Unavailable", match_label,
+                                 _money(general.get("total_amount_expended")) or "Unreported", ", ".join(issues)])])],
                 confidence="High" if primary else "Low", source_urls=[_fac_public_report_url(report)],
                 alternative="A consolidated report may cover other entities. A plan may have been completed since the audit.",
                 resolution="Match the program and finding to this entity. Check subsequent reports for implementation and closure.",
@@ -3047,10 +3075,13 @@ def _build_local_analysis(years: List[Dict], *, compare_peers=False) -> Dict:
         indicators.extend(_network_indicators(network, (years[0] if years else {}).get("tax_year")))
         indicators.extend(_screening_indicators(screening, years, bmf))
         _risk_filing_rules.apply(indicators, years, evidence, grant_consistency=consistency)
+        _risk_evidence.add_balance_context(indicators, evidence)
+        _risk_evidence.add_financial_context(indicators, years)
         _risk_queue.add_context(indicators, years, evidence, peers)
         _sort_indicators(indicators)
         return {
             "source_status": _risk_queue.coverage(evidence),
+            "filing_index": _risk_evidence.filing_index(conn, evidence),
             "peers": peers,
             "indicators": indicators,
             "bmf": bmf,
@@ -3203,7 +3234,7 @@ def _build_report(form) -> Dict:
     indicators = list(local["indicators"])
     indicators.extend(_external_indicators(external, years))
     _sort_indicators(indicators)
-    score, leads = _risk_queue.prepare(indicators, years)
+    score, leads = _risk_queue.prepare(indicators, years, local.get("filing_index"))
     counts = _severity_counts([lead for lead in leads if lead["track"] == "Investigate"])
     return {
         "ein": ein,
@@ -4822,7 +4853,8 @@ def _render_report(report: Dict, print_mode: bool = False) -> str:
         {override}
         <details class="screening-note"><summary><b>Screening result, not a fraud probability or determination.</b> How priority works</summary>
         <p>The score ranges from 0–100 and is not a statistically validated model. The counts cover distinct investigative leads.
-        High, Medium and Low start at 20, 9 and 3 points. Recurrence across filing years adds up to 8.
+        High, Medium and Low start at 20, 9 and 3 points. Repeated observations across filing years add up to 8.
+        A single comparison spanning several years gets no extra recurrence points.
         Each category contributes at most 30. Research, data quality and resolved items stay outside the score.
         A High investigative lead always raises the review band to High.</p></details>
       </section>
