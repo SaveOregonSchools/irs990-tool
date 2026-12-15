@@ -1,5 +1,10 @@
-"""Compare topic routing on synthetic questions. No tax records or model downloads."""
+"""Exercise Ask with synthetic questions. No production SQL or model downloads."""
 import argparse
+from contextlib import contextmanager
+import json
+import urllib.request
+from urllib.parse import urlsplit
+from unittest.mock import patch
 import statistics
 import time
 
@@ -27,6 +32,23 @@ CASES = [
 ]
 
 
+# Keep the original eighteen cases comparable with earlier model evaluations.
+EXTRA_CASES = [
+    ("received", "List payments to EIN 98-7654321 awaiting recipient review."),
+    ("paid", "List payments from EIN 98-7654321 awaiting recipient review."),
+    ("received", "Which pending grants were paid to 01-2345678?"),
+    ("paid", "Which pending grants were paid by 01-2345678?"),
+    ("received", "Who funded 01-2345678 in 2022?"),
+    ("paid", "Which grantees did 01-2345678 fund in 2022?"),
+    ("clarify", "Forecast the revenue of EIN 98-7654321 for 2030."),
+    ("financials", "What revenue did EIN 98-7654321 report in 2023?"),
+    ("clarify", "Estimate how many government grants 12-3456789 will receive next year."),
+    ("clarify", "How much will 01-2345678 spend in the coming fiscal year?"),
+    ("financials", "What portion of 12-3456789’s 2023 revenue came from government sources?"),
+    ("versions", "List all versions of the 2022 return for 01-2345678."),
+]
+
+
 def benchmark(model, infer, cases=CASES):
     durations = []
     correct = errors = 0
@@ -39,7 +61,7 @@ def benchmark(model, infer, cases=CASES):
             errors += 1
         durations.append(time.monotonic() - start)
         correct += actual == expected
-        print(f"{model} {expected} -> {actual} {durations[-1]:.2f}s", flush=True)
+        print(f"{model} {expected} -> {actual} {durations[-1]:.2f}s  {prompt}", flush=True)
         if errors == 3 and len(durations) == 3:
             break
     print(f"{model} {correct}/{len(cases)} correct, {errors} errors, "
@@ -47,10 +69,65 @@ def benchmark(model, infer, cases=CASES):
     return correct
 
 
-if __name__ == "__main__":
-    from queries.ask_database import _infer, OLLAMA_MODEL, DEFAULT_COMPLEXITY
+def _api(base, method, payload=None):
+    request = urllib.request.Request(
+        base + "/" + method,
+        data=None if payload is None else json.dumps(payload).encode(),
+        headers={"Content-Type": "application/json"},
+    )
+    with urllib.request.urlopen(request, timeout=60) as response:
+        return json.load(response)
+
+
+@contextmanager
+def model_session(endpoint, tag):
+    """Use one already-installed model on one idle server. Never evict a user's model."""
+    if urlsplit(endpoint).scheme not in ("http", "https") or not endpoint.endswith("/api/chat"):
+        raise ValueError("Benchmarking requires an Ollama /api/chat endpoint.")
+    base = endpoint.removesuffix("/chat")
+    installed = {m["name"]: m["digest"] for m in _api(base, "tags")["models"]}
+    if tag not in installed:
+        raise ValueError(f"Choose an installed model tag including its version: {tag}")
+    if _api(base, "ps")["models"]:
+        raise RuntimeError("Ollama is in use. Wait until no model is loaded and try again.")
+    try:
+        yield
+    finally:
+        active = _api(base, "ps")["models"]
+        if active:
+            if len(active) != 1 or (active[0]["name"], active[0]["digest"]) != (tag, installed[tag]):
+                raise RuntimeError("Other model activity detected. Stopping without unloading it.")
+            _api(base, "generate", {"model": tag, "stream": False, "keep_alive": 0})
+            deadline = time.monotonic() + 60
+            while _api(base, "ps")["models"]:
+                if time.monotonic() >= deadline:
+                    raise RuntimeError("Could not verify unload. Stopping the benchmark.")
+                time.sleep(0.5)
+        print(f"{tag} finished. Ollama reports no loaded models.", flush=True)
+
+
+def main():
+    from queries import ask_database as ask
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--models", nargs="+", default=[OLLAMA_MODEL], help="Local Ollama tags already installed")
+    parser.add_argument("--models", nargs="+", default=[ask.OLLAMA_MODEL],
+                        help="Installed model tags to run serially on the first configured server")
+    parser.add_argument("--sql", action="store_true", help="Also compare returned SQL rows on synthetic data")
     args = parser.parse_args()
+    if not ask.OLLAMA_ENDPOINTS or not all(args.models):
+        parser.error("Configure Ollama and specify a model.")
+    endpoint = ask.OLLAMA_ENDPOINTS[0]
+    success = True
+    # Fail closed on one server. Falling back to a second host would bypass the residency check.
     for tag in args.models:
-        benchmark(tag, _infer(tag, DEFAULT_COMPLEXITY))
+        with model_session(endpoint, tag), patch.object(ask, "OLLAMA_ENDPOINTS", [endpoint]):
+            infer = ask._infer(tag, ask.DEFAULT_COMPLEXITY)
+            for cases in (CASES, EXTRA_CASES):
+                success &= benchmark(tag, infer, cases) == len(cases)
+            if args.sql:
+                from ask_sql_benchmark import benchmark_sql
+                success &= benchmark_sql(tag)
+    return 0 if success else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

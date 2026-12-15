@@ -296,7 +296,26 @@ For top-N questions, order by the calculated measure DESC and include a numeric 
 
     return "\n\nTASK-SPECIFIC HINTS:\n" + "\n".join(f"- {h}" for h in hints)
 
-def _build_prompt(schema_guide: str, question: str) -> List[dict]:
+
+_SQL_INSTRUCTION = (
+    "Output a single SQLite SELECT or WITH statement. For annual results select the EIN and tax year "
+    "from canonical_by_ein_year and the requested fields. Keep missing amounts NULL. Put the numeric "
+    "LIMIT inside the same statement after any WHERE or ORDER BY. Do not output semicolons. "
+    "End with LIMIT and the row count only."
+)
+_OFFICER_FILTER = "UPPER(TRIM(CAST(o.is_officer AS TEXT))) IN ('X','1','TRUE','T','YES','Y')"
+
+
+def _officer_pay(question):
+    # Part VII also contains directors and employees. Avoid imposing a single
+    # role on comparisons, excluded roles, and searches for a specific title.
+    return (re.search(r"\bofficers?\b", question, re.I)
+            and re.search(r"\b(?:paid|pay|compensat\w*|salar\w*|earn\w*)\b", question, re.I)
+            and not re.search(r"\b(?:directors?|trustees?|employees?|executives?|contractors?|former|"
+                              r"chief|non[- ]?officers?|except|excluding|without|not)\b", question, re.I))
+
+
+def _build_prompt(schema_guide: str, question: str, repair="") -> List[dict]:
     hints = _question_hints(question)
 
     system_msg = f"""
@@ -316,11 +335,18 @@ SCHEMA GUIDE:
 {schema_guide}
 """.strip()
 
+    instruction = _SQL_INSTRUCTION
+    if _officer_pay(question):
+        instruction += f" For an officer, filter on {_OFFICER_FILTER}."
+        if (re.search(r"\b(?:filer[- ]only|(?:from|by) (?:the )?(?:organization|filer|nonprofit))\b", question, re.I)
+                and not re.search(r"\b(?:related|combined|affiliate\w*)\b", question, re.I)):
+            instruction += " Use compensation from the organization for a filer-only ranking."
+
     user_msg = f"""
 Question:
-{question}{hints}
+{question}{hints}{repair}
 
-Return only the complete SQLite SQL query. Make sure it ends with a numeric LIMIT.
+{instruction}
 """.strip()
 
     return [
@@ -329,18 +355,18 @@ Return only the complete SQLite SQL query. Make sure it ends with a numeric LIMI
     ]
 
 
-def _call_ollama(question, model, complexity="standard"):
+def _call_ollama(question, model, complexity="standard", repair=""):
     from queries._ask_plan import _EIN
     question = _EIN.sub(r"\1\2", question)
     return "ok", _clean_sql(_ask_model.chat(
         OLLAMA_ENDPOINTS, model, _ollama_options_for_complexity(complexity),
-        _build_prompt(_load_schema_guide(), question)))
+        _build_prompt(_load_schema_guide(), question, repair)))
 
 
 def _repair_sql_with_ollama(question, bad_sql, error_message, model, complexity="standard"):
-    return _call_ollama(
-        f"{question}\nCorrect this failed query. Return only SQL.\n{bad_sql}\nSQLite reported {error_message}",
-        model, complexity)
+    # The failed draft is context, not part of the question used to choose hints.
+    repair = f"\nCorrect this failed query. Return only SQL.\n{bad_sql}\nValidation error: {error_message}"
+    return _call_ollama(question, model, complexity, repair)
 
 
 def _clean_sql(text: str) -> str:
@@ -589,6 +615,26 @@ def _run_sql_preview(sql, limit=None, *, explain=False):
         return headers, rows
 
 
+def _has_officer_filter(sql):
+    # Recognize the suggested flag check and simple positive X comparisons.
+    # Checking just the column name also accepts projections and inverted filters.
+    affirmative = {"'X'", "'1'", "'TRUE'", "'T'", "'YES'", "'Y'"}
+    clean = re.sub(r"'(?:''|[^'])*'", lambda m: m[0] if m[0] in affirmative else "''", sql)
+    # An alternative branch can admit non-officers. Request a simpler
+    # predicate rather than guessing which conditions an OR applies to.
+    if re.search(r"\bor\b", clean, re.I):
+        return False
+    match = re.search(
+        r"\b(?:where|on|and|having)\s+(?:\(\s*)*(?:(?:upper|trim|cast)\s*\(\s*)*"
+        r"(?:\w+\.)?is_officer\b(?:\s+as\s+text)?[\s)]*(?:==?\s*('X')|in\s*\(([^()]*)\))"
+        r"(?=[\s)]*(?:$|(?:and|where|join|inner|left|group|order|limit)\b))",
+        clean, re.I)
+    if not match:
+        return False
+    values = {v.strip() for v in (match[1] or match[2]).split(",")}
+    return "'X'" in values and values <= affirmative
+
+
 def _check_generated(question, sql):
     from queries._ask_plan import _EIN
     for a, b in _EIN.findall(question):
@@ -598,8 +644,14 @@ def _check_generated(question, sql):
                  r"membership_dues|investment_income|program_service_revenue|government_grants|"
                  r"lobbying_expense|total_revenue|total_expenses)\s*,\s*0\b", sql, re.I):
         raise ValueError("Preserve missing reported amounts and counts as NULL.")
-    if (re.search(r"\b(?:19|20)\d{2}\b", question) and "core_hot" in sql.lower()
-            and "canonical_by_ein_year" not in sql.lower()
+    officer_pay = _officer_pay(question)
+    if officer_pay:
+        clean = _strip_sql_comments(sql)
+        tables = {table for table, _ in _extract_table_refs(clean)}
+        if "officers" not in tables or not _has_officer_filter(clean):
+            raise ValueError(f"Filter the officers table by the officer flag using {_OFFICER_FILTER}. Use IN instead of OR.")
+    if (re.search(r"\b(?:19|20)\d{2}\b", question) and ("core_hot" in sql.lower() or officer_pay)
+            and "canonical_by_ein_year" not in _strip_string_literals(_strip_sql_comments(sql)).lower()
             and not re.search(r"\b(original|amended|versions)\b", question, re.I)):
         raise ValueError("Use one canonical filing per EIN and year.")
 
@@ -609,8 +661,13 @@ def _sql_result(form, model, complexity, question):
     manual = form.get("sql_mode") == "manual"
     sql = form.get("manual_sql", "").strip()
     if not manual:
-        if re.search(r"\b(?:audit\w*|olms|unions?|pending|on hold|review status|lobbying activity|"
-                     r"lobbying activities|risk indicators?|screening|revocation|network)\b", question, re.I):
+        from queries._ask_plan import _EIN, _PAYEE_REVIEW, _QUOTED, reject_forecast
+        # Ignore names such as "Future Farmers" when checking the scope.
+        text = " ".join(_QUOTED.sub(" ", _EIN.sub(" ", question)).lower().split())
+        reject_forecast(text)
+        if (_PAYEE_REVIEW.search(text) or
+                re.search(r"\b(?:audit\w*|olms|unions?|pending|on hold|review status|lobbying activity|"
+                          r"lobbying activities|risk indicators?|screening|revocation|network)\b", question, re.I)):
             raise ValueError("This question needs a specialized source. Choose Research and turn off SQL-only validation.")
         status, sql = _call_ollama(question, model, complexity)
         if status != "ok":
