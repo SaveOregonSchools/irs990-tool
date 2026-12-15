@@ -1,10 +1,22 @@
 import os
 import sqlite3
+from contextvars import ContextVar
 import re
 from pathlib import Path
 from typing import Optional
 
 APP_ROOT = Path(__file__).resolve().parent
+
+# A caller can opt in for the lifetime of one request. Other reports, imports
+# and concurrent requests keep their existing SQLite behavior.
+read_interrupt = ContextVar("read_interrupt", default=None)
+
+
+def interruptible_read(conn):
+    interrupt = read_interrupt.get()
+    if interrupt is not None:
+        conn.set_progress_handler(interrupt, 20000)
+    return conn
 
 try:
     from dotenv import load_dotenv
@@ -76,7 +88,7 @@ def connect_ro(*, with_filer_names=False, disk_temp=False, with_schedule_r=False
 
     # Open read-only; immutable avoids file locks and is faster if the file isn't changing.
     uri = _readonly_uri(DB_PATH)
-    conn = sqlite3.connect(uri, uri=True, check_same_thread=False)
+    conn = interruptible_read(sqlite3.connect(uri, uri=True, check_same_thread=False))
 
     try:
         conn.execute("PRAGMA mmap_size = 2147483648;")   # 2GB
@@ -114,6 +126,7 @@ def _readonly_uri(path: Path) -> str:
 
 
 def _configure_read_connection(conn: sqlite3.Connection) -> sqlite3.Connection:
+    interruptible_read(conn)
     try:
         conn.execute("PRAGMA mmap_size = 2147483648;")
         conn.execute("PRAGMA cache_size = -250000;")

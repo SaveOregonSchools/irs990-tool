@@ -1,5 +1,6 @@
 from flask import Flask, jsonify, request, render_template, Response, redirect, url_for
 import importlib
+import hashlib
 import pkgutil
 import io
 import csv
@@ -18,6 +19,9 @@ from datetime import datetime
 
 # --- Flask ---
 app = Flask(__name__)
+app.secret_key = os.urandom(32)
+app.config.update(SESSION_COOKIE_NAME="irs990_ask_" + hashlib.sha256(str(Path(__file__).parent).encode()).hexdigest()[:10],
+                  SESSION_COOKIE_SAMESITE="Lax")
 DATA_IMPORT_MANAGER = ImportManager()
 
 
@@ -137,7 +141,7 @@ HOME_MENU = [
                 "query",
                 "ask_database",
                 "Ask Database",
-                "Ask a plain-English question involving nonprofit tax data.",
+                "Explore filings, grants, federal audits, union records and risk indicators in plain English.",
             ),
             (
                 "query",
@@ -733,6 +737,11 @@ def export():
         return "Unknown query key.", 400
 
     module = REGISTRY[qkey]
+    if hasattr(module, "prepare_export"):
+        try:
+            module.prepare_export(form)
+        except ValueError as exc:
+            return Response(str(exc), status=409, mimetype="text/plain")
 
     @stream_with_context
     def generate():
@@ -767,6 +776,12 @@ def export():
         mimetype="text/csv",
         headers={"Content-Disposition": f"attachment; filename={filename}"},
     )
+
+
+@app.post("/ask/status")
+def ask_status():
+    ensure_registry()
+    return jsonify(REGISTRY["ask_database"].job_status(request.form))
 
 
 @app.route("/export_pdf", methods=["GET", "POST"])

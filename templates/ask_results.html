@@ -1,0 +1,57 @@
+<section class="surface ask-answer" id="answer" aria-labelledby="answer-title">
+  {% if result.error %}
+    <h2 id="answer-title">Question needs attention</h2>
+    <p role="alert">{{ result.error }}</p>
+  {% else %}
+    <div class="ask-eyebrow">{{ answer.source }} · {{ '%.2f'|format(result.elapsed) }} s</div>
+    {% if result.history %}
+      <div class="ask-original">{{ result.history[-1] }}</div>
+      {% if result.history|length > 1 %}
+      <details><summary>Earlier questions</summary><ol>{% for q in result.history[:-1] %}<li>{{ q }}</li>{% endfor %}</ol></details>
+      {% endif %}
+      <div class="ask-scope">{{ scope(result.plan) }}</div>
+    {% endif %}
+    <h2 id="answer-title">{{ answer.summary }}</h2>
+    {% for note in answer.notes %}<p class="ask-note">{{ note }}</p>{% endfor %}
+    {% if result.sql %}
+      <details {% if result.draft %}open{% endif %}><summary>Validated SQL</summary>
+        <pre>{{ result.sql }}</pre>
+        <button type="button" class="secondary" data-use-sql>Use in SQL editor</button>
+      </details>
+    {% endif %}
+    {% if result.token %}
+      <div class="ask-flex ask-actions">
+        <strong>{{ preview|length }} of {{ answer.rows|length }} rows shown</strong>
+        {% if secondary %}<label><input type="checkbox" id="ask-all"> All {{ answer.headers|length }} columns &amp; source IDs</label>{% endif %}
+        {% if answer.truncated %}<span class="ask-warning">Limited results · more records may exist</span>{% endif %}
+        <form action="{{ root }}/export" method="post">
+          <input type="hidden" name="qkey" value="ask_database">
+          <input type="hidden" name="run_id" value="{{ result.token }}">
+          <button class="secondary">Export CSV · {{ answer.rows|length }} {{ 'row' if answer.rows|length == 1 else 'rows' }}</button>
+        </form>
+        {% if link %}<a href="{{ link }}">Open {{ link_title }} →</a>{% endif %}
+      </div>
+      {% if preview %}
+        <div class="result-grid" tabindex="0" role="region" aria-label="Evidence rows">
+          <table>
+            <thead><tr>{% for field in answer.headers %}<th scope="col" class="{{ 'ask-extra' if field in secondary else '' }}" title="{{ field }}" data-field="{{ field }}">{{ field if result.sql else label(field) }}</th>{% endfor %}</tr></thead>
+            <tbody>
+              {% for row in preview %}
+              <tr>{% for value in row %}{% set name = answer.headers[loop.index0] %}
+                <td class="{{ style(name, value, result.sql) }}{{ ' ask-extra' if name in secondary else '' }}" data-label="{{ name if result.sql else label(name) }}" title="{{ value if value is not none else 'Blank' }}">{{ display(name, value, result.sql) }}</td>
+              {% endfor %}</tr>
+              {% endfor %}
+            </tbody>
+          </table>
+        </div>
+      {% else %}
+        <p class="ask-empty">No matching records in this selection. CSV includes the column headings only.</p>
+      {% endif %}
+      <p class="ask-caption">CSV preserves original values and all returned columns. Saved for up to 30 minutes in this browser session.</p>
+      {% if suggestions %}
+        <div class="ask-flex ask-examples"><span>Follow up</span>
+        {% for title,question in suggestions.items() %}<button type="button" class="secondary" data-question="{{ question }}">{{ title }}</button>{% endfor %}</div>
+      {% endif %}
+    {% endif %}
+  {% endif %}
+</section>

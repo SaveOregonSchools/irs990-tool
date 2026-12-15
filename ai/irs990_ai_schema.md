@@ -13,7 +13,9 @@ Generate one SQLite query for the IRS 990 research database.
 - Always include a numeric `LIMIT`, normally `LIMIT 500`.
 - Do not use: `INSERT`, `UPDATE`, `DELETE`, `DROP`, `ALTER`, `CREATE`, `ATTACH`, `DETACH`, `PRAGMA`, `VACUUM`, `REPLACE`, `TRUNCATE`, `REINDEX`, transactions, or multiple statements.
 - Prefer clear aliases and readable output columns.
-- Use `COALESCE(x,0)` when adding nullable money fields.
+- Keep a missing count or reported amount NULL. Do not substitute zero for missing data. Only coalesce cash and noncash components when adding the two parts of one grant payment.
+- Filter EINs with exact nine-digit text, including leading zeros and no hyphens. Never use a recipient name substring as proof of a match.
+- Select one canonical return per EIN and year for annual metrics unless the question explicitly compares filing versions. Never infer a lobbying answer from expense or treat a missing value as No.
 - Use `NULLIF(x,0)` when dividing by a value that could be zero.
 - For a filer, prefer the EIN. For a full name use an indexed first-line prefix and check the complete name in `filer_names`. Keep the prefix short enough to fit on line one.
 - Use `filer_names.org_name` for filer labels and `filer_names.dba_name` for verified aliases. A legacy `returns.dba_name` can be a continuation of line one. Never concatenate those legacy fields.
@@ -413,7 +415,7 @@ LIMIT 500;
 
 ### Grants received by an organization
 
-Search the recipient/grantee in `grants_compat_v1`.
+Search the assigned EIN in `grants_compat_v1`. Use Research mode to separate pending payments.
 
 ```sql
 SELECT
@@ -428,7 +430,7 @@ SELECT
 FROM grants_compat_v1 g
 JOIN canonical_by_ein_year c ON c.filing_id = g.filing_id
 JOIN filer_names r ON r.filing_id = g.filing_id
-WHERE UPPER(g.recipient_name) LIKE '%OREGON%'
+WHERE g.recipient_ein = '123456789'
 ORDER BY total_amount DESC
 LIMIT 500;
 ```

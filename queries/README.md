@@ -55,7 +55,7 @@ Use `export_headers()` when the CSV export should omit helper columns that are u
 
 | File | Purpose |
 |---|---|
-| `ask_database.py` | Ask a plain-English database question, generate validated SQL, run a preview, or validate/run existing SQL. |
+| `ask_database.py` | [Research local records](../docs/ask-database.md), continue a question, export a specific answer, or validate and run advanced SQL. |
 | `filings_by_ein.py` | List canonical filings for one or more EINs. |
 | `fraud_risk_dashboard.py` | Single-EIN dashboard of explainable financial, governance, lobbying, grant, contractor, and related-organization indicators. |
 | `nonprofit_deep_dive.py` | Single-EIN profile with financial charts, yearly filing summaries, top grantors, compensation, PDF output, and ZIP downloads of inventoried source XML. |

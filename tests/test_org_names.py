@@ -65,7 +65,6 @@ def release(tmp_path, monkeypatch):
     monkeypatch.setattr(common, "GRANT_REVIEW_DB_PATH", None)
     monkeypatch.setattr(common, "GRANT_WORK_DB_PATH", tmp_path / "absent.sqlite")
     monkeypatch.setattr(_org_names.sources, "SOURCE_INVENTORY_DB_PATH", tmp_path / "missing.db")
-    monkeypatch.setattr(ask_database, "_GENERATED", ask_database.OrderedDict())
     with closing(common.connect_ro()) as db:
         yield db
 
