@@ -50,7 +50,7 @@ The app keeps the exact rows in process memory under a random, session-scoped ru
 
 There is a 90-second cooperative budget across interpretation and retrieval. Cancellation stops waiting and discards the result. A model request already in progress can finish on the configured server. Optional sidecar operations may finish their current operation before observing cancellation.
 
-For officer compensation, the Part VII table also contains directors and other employees. For a single-role officer pay question, generated SQL must include a recognized positive officer flag filter. A missing filter can trigger one repair. Research uses the built-in role filter. In Advanced SQL, inspect the resulting role, year, and whether the ranking uses compensation from the filer or related organizations. A valid query can still answer the wrong question.
+For officer compensation, the Part VII table also contains directors and other employees. For a single-role officer pay question, generated SQL must include a recognized positive officer flag filter. A missing filter or an OR condition can trigger one repair. Use IN for alternatives in generated officer queries. Research uses the built-in role filter. In Advanced SQL, inspect the resulting role, year, and whether the ranking uses compensation from the filer or related organizations. A valid query can still answer the wrong question.
 
 ## Testing a model
 

@@ -98,6 +98,9 @@ def test_officer_only_ranking_repaired_before_export(generate):
     BASE + ORDER,
     BASE + " AND (o.is_officer = 'X' OR o.is_director = 'X')" + ORDER,
     BASE + " AND (o.is_director = 'X' OR o.is_officer = 'X')" + ORDER,
+    BASE + " AND (o.is_officer = 'X' OR o.is_officer IS NULL)" + ORDER,
+    BASE + " AND (o.is_officer = 'X' OR o.comp_from_org > 0)" + ORDER,
+    BASE + " AND (o.is_officer = 'X') IS NOT TRUE" + ORDER,
     BASE + " AND o.is_officer IS NULL" + ORDER,
     BASE + " AND o.is_officer = 0" + ORDER,
     BASE + " AND o.is_officer = 1" + ORDER,
@@ -126,6 +129,7 @@ def test_role_hint_respects_related_compensation_and_other_roles():
 def test_officer_role_and_annual_scope_are_distinct():
     role = " AND o.is_officer = 'X'"
     ask._check_generated(OFFICER, BASE + role + ORDER)
+    ask._check_generated(OFFICER, BASE + role + " AND o.person_name <> 'OR'" + ORDER)
     with pytest.raises(ValueError, match="canonical filing"):
         ask._check_generated(OFFICER, BASE.replace("canonical_by_ein_year", "returns") + role + ORDER)
     ask._check_generated("Compare original and amended officer pay for 2024",

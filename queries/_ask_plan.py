@@ -230,6 +230,14 @@ def _grant_topic(text, previous_topic):
     # Determine direction separately from the filter on the original question.
     role = re.sub(r"\b(?:payee|recipient) (?:review|matches?|matching|confirmation)\b", "review", text)
     role = re.sub(r"\b(?:payments?|disbursements?)\b", "grants", role)
+    # Preserve the subject's position. "Who did X award grants to?" and
+    # "Who awarded grants to X?" have opposite directions. Handle inverted
+    # passives such as "Which grants was X awarded?" before active verbs.
+    subject = r"(?:@|\bthey|\bit)"
+    role = re.sub(rf"\b(?:was|were) (?:eins?[:#]? )?{subject} (?:awarded|paid|given|sent)\b", "incoming", role)
+    role = re.sub(rf"{subject} (?:(?:has|have|had) )?(?:awards?|awarded|pays?|paid|gives?|gave|given|"
+                  r"makes?|made|sends?|sent|provide[sd]?|disburse[sd]?|distribute[sd]?)\b(?: grants?\b)?",
+                  "outgoing", role)
     # "Who received grants from X?" asks for X's outgoing grants. In
     # "grants X gave to others", others are the counterparties, not X.
     role = re.sub(r"\b(?:who|which (?:organizations|nonprofits|grantees|recipients)) "
@@ -255,7 +263,7 @@ def _grant_topic(text, previous_topic):
     raise ValueError("Do you mean grants paid, grants received, or reported government grants?")
 
 
-def _identify(text, previous_topic, ranking):
+def _identify(text, previous_topic, ranking, grant_text):
     """Recognize a supported task, or leave the decision to clarification."""
     def mentions(pattern):
         return re.search(r"\b(?:" + pattern + r")\b", text) is not None
@@ -332,7 +340,7 @@ def _identify(text, previous_topic, ranking):
     if transfer and not (payment or grant_context or review):
         raise ValueError("For grant records, specify grants paid or grants received.")
     if payment or transfer or (grant_context and (mentions(r"paid|received") or review)):
-        return _grant_topic(text, previous_topic)
+        return _grant_topic(grant_text, previous_topic)
     if mentions(r"filings?|returns?"):
         return "versions"
     return ""
@@ -459,7 +467,7 @@ def _subject(raw):
     return "", raw
 
 
-def _check_grant_scope(raw, clean, text):
+def _check_grant_scope(raw, clean, text, marked):
     # A list of EINs selects several donors OR several recipients. Do not
     # combine both sides of a transfer once their identifiers are stripped.
     subjects = list(_EIN.finditer(raw))
@@ -472,12 +480,13 @@ def _check_grant_scope(raw, clean, text):
     # Keep the position of a named subject. Stripping the EIN can otherwise
     # turn "grants X paid to charities" into "grants paid to [X]". A
     # qualification on the other end is not a supported payment filter.
-    marked = _EIN.sub("@", _QUOTED.sub("@", raw)).lower()
     if "@" in marked:
         party = r"(?:eins?[:#]?\s*)?@"
-        if re.search(rf"\b(?:grants?|payments?|disbursements?|paid|gave|given|awarded|made|sent|"
-                     rf"provided|distributed|disbursed|received|collected) (?:to|from) "
-                     rf"(?!{party}|others\b|other (?:organizations|nonprofits|filers)\b)[a-z]", marked):
+        # In "who did X pay grants to in 2023?" the date is not a counterparty.
+        if re.search(rf"\b(?:grants?|payments?|disbursements?|pays?|paid|gives?|gave|given|awards?|"
+                     rf"awarded|made|sent|provided|distributed|disbursed|received|collected) (?:to|from) "
+                     rf"(?!{party}|in (?:19|20)\d\d\b|others\b|other (?:organizations|nonprofits|filers)\b)[a-z]",
+                     marked):
             raise ValueError("Choose one end of a payment to look up, then check its counterparty.")
     # Keep the original capitalization for postal codes. Words like OR and
     # IN can also be ordinary conjunctions or prepositions.
@@ -552,7 +561,10 @@ def plan_question(question: str, previous: dict | None = None, infer: Callable |
             (prior == "ranking" and (funding or _PERCENT.search(text) or _MONEY.search(text))))
     if prior == "ranking" and pointing and start and not (_MONEY.search(text) or _PERCENT.search(text)):
         rank = False
-    topic = _identify(text, prior, rank)
+    marked = _EIN.sub("@", _QUOTED.sub("@", raw)).lower()
+    if named and "@" not in marked:
+        marked = marked.replace(named.lower(), "@", 1)
+    topic = _identify(text, prior, rank, marked)
     if named and re.search(r"\b(?:person|people|named|where (?:does|did)|find person)\b", text):
         topic = "people"
     # Common single-filer fields stay on the canonical path even if a model
@@ -580,7 +592,7 @@ def plan_question(question: str, previous: dict | None = None, infer: Callable |
     if topic == "ranking" and not (population or prior == "ranking"):
         raise ValueError("Please specify the population and year to rank.")
     if topic in ("paid", "received"):
-        _check_grant_scope(raw, clean, text)
+        _check_grant_scope(raw, clean, text, marked)
 
     eins = explicit
     if named and topic != "people":

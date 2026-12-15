@@ -322,6 +322,13 @@ def test_ambiguous_short_names_require_explicit_ein(monkeypatch):
     ("Which grants did 27-2581852 give to others?", "paid"),
     ("Show the grants 27-2581852 gave to other organizations", "paid"),
     ("Show grants paid to others by 27-2581852", "paid"),
+    ("Who were the grants 27-2581852 paid to?", "paid"),
+    ("Who has 27-2581852 paid grants to?", "paid"),
+    ("Who did EIN 27-2581852 award grants to?", "paid"),
+    ("Who has 27-2581852 distributed grants to?", "paid"),
+    ("Which organizations did 27-2581852 make grants to?", "paid"),
+    ("Which grants was 27-2581852 awarded?", "received"),
+    ("Who awarded grants to 27-2581852?", "received"),
     ("Who received grants from 27-2581852?", "paid"),
     ("Which nonprofits received grants from 27-2581852?", "paid"),
     ("Which nonprofits gave grants to 27-2581852?", "received"),
@@ -333,7 +340,19 @@ def test_grant_questions_identify_the_role_of_the_named_organization(question, t
 
 
 @pytest.mark.parametrize("question", [
+    "Show grants 26-1931594 awarded in 2023 awaiting confirmation",
+    "Which grants did 26-1931594 award in 2023 pending review?",
+    "Who did 26-1931594 pay grants to in 2023 that are still on hold?",
+])
+def test_active_filer_is_the_donor_even_when_a_match_is_pending(question):
+    plan = plan_question(question, infer=_unexpected)
+    assert (plan["topic"], plan["eins"], plan["pending_only"]) == ("paid", ["261931594"], True)
+    assert plan["start"] == plan["end"] == 2023
+
+
+@pytest.mark.parametrize("question", [
     "List grants 26-1931594 paid to charities in 2023",
+    "Which grants did 26-1931594 award to charities in 2023?",
     "Show pending payments to nonprofits by 26-1931594 in 2023",
     "List all grants received from foundations by 26-1931594",
     "List grants paid to local groups by 26-1931594",

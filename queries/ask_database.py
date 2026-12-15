@@ -620,13 +620,14 @@ def _has_officer_filter(sql):
     # Checking just the column name also accepts projections and inverted filters.
     affirmative = {"'X'", "'1'", "'TRUE'", "'T'", "'YES'", "'Y'"}
     clean = re.sub(r"'(?:''|[^'])*'", lambda m: m[0] if m[0] in affirmative else "''", sql)
-    # A check for officers OR directors still ranks non-officers.
-    if re.search(r"\bor\b", clean, re.I) and re.search(
-            r"\b(?:is_director|is_key_employee|is_former|title_txt)\b", clean, re.I):
+    # An alternative branch can admit non-officers. Request a simpler
+    # predicate rather than guessing which conditions an OR applies to.
+    if re.search(r"\bor\b", clean, re.I):
         return False
     match = re.search(
         r"\b(?:where|on|and|having)\s+(?:\(\s*)*(?:(?:upper|trim|cast)\s*\(\s*)*"
-        r"(?:\w+\.)?is_officer\b(?:\s+as\s+text)?[\s)]*(?:==?\s*('X')|in\s*\(([^()]*)\))",
+        r"(?:\w+\.)?is_officer\b(?:\s+as\s+text)?[\s)]*(?:==?\s*('X')|in\s*\(([^()]*)\))"
+        r"(?=[\s)]*(?:$|(?:and|where|join|inner|left|group|order|limit)\b))",
         clean, re.I)
     if not match:
         return False
@@ -648,7 +649,7 @@ def _check_generated(question, sql):
         clean = _strip_sql_comments(sql)
         tables = {table for table, _ in _extract_table_refs(clean)}
         if "officers" not in tables or not _has_officer_filter(clean):
-            raise ValueError(f"Filter the officers table by the officer flag using {_OFFICER_FILTER}.")
+            raise ValueError(f"Filter the officers table by the officer flag using {_OFFICER_FILTER}. Use IN instead of OR.")
     if (re.search(r"\b(?:19|20)\d{2}\b", question) and ("core_hot" in sql.lower() or officer_pay)
             and "canonical_by_ein_year" not in _strip_string_literals(_strip_sql_comments(sql)).lower()
             and not re.search(r"\b(original|amended|versions)\b", question, re.I)):
