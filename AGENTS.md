@@ -20,6 +20,20 @@ The production database is large and should not be committed to GitHub.
 - Prefer small, reviewable changes.
 - Use branches and pull requests for all changes.
 
+## Codex worktree cleanup
+
+1. Confirm the worktree approved for removal by its absolute path in `git worktree list --porcelain`. Check for uncommitted work before proceeding.
+2. Use Codex's `list_attachments` to find that path in this chat. If attached, call `remove_attachment` with `attachment_type="worktree"` and the exact absolute `path`, even if the directory is already gone. Preserve pull request links and unrelated worktrees.
+3. Recheck `list_attachments` before running `git worktree remove`. If you cannot verify detachment, keep the checkout and report the problem.
+4. After cleanup, verify the path is absent from both `list_attachments` and `git worktree list --porcelain`.
+
+## Test servers
+
+- Leave starting and stopping the desktop app to the user. Leave pre-existing servers running unless the user explicitly requests otherwise.
+- Prefer Flask's test client. If a live server is needed, use an unused loopback port, disable auto-reload when possible, and track the port and process IDs of the launcher, server, and any reloader children.
+- Set up a `finally` block or equivalent before launch. Stop every test server you start, including its launcher and children, on success, failure, or interruption. Only stop processes you verified belong to your test.
+- Before finishing, verify those processes exited and released their listeners. Report any cleanup failure with the remaining process IDs and ports.
+
 ## Local database assumptions
 
 The app reads the SQLite database path from `IRS_DB_PATH`.
