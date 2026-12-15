@@ -48,7 +48,7 @@
   if (location.hash.startsWith('#lead-')) reveal(location.hash.slice(6));
   let beforePrint;
   window.addEventListener('beforeprint', () => {
-    beforePrint = Array.from(root.querySelectorAll('[data-lead]'), item => [item, item.open]);
+    beforePrint = Array.from(root.querySelectorAll('[data-lead], .rq-original'), item => [item, item.open]);
     for (const group of groups) group.hidden = false;
     for (const [item] of beforePrint) { item.hidden = false; item.open = true; }
   });

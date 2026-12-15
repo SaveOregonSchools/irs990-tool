@@ -6,17 +6,19 @@ from html import escape
 import json
 import re
 
-from queries import _risk_filing_rules
+from queries import _risk_evidence, _risk_filing_rules
 
 
-VERSION = "2.0"
+VERSION = "2.1"
 TRACKS = ("Investigate", "Research", "Data quality", "Resolved")
 ROUTES = {"Data Quality": "Data quality", "Disclosure Context": "Research",
           "External Lead": "Research", "External Coverage": "Research"}
 WEIGHTS = {"High": 20, "Medium": 9, "Low": 3}
 HEADERS = ["ein", "org_name", "lead_id", "track", "priority", "confidence", "category",
            "title", "tax_years", "evidence", "why", "alternative", "next_step", "resolution",
-           "points", "filing_ids", "sources", "related_ein", "rule_version", "evidence_version"]
+           "points", "filing_ids", "sources", "related_ein", "rule_version", "evidence_version",
+           "finding", "evidence_by_period", "explanations", "filing_context", "priority_reason",
+           "score_explanation", "records_to_check", "reference_links"]
 
 
 def track(item):
@@ -50,24 +52,38 @@ def _groups(items):
     return groups
 
 
-def score(items):
-    """Allocate the bounded score to distinct events in display order."""
+def _allocations(groups):
+    """Calculate and explain the same allocation, including both limits."""
     points = {}
+    notes = {}
     categories = defaultdict(int)
     total = 0
-    for key, group in _groups(items).items():
+    for key, group in groups.items():
         lane, category = key[:2]
         if lane != "Investigate" or category in ROUTES:
+            notes[key] = f"{lane} is outside the investigation score."
             continue
         weight = max(WEIGHTS.get(i.get("severity"), 0) for i in group)
         periods = {year for i in group for year in _years(i)}
         recurring = max(0, len(periods) - 1) if len(group) > 1 else 0
-        value = weight + min(8, recurring * (2 if weight == WEIGHTS["High"] else 1))
-        value = min(value, 30 - categories[category], 100 - total)
+        bonus = min(8, recurring * (2 if weight == WEIGHTS["High"] else 1))
+        remaining = 30 - categories[category]
+        value = min(weight + bonus, remaining, 100 - total)
+        note = f"{weight} base points"
+        if bonus:
+            note += f" plus {bonus} for recurrence"
+        if value < weight + bonus:
+            limit = "30-point category" if remaining <= 100 - total else "100-point overall"
+            note += f", limited to {value} by the {limit} cap"
+        notes[key] = note + "."
         points[key] = value
         total += value
         categories[category] += value
-    return total, points
+    return total, points, notes
+
+
+def score(items):
+    return _allocations(_groups(items))[:2]
 
 
 def source_url(ein, fid):
@@ -81,13 +97,14 @@ def _digest(value):
     return sha256(json.dumps(value, ensure_ascii=True, sort_keys=True).encode()).hexdigest()[:20]
 
 
-def prepare(items, years):
+def prepare(items, years, filing_index=None):
     """Group recurrence while retaining dated evidence and original filing references."""
-    total, allocations = score(items)
+    groups = _groups(items)
+    total, allocations, notes = _allocations(groups)
     by_year = {str(y.get("tax_year")): y.get("filing_id") for y in years}
     ein = years[0].get("ein") if years else ""
     leads = []
-    for key, group in _groups(items).items():
+    for key, group in groups.items():
         lead = dict(group[0])
         lane = key[0]
         dates = set()
@@ -117,11 +134,16 @@ def prepare(items, years):
         lead.update(
             track=lane, lead_id=_digest([ein, *key]), points=allocations.get(key, 0),
             years=sorted(dates, reverse=True), history=history, filing_ids=ids, sources=links,
-            evidence_version=_digest([VERSION, history, ids, links, lead.get("severity")]),
+            score_explanation=notes[key],
         )
+        _risk_evidence.enrich(lead, group, filing_index or {})
         lead.setdefault("confidence", "Low" if lane == "Research" else "Medium")
         lead.setdefault("alternative", _alternative(lead))
         lead.setdefault("resolution", "Record the source, period and explanation that reconcile the reported figures or justify further review.")
+        lead["evidence_version"] = _digest([
+            VERSION, history, ids, links, lead["severity"], lead["tables"], lead["context"],
+            lead["explanations"], lead["priority_reason"], lead["guidance"], lead["filing_labels"],
+        ])
         leads.append(lead)
     return total, leads
 
@@ -156,6 +178,10 @@ def export(report):
             lead["alternative"], lead["next_step"], lead["resolution"], lead["points"],
             ", ".join(lead["filing_ids"]), " ".join(lead["sources"]),
             lead.get("network_ein") or lead.get("entity_ein") or "", VERSION, lead["evidence_version"],
+            lead["headline"], _risk_evidence.as_text(lead),
+            "\n".join(f"{name} · {text}" for name, text in lead["explanations"]),
+            " ".join(lead["context"]), lead["priority_reason"], lead["score_explanation"],
+            lead["records"], " ".join(url for _, url in lead["guidance"]),
         )
         yield tuple(map(_safe_cell, row))
 
@@ -189,12 +215,53 @@ def _h(value):
     return escape(str(value if value is not None else ""), quote=True)
 
 
-def _lead(lead, opened, print_mode, source_labels):
+def _table(table, ein, sources):
+    headers = "".join(f'<th scope="col">{_h(c)}</th>' for c in table["columns"])
+    rows = []
+    for row in table["rows"]:
+        label = _h(row["label"])
+        link = source_url(ein, row.get("filing_id") or "")
+        if link and link in sources:
+            label = f'<a href="{_h(link)}" target="_blank" rel="noopener noreferrer">{label}</a>'
+        if row.get("signature"):
+            label += f'<small>Signed {_h(row["signature"])}</small>'
+        cells = []
+        for i, (col, value) in enumerate(zip(table["columns"], row["cells"])):
+            marks = row.get("marks", {})
+            mark = marks.get(i) or marks.get(str(i))
+            body = _h(value)
+            if mark in ("issue", "check"):
+                body = f'<strong class="rq-mark-{mark}">{body}</strong>'
+            cells.append(f'<td data-caption="{_h(col)}"><span>{body}</span></td>')
+        rows.append(f'<tr><th scope="row">{label}</th>{"".join(cells)}</tr>')
+    return f"""<table class="rq-evidence"><caption>{_h(table["title"])}</caption>
+        <thead><tr><th scope="col">{_h(table.get("first_column", "Return"))}</th>{headers}</tr></thead>
+        <tbody>{''.join(rows)}</tbody></table>"""
+
+
+def _lead(lead, opened, print_mode, source_labels, ein):
     tag = lead["severity"] if lead["track"] == "Investigate" else lead["track"]
     style = lead["severity"].lower() if lead["track"] == "Investigate" else "context"
     periods = ", ".join(map(str, lead["years"])) or "Coverage"
-    values = "".join(f'<li><b>{_h(yr)} · </b>{_h(value)}</li>' if yr else f'<li>{_h(value)}</li>'
-                     for yr, value in lead["history"])
+    tables = "".join(_table(t, ein, lead["sources"]) for t in lead["tables"])
+    detail = ""
+    if lead["show_detail"]:
+        values = "".join(f'<li><b>{_h(yr)} · </b>{_h(value)}</li>' if yr else f'<li>{_h(value)}</li>'
+                         for yr, value in lead["history"])
+        detail = (f'<details class="rq-original" {"open" if print_mode else ""}>'
+                  f'<summary>Supporting detail</summary><ul>{values}</ul></details>')
+    context = "".join(f'<p class="rq-context">{_h(note)}</p>' for note in lead["context"])
+    explanations = "".join(f'<div><b>{_h(name)}</b><p>{_h(text)}</p></div>'
+                           for name, text in lead["explanations"])
+    if explanations:
+        explanations = f'<div class="rq-explain">{explanations}</div>'
+    references = " ".join(
+        f'<a href="{_h(url)}" target="_blank" rel="noopener noreferrer">{_h(name)}</a>'
+        for name, url in lead["guidance"])
+    if references:
+        references = f'<div class="rq-ref"><b>Reference</b>{references}</div>'
+    records = f'<b>Records to check</b><p>{_h(lead["records"])}</p>' if lead["records"] else ""
+    why = "" if lead["priority_reason"] == lead["why"] else f'<b>Why review it</b><p>{_h(lead["why"])}</p>'
     refs = " ".join(
         f'<a href="{_h(url)}" target="_blank" rel="noopener noreferrer">{_h(source_labels.get(url) or (url.split("/")[-2] if "propublica.org/" in url else "Source record"))}</a>'
         for url in lead["sources"]
@@ -212,20 +279,25 @@ def _lead(lead, opened, print_mode, source_labels):
       <details class="rq-item rq-{style}" id="lead-{lead['lead_id']}" data-lead="{lead['lead_id']}"
                data-years="{' '.join(map(str, lead['years']))}" {'open' if opened else ''}>
         <summary><span class="rq-priority">{_h(tag)}</span>
-          <span class="rq-title">{_h(lead["title"])}<small>{severity}{_h(lead['category'])} · {_h(periods)}</small></span>
+          <span class="rq-title">{_h(lead["headline"])}<small>{severity}{_h(lead['category'])} · {_h(periods)}</small></span>
           <span class="rq-points">{'+' + str(lead['points']) if lead['points'] else '—'}</span>
         </summary>
         <div class="rq-detail">
-          <div class="rq-kicker">Evidence · {_h(lead['confidence'])} confidence</div>
-          <ul>{values}</ul>
+          <div class="rq-kicker">{_h(lead['confidence'])} confidence in the observation</div>
+          {context}{tables}{explanations}
+          <div class="rq-rationale"><b>Why this priority</b>
+            {_h(lead['priority_reason'])} {_h(lead['score_explanation'])}</div>
+          {detail}
           <div class="rq-ref">{refs}</div>
+          {references}
           <div class="rq-columns">
-            <div><b>Why review it</b><p>{_h(lead["why"])}</p>
-            <b>What else might explain it</b><p>{_h(lead["alternative"])}</p></div>
+            <div>{why}<b>What else might explain it</b><p>{_h(lead["alternative"])}</p></div>
             <div><b>Next step</b><p>{_h(lead["next_step"])}</p>
+            {records}
             <b>How to resolve it</b><p>{_h(lead["resolution"])}</p></div>
           </div>
-          <small>{'Filing IDs · ' + _h(ids) + ' · ' if ids else ''}Lead {lead["lead_id"]} · Rules {VERSION}</small>
+          <small>Rule · {_h(lead["title"])} · {VERSION} · Lead {lead["lead_id"]}</small>
+          {'<small>Filing IDs · ' + _h(ids) + '</small>' if ids else ''}
         </div>
       </details>"""
 
@@ -249,7 +321,8 @@ def render(report, print_mode=False):
         filters.append(f'<button type="button" class="secondary" data-lane="{lane}" aria-pressed="false">{lane} <span>{len(matches)}</span></button>')
         if lane == "All" or not matches:
             continue
-        rows = "".join(_lead(lead, print_mode or i == 0, print_mode, source_labels) for i, lead in enumerate(matches))
+        rows = "".join(_lead(lead, print_mode or i == 0, print_mode, source_labels, report.get("ein", ""))
+                       for i, lead in enumerate(matches))
         blocks.append(f'<section data-group="{lane}"><h4>{lane} · {len(matches)}</h4>{rows}</section>')
     years = sorted({yr for lead in leads for yr in lead["years"]}, reverse=True)
     options = "".join(f'<option>{yr}</option>' for yr in years)
@@ -269,7 +342,7 @@ def render(report, print_mode=False):
     top = [lead for lead in leads if lead["track"] == "Investigate"][:3]
     def pick(lead):
         party = lead.get("network_ein") or lead.get("report_id")
-        label = lead["title"] + (f" · {party}" if party else "")
+        label = lead["headline"] + (f" · {party}" if party else "")
         return f'<a href="#lead-{lead["lead_id"]}" data-pick="{lead["lead_id"]}">{_h(label)}</a>'
 
     shortlist = "".join(f"<li>{pick(x)}</li>" for x in top)
@@ -278,9 +351,10 @@ def render(report, print_mode=False):
     <section class="risk-panel rq" id="risk-queue">
       <div class="panel-title-row"><h3>Investigator queue</h3>{jump}</div>
       {'<div class="rq-top"><b>Start here</b><ol>' + shortlist + '</ol></div>' if top and not print_mode else ''}
-      {'<p class="rq-prompt"><b>Unscored research</b> · ' + pick(research) + ' for the reported funding years.</p>' if research and not print_mode else ''}
+      {'<p class="rq-prompt"><b>Unscored research</b> · ' + pick(research) + '</p>' if research and not print_mode else ''}
       {controls}
-      <p class="panel-footnote">Confidence describes the evidence for the observation. Priority guides follow-up.
+      <p class="panel-footnote">Priority guides follow-up. Confidence describes the underlying observation.
+      Neither measures the likelihood of wrongdoing. Signed dates come from filing headers when available.
       Points show each lead’s contribution after grouping and caps. A dash means no additional points.</p>
       {''.join(blocks)}
     </section>"""

@@ -20,7 +20,7 @@
 .risk-dashboard .rq summary { display:flex; cursor:pointer; align-items:center; gap:14px; padding:12px; }
 .risk-dashboard .rq summary::-webkit-details-marker { display:none; }
 .risk-dashboard .rq summary::after { content:"+"; color:var(--muted); font-size:19px; }
-.risk-dashboard .rq-item[open] summary::after { content:"−"; }
+.risk-dashboard .rq details[open] > summary::after { content:"−"; }
 .risk-dashboard .rq summary:hover { background:var(--soft); }
 .risk-dashboard .rq-priority { color:var(--priority); min-width:88px; font-weight:700; font-size:13px; }
 .risk-dashboard .rq-title { flex:1; color:var(--ink); font-weight:650; font-size:15px; }
@@ -28,6 +28,33 @@
 .risk-dashboard .rq-points { color:var(--muted); font-size:13px; font-variant-numeric:tabular-nums; }
 .risk-dashboard .rq-detail { border-top:1px solid var(--border); padding:14px 18px; line-height:1.5; font-size:14px; }
 .risk-dashboard .rq-kicker { color:var(--accent); font-weight:650; }
+.risk-dashboard .rq-original summary { justify-content:space-between; padding:5px 0; font-size:13px; font-weight:600; }
+.risk-dashboard .rq-evidence { width:100%; min-width:0; border-collapse:collapse; font-size:14px; margin:0 0 13px; font-variant-numeric:tabular-nums; }
+.risk-dashboard .rq-evidence caption { color:var(--ink); text-align:left; font-size:15px; font-weight:650; padding:10px 0 6px; }
+.risk-dashboard .rq-evidence :is(th,td) { position:static; text-align:left; vertical-align:middle; white-space:normal; padding:8px; border:0; border-bottom:1px solid var(--border); background:white; color:var(--ink); }
+.risk-dashboard .rq-evidence thead th { font-size:13px; background:var(--soft); line-height:1.3; }
+.risk-dashboard .rq-evidence tbody th { font-weight:600; min-width:128px; }
+.risk-dashboard .rq-evidence :is(.rq-mark-issue,.rq-mark-check) { display:inline-block; padding:1px 7px; border-radius:4px; }
+.risk-dashboard .rq-mark-issue { background:#feeae5; color:#922e23; }
+.risk-dashboard .rq-mark-check { background:#fff0d3; color:#80500b; }
+.risk-dashboard .rq-context,.risk-dashboard .rq-rationale { margin:12px 0; padding:10px 14px; background:#eff7f7; border-left:3px solid var(--accent); }
+.risk-dashboard .rq-rationale { background:var(--soft); border-color:var(--priority); }
+.risk-dashboard .rq-rationale b { display:block; }
+.risk-dashboard .rq-explain { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,315px),1fr)); gap:14px; margin:15px 0; }
+.risk-dashboard .rq-explain div { padding-left:12px; border-left:3px solid #c55a46; }
+.risk-dashboard .rq-explain div:nth-child(2) { border-color:#cc8724; }
+.risk-dashboard .rq-explain div:nth-child(n+3) { border-color:var(--accent); }
+.risk-dashboard .rq-explain p { margin:4px 0 0; }
+@media screen and (max-width:960px) {
+  .risk-dashboard .rq-evidence, .risk-dashboard .rq-evidence :is(tbody,tr,tbody th,caption) { display:block; width:100%; box-sizing:border-box; }
+  .risk-dashboard .rq-evidence thead { position:absolute; clip-path:inset(50%); height:1px; width:1px; overflow:hidden; }
+  .risk-dashboard .rq-evidence tr { border:1px solid var(--border); margin-bottom:10px; border-radius:5px; overflow:hidden; }
+  .risk-dashboard .rq-evidence tbody th { background:var(--soft); }
+  .risk-dashboard .rq-evidence small { display:inline; margin-left:8px; }
+  .risk-dashboard .rq-evidence td { display:flex; align-items:baseline; justify-content:space-between; gap:3px 10px; flex-wrap:wrap; }
+  .risk-dashboard .rq-evidence td::before { content:attr(data-caption); color:var(--muted); font-size:13px; }
+  .risk-dashboard .rq-evidence td:last-child { border:0; }
+}
 .risk-dashboard .rq-detail ul { margin:6px 0; padding-left:20px; }
 .risk-dashboard .rq-ref { margin:8px 0 12px; }
 .risk-dashboard .rq-columns { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:20px; }
@@ -59,7 +86,12 @@
   .risk-dashboard .rq-filter button { min-height:44px; }
 }
 @media print {
-  .risk-dashboard .rq-item { break-inside:avoid; }
+  .risk-dashboard .rq-item { break-inside:auto; }
+  .risk-dashboard .rq-evidence :is(th,td),.risk-dashboard .rq-evidence thead th { padding:4px; font-size:9px; min-width:0; }
+  .risk-dashboard .rq-evidence caption { font-size:11px; }
+  .risk-dashboard .rq-evidence tr,.risk-dashboard .rq-explain div,.risk-dashboard .rq-rationale { break-inside:avoid; }
+  .risk-dashboard .rq-item summary,.risk-dashboard .rq-evidence caption { break-after:avoid; }
+  .risk-dashboard .rq-mark-issue,.risk-dashboard .rq-mark-check { text-decoration:underline; }
   .risk-dashboard .rq summary::after, .risk-dashboard .rq-filter, .risk-dashboard .rq-links, .risk-dashboard .rq-count, .risk-dashboard .rq-top { display:none !important; }
   .risk-dashboard .rq summary, .risk-dashboard .rq-detail { padding:6px 9px; }
   .risk-dashboard .rq-detail,.risk-dashboard .rq-title,.risk-dashboard .rq small,.risk-dashboard .rq-priority { font-size:10px; }
