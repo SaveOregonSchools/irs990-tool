@@ -437,6 +437,25 @@ class AppPagesAndStatsTests(unittest.TestCase):
         self.assertIn('formaction="/download_filings"', report_body)
         self.assertIn("zip the XML versions of all displayed tax filings", report_body)
 
+    def test_inline_deep_dive_keeps_report_actions_under_a_url_prefix(self):
+        from queries import nonprofit_deep_dive
+
+        client = app_module.app.test_client()
+        module = app_module.REGISTRY["download_query"]
+        prefix = {"SCRIPT_NAME": "/irs990"}
+        with patch.object(module, "INLINE_RUN_BUTTON", nonprofit_deep_dive.INLINE_RUN_BUTTON, create=True):
+            empty = client.post(
+                "/query/download_query", data={}, environ_overrides=prefix
+            ).get_data(as_text=True)
+            report = client.post(
+                "/query/download_query", data={"ein": "111111111"}, environ_overrides=prefix
+            ).get_data(as_text=True)
+        for action in ("download_filings", "export_pdf"):
+            self.assertNotIn(f'formaction="/irs990/{action}"', empty)
+            self.assertIn(f'formaction="/irs990/{action}"', report)
+        self.assertNotIn("Preview row limit", report)
+        self.assertNotIn("Export CSV", report)
+
     def test_download_filings_streams_flat_zip_and_removes_temp_file(self):
         module = app_module.REGISTRY["download_query"]
         with tempfile.TemporaryDirectory() as td:

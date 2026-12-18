@@ -78,7 +78,10 @@ The unreviewed workflow continues to use a single graph file.
   shared connections and their hub rules come from the verified base graph.
 - Verification reconciles payment counts and amounts, recipient links, scores
   and canonical filing ownership. The overlay is local to the bound files.
-  Recreate it and the payment index after moving to another physical host.
+  Recreate both host-bound files after moving to another physical host.
+  For an exact, sealed release with review receipts, use the
+  [reviewed release migration](migrating-data.md#moving-a-sealed-release-with-reviewed-grants)
+  to preserve grant decisions and reconcile every edge.
 
 ## Safe workflow
 

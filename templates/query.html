@@ -33,7 +33,7 @@
     <div class="fields">
       {{ registry[qkey].render_fields(form or {}) | safe }}
     </div>
-    {% if not (hide_preview_limit and inline_run_button and hide_csv_export) %}
+    {% if not (hide_preview_limit and inline_run_button and hide_csv_export) or (export_controls_visible and (pdf_export or download_filings)) %}
     <div class="toolbar actions">
       {% if not hide_preview_limit %}
         <label class="limit">Preview row limit
