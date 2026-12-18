@@ -191,6 +191,7 @@ def verify_dashboard_counts(conn):
 
 def probe(grant_ids):
     import app
+    from access.probe import isolated_application
     import common
     import fac_bulk
     from queries import _risk_network as graph
@@ -213,7 +214,8 @@ def probe(grant_ids):
         closing(common.connect_ro()) as c,
         closing(graph.connect_readonly(configured["graph"]) if os.getenv(FIELD_ENV["grant_review"])
                 else ro(configured["graph"])) as g,
-        app.app.test_client() as client,
+        isolated_application(app.create_app) as verification,
+        verification.test_client() as client,
     ):
         require(common.attach_grant_work_ro(c), "Cannot attach grant workspace")
         require(graph.available(), "The app rejected the selected graph")

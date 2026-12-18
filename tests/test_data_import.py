@@ -207,7 +207,7 @@ def test_adjudication_instructions_include_dry_run_then_real_import(tmp_path):
     assert "apply-decisions" in commands[3]
 
 
-def test_flask_data_import_page_is_linked_and_renders():
+def test_flask_data_import_page_is_linked_and_renders(signed_in_admin):
     import app as app_module
 
     client = app_module.app.test_client()
@@ -220,7 +220,7 @@ def test_flask_data_import_page_is_linked_and_renders():
     assert b"Directories containing new IRS XML files" in page.data
 
 
-def test_directory_browser_starts_at_configured_xml_root(tmp_path, monkeypatch):
+def test_directory_browser_starts_at_configured_xml_root(tmp_path, monkeypatch, signed_in_admin):
     import app as app_module
 
     (tmp_path / "2025").mkdir()

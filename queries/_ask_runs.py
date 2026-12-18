@@ -10,6 +10,7 @@ from time import monotonic
 import os
 
 from flask import current_app, has_request_context, session
+from access.web import principal
 
 import common
 from queries._ask_types import Answer
@@ -25,6 +26,9 @@ _active = ContextVar("ask_job", default=None)
 
 
 def owner():
+    user = principal()
+    if user:
+        return user.id, user.session_id
     if not has_request_context() or not current_app.secret_key:
         return "direct"
     if "ask" not in session:

@@ -261,6 +261,8 @@ def _ollama_options_for_complexity(complexity: str) -> dict:
       OLLAMA_NUM_PREDICT
       OLLAMA_TIMEOUT
     """
+    if _ask_model.restricted():
+        return _ask_model.user_options()
     c = COMPLEXITY_OPTIONS[_normalize_complexity(complexity)]
     return {
         "num_ctx": int(os.getenv("OLLAMA_NUM_CTX", str(c["num_ctx"]))),
@@ -746,8 +748,11 @@ def _research(form, model, complexity, question):
 def _run(form):
     question = form.get("question", "").strip()
     mode = form.get("sql_mode", "research")
-    model = (form.get("model") or OLLAMA_MODEL).strip()
-    complexity = _normalize_complexity(form.get("query_complexity", DEFAULT_COMPLEXITY))
+    if _ask_model.restricted():
+        model, complexity = _ask_model.USER_MODEL, "standard"
+    else:
+        model = (form.get("model") or OLLAMA_MODEL).strip()
+        complexity = _normalize_complexity(form.get("query_complexity", DEFAULT_COMPLEXITY))
     if mode not in ("manual", "generate", "research"):
         raise ValueError("Choose Research, Generate SQL or Manual SQL.")
     if mode != "manual" and not question:
@@ -778,7 +783,7 @@ def run(form):
     except ValueError as exc:
         result = runs.Result(Answer("", [], [], ""), {}, error=str(exc))
     except Exception:
-        logging.getLogger(__name__).exception("Ask Database could not complete the request")
+        logging.getLogger(__name__).warning("Ask Database could not complete the request")
         result = runs.Result(Answer("", [], [], ""), {}, error="This lookup could not be completed. Check the local data or narrow the question.")
     result.elapsed = monotonic() - started
     # Only server-produced results are passed to the renderer. Keep the posted

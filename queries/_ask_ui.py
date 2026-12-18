@@ -1,5 +1,6 @@
 """Presentation helpers for the research console."""
 from queries._links import query_url
+from access import web
 from secrets import token_urlsafe
 from pathlib import Path
 
@@ -134,6 +135,7 @@ def render_fields(form):
                 if not availability.get(topic) and (topic != "received" or common.GRANT_REVIEW_DB_PATH)}
     return _TEMPLATES.get_template("ask_fields.html").render(
         form=form, plan=plan, examples=examples, topics=TOPICS,
+        can_configure=not has_request_context() or web.is_admin(),
         root=request.script_root if has_request_context() else "",
         availability=availability,
         options=ask.COMPLEXITY_OPTIONS, default_model=ask.OLLAMA_MODEL,
@@ -188,4 +190,4 @@ def render_results(form, headers, rows):
     return _TEMPLATES.get_template("ask_results.html").render(
         link=link, link_title=title, suggestions=followups(result), secondary=_focus(result),
         root=request.script_root if has_request_context() else "",
-        result=result, answer=result.answer, preview=result.answer.rows[:len(rows)])
+        csrf_field=web.csrf_field, result=result, answer=result.answer, preview=result.answer.rows[:len(rows)])

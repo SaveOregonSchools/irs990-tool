@@ -17,7 +17,7 @@ LAST = "SELECT ein FROM returns ORDER BY ein DESC LIMIT 1"
 
 
 @pytest.fixture
-def client(tmp_path, monkeypatch):
+def client(tmp_path, monkeypatch, signed_in_admin):
     path = tmp_path / "fixture.sqlite"
     with closing(sqlite3.connect(path)) as db:
         db.executescript("""

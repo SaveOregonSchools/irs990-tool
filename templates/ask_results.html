@@ -25,6 +25,7 @@
         {% if secondary %}<label><input type="checkbox" id="ask-all"> All {{ answer.headers|length }} columns &amp; source IDs</label>{% endif %}
         {% if answer.truncated %}<span class="ask-warning">Limited results · more records may exist</span>{% endif %}
         <form action="{{ root }}/export" method="post">
+          {{ csrf_field() }}
           <input type="hidden" name="qkey" value="ask_database">
           <input type="hidden" name="run_id" value="{{ result.token }}">
           <button class="secondary">Export CSV · {{ answer.rows|length }} {{ 'row' if answer.rows|length == 1 else 'rows' }}</button>

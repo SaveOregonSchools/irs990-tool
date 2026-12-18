@@ -39,6 +39,7 @@
     busy = true;
     try {
       const body = new URLSearchParams({job: field('job').value, cancel: cancelling ? '1' : '0'});
+      body.set('csrf_token', field('csrf_token').value);
       const response = await fetch(status.dataset.askProgress, {method: 'POST', body});
       if (response.ok) {
         const progress = await response.json();
