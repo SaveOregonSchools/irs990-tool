@@ -3,6 +3,9 @@
   {% if qkey == 'ask_database' %}
     <link rel="stylesheet" href="{{ url_for('static', filename='ask.css') }}">
     <script defer src="{{ url_for('static', filename='ask.js') }}"></script>
+  {% elif qkey == 'investigative_discovery' %}
+    <link rel="stylesheet" href="{{ url_for('static', filename='discovery.css') }}">
+    <script defer src="{{ url_for('static', filename='discovery.js') }}"></script>
   {% endif %}
 {% endblock %}
 {% block content %}

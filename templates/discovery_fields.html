@@ -1,0 +1,82 @@
+<div class="discovery">
+  {% if info.error %}
+    <p role="alert" class="err">{{ info.error }}</p>
+  {% else %}
+    <div class="discovery-coverage">
+      <strong>{{ "{:,}".format(info.filings) }} indexed filings</strong>
+      <span>Forms 990 and 990-EZ</span>
+      <span>Index built {{ info.built }} UTC</span>
+      {% if info.fac_as_of %}<span>Federal Audit Clearinghouse as of {{ info.fac_as_of }}</span>{% endif %}
+    </div>
+    {% if info.skipped %}<p class="note">{{ "{:,}".format(info.skipped) }} additional filings lacked supporting data and were skipped.</p>{% endif %}
+    {% if not info.fac_as_of %}<p class="note">Federal audit data is unavailable. You can still search the IRS filings.</p>{% endif %}
+  {% endif %}
+  <fieldset class="discovery-form"{% if info.error %} disabled{% endif %}>
+    <legend class="sr-only">Search filings</legend>
+    <div class="discovery-scope">
+      <label>Filer state
+        <select name="state">
+          {% for state in states %}
+            <option value="{{ state }}"{% if state == form.get("state","")|upper %} selected{% endif %}>{{ state or "All states" }}</option>
+          {% endfor %}
+        </select>
+      </label>
+      {% for field, title in [("min_year", "Tax year from"), ("max_year", "Through")] %}
+        <label>{{ title }}
+          <select name="{{ field }}" aria-describedby="discovery-period">
+            <option value="">Any</option>
+            {% for year in info.years %}
+              <option value="{{ year }}"{% if year|string == form.get(field)|string %} selected{% endif %}>{{ year }}</option>
+            {% endfor %}
+          </select>
+        </label>
+      {% endfor %}
+      <label>Match on each filing
+        <select name="match">
+          <option value="any"{% if form.get("match", "any") == "any" %} selected{% endif %}>Any selected criterion</option>
+          <option value="all"{% if form.get("match") == "all" %} selected{% endif %}>All selected criteria</option>
+        </select>
+      </label>
+      <label>Preview rows
+        <input type="number" min="1" max="500" name="_limit" value="{{ form.get('_limit') or '100' }}">
+      </label>
+    </div>
+    <p id="discovery-period" class="note">Select one year in either field, a range including both years, or leave both blank for all years.</p>
+    <details class="discovery-criteria"{% if not form or not selected %} open{% endif %}>
+      <summary>Criteria <span data-selection aria-live="polite">{{ selected|length }} selected</span></summary>
+      <div class="discovery-tools">
+        <label><input type="checkbox" data-definitions> Show definitions</label>
+        <div data-bulk hidden>
+          <button type="button" class="secondary" data-mark="all">Select all</button>
+          <button type="button" class="secondary" data-mark="none">Clear</button>
+        </div>
+      </div>
+      <div class="discovery-groups">
+        {% for group, rules in groups.items() %}
+          <fieldset>
+            <legend>{{ group }}</legend>
+            {% for id, label, description, unavailable in rules %}
+              <label>
+                <input type="checkbox" name="rule_{{ id }}" value="1" aria-describedby="definition-{{ id }}"
+                       {% if id in selected %}checked{% endif %} {% if unavailable %}disabled{% endif %}>
+                <span>{{ label }}
+                  <small id="definition-{{ id }}">{{ description }}</small>
+                </span>
+              </label>
+            {% endfor %}
+          </fieldset>
+        {% endfor %}
+        <aside>
+          <strong>Coverage</strong>
+          <p>Many criteria require the full Form 990. Missing information cannot satisfy a criterion.</p>
+          <p>Audit checks use only current-era reports. The most recent submission must uniquely match the primary EIN and both fiscal period dates.</p>
+          <p>Criteria may refer to different loans or findings. Verify which entity each finding covers.</p>
+        </aside>
+      </div>
+    </details>
+    <div class="discovery-actions">
+      <button type="submit">Find filings</button>
+      <a href="{{ reset_url }}">Reset filters</a>
+    </div>
+  </fieldset>
+</div>

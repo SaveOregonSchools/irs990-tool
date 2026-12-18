@@ -1,0 +1,65 @@
+{% if report.error %}
+  <p class="err" role="alert">{{ report.error }}</p>
+{% elif not report.total %}
+  <section class="surface discovery">
+    <h2>No matching filings</h2>
+    <p>Try a wider date range or match any selected criterion. Missing coverage can also limit results.</p>
+  </section>
+{% else %}
+  <section class="discovery" aria-labelledby="discovery-count">
+    <div class="discovery-summary">
+      <div>
+        <h2 id="discovery-count">{{ "{:,}".format(report.total) }} matching {{ "filing" if report.total == 1 else "filings" }}</h2>
+        <p class="note">Showing {{ displayed }}. The same organization or event may appear in several years.</p>
+        <p class="note" data-filter-change hidden role="status">Filters changed. Run the search again to update the results and CSV.</p>
+      </div>
+      <form action="{{ export }}" method="post">
+        {{ csrf_field() }}
+        <input type="hidden" name="qkey" value="{{ key }}">
+        {% for name, value in filters.items() %}
+          <input type="hidden" name="{{ name }}" value="{{ value }}">
+        {% endfor %}
+        <button class="secondary">Export all matches CSV</button>
+      </form>
+    </div>
+    <div class="surface discovery-table">
+      <table>
+        <thead><tr>
+          <th scope="col">Organization and filing</th>
+          <th scope="col">Matched criteria and evidence</th>
+          <th scope="col">Review</th>
+        </tr></thead>
+        <tbody>
+          {% for filing in filings %}
+            <tr>
+              <th scope="row">
+                <strong>{{ filing.org_name or "Name unavailable" }}</strong>
+                <small>EIN {{ filing.ein }} · {{ filing.state or "State unavailable" }}</small>
+                <span>{{ filing.tax_year }} · Form {{ "990-EZ" if filing.return_type == "990EZ" else filing.return_type }}</span>
+              </th>
+              <td>
+                <span class="sr-only">{{ filing.matches }} matched</span>
+                {% for name, evidence in filing.reasons %}
+                  <div class="discovery-reason"><strong>{{ name }}</strong><span>{{ evidence }}</span></div>
+                {% endfor %}
+              </td>
+              <td>
+                <form action="{{ dashboard }}" method="post">
+                  {{ csrf_field() }}
+                  <input type="hidden" name="qkey" value="fraud_risk_dashboard">
+                  <input type="hidden" name="ein" value="{{ filing.ein }}">
+                  <input type="hidden" name="external_mode" value="local">
+                  <button class="secondary" title="Open Fraud &amp; Risk Indicators with local data">Analyze EIN<span class="sr-only"> {{ filing.ein }}</span></button>
+                </form>
+                {% if filing.source_url %}
+                  <a href="{{ filing.source_url }}" target="_blank" rel="noopener noreferrer">View filing ↗</a>
+                {% endif %}
+                <small>Filing ID {{ filing.filing_id }} · Rules v{{ filing.rule_version }}</small>
+              </td>
+            </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+  </section>
+{% endif %}

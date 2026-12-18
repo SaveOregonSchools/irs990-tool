@@ -22,6 +22,7 @@ db/*.db-wal
 *.grant-update-lock-journal
 db/backup/
 db/_risk_network_tmp/
+db/_discovery_tmp_*/
 
 # Database schema dumps
 db/*.db.sql

@@ -26,6 +26,9 @@
   <symbol id="fraud_risk_dashboard" viewBox="0 0 24 24">
     <path d="M4 5q4 0 8-3 4 3 8 3v6q0 7-8 11-8-4-8-11Zm8 3v4m0 3v.3"/>
   </symbol>
+  <symbol id="investigative_discovery" viewBox="0 0 24 24">
+    <circle cx="12" cy="12" r="9.5"/><path d="m17 7-3.2 6.8L7 17l3.2-6.8L17 7Z"/>
+  </symbol>
   <symbol id="ngo_contractors_out" viewBox="0 0 24 24">
     <rect x="2.5" y="6.5" width="19" height="14" rx="2"/><path d="M8 6V4q0-1 1-1h6q1 0 1 1v2M3 11q9 4 18 0m-9 1v3"/>
   </symbol>
