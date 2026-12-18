@@ -203,7 +203,7 @@ def test_ask_sql_preview_preserves_complete_export_and_query_guard(tmp_path, mon
     assert not failed and "LIMIT" in failed.report.error
 
 
-def test_csv_batches_quoted_headers_and_closes_cancelled_iterator(monkeypatch):
+def test_csv_batches_quoted_headers_and_closes_cancelled_iterator(monkeypatch, signed_in_admin):
     import app
     import csv
     import io

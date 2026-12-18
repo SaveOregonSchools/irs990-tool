@@ -21,12 +21,27 @@
       <span class="app-mark">{{ icon('landmark') }}</span>IRS 990 &amp; OLMS
     </a>
     {% if grant_review_preview %}<span class="review-status">{{ icon('check') }}Reviewed grants</span>{% endif %}
+    {% if current_user() %}
     <nav aria-label="Main">
+      {% if not current_user().temporary %}
       <a href="{{ url_for('home') }}"{% if request.endpoint == 'home' %} aria-current="page"{% endif %}>{{ icon('grid') }}Modules</a>
       <a href="{{ url_for('stats_page') }}"{% if request.endpoint == 'stats_page' %} aria-current="page"{% endif %}>{{ icon('stats') }}Statistics</a>
+      {% if is_admin() %}
       <a href="{{ url_for('data_import_page') }}"{% if request.endpoint == 'data_import_page' %} aria-current="page"{% endif %}>{{ icon('data_import') }}Import data</a>
+      <a href="{{ url_for('accounts_page') }}"{% if request.endpoint == 'accounts_page' %} aria-current="page"{% endif %}>Accounts</a>
+      {% endif %}
       {% if toolbox_home_url %}<a class="toolbox-link" href="{{ toolbox_home_url }}">All tools</a>{% endif %}
+      {% endif %}
+      <details class="user-menu">
+        <summary>{{ current_user().username }}</summary>
+        <div class="surface">
+          <span>{{ current_user().role }}</span>
+          <a href="{{ url_for('password_page') }}">Change password</a>
+          <form action="{{ url_for('logout') }}" method="post">{{ csrf_field() }}<button>Sign out</button></form>
+        </div>
+      </details>
     </nav>
+    {% endif %}
     <a class="brand-link" href="https://www.saveoregonschools.com" aria-label="Save Oregon Schools website">
       <img class="brand-logo" src="{{ url_for('static', filename='save-oregon-schools-logo.png') }}" alt="Save Oregon Schools">
     </a>

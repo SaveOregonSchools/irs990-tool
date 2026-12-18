@@ -56,6 +56,25 @@ button { border: 0; padding: 0; background: none; font-weight: 600; }
 .masthead, .masthead a, .masthead nav, .review-status, .footer .wrap { display: flex; align-items: center; }
 .masthead { min-height: 72px; gap: 20px; }
 .masthead a { text-decoration: none; }
+.masthead { flex-wrap: wrap; padding-block: 8px; }
+.masthead nav { flex-wrap: wrap; height: auto !important; }
+.masthead .user-menu { position: relative; align-self: center; font-size: 14px; }
+.user-menu summary { max-width: 130px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-weight: 600; }
+.user-menu .surface { position: absolute; top: calc(100% + 12px); right: 0; width: 185px; padding: 16px; display: grid; gap: 14px; z-index: 20; box-shadow: 0 6px 18px #17344824; }
+.masthead .user-menu a { padding: 0; }
+.masthead:not(:has(nav)) .brand-link { margin-left: auto; }
+.auth-box { max-width: 430px; margin: 4vh auto; padding: clamp(20px, 4vw, 34px); }
+.auth-box h1, .account-list h1 { margin-top: 0; font-size: 26px; }
+.auth-form { display: grid; gap: 16px; }
+.auth-form label { display: grid; gap: 5px; font-weight: 600; font-size: 14px; }
+.auth-form input { min-width: 0; width: 100%; }
+.account-list { max-width: 920px; margin-inline: auto; }
+.account-list .surface { padding: 20px; margin-top: 14px; }
+.account-list summary { font-weight: 650; color: var(--primary); }
+.account-list form, .account-list details[open] { margin-top: 14px; }
+.account-list .auth-form { max-width: 410px; }
+.account-actions, .account-actions form { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
+.account-actions { justify-content: space-between; }
 .home-link { gap: 11px; color: var(--ink); font-size: 20px; letter-spacing: -.04em; font-weight: 750; }
 .app-mark {
   display: grid;

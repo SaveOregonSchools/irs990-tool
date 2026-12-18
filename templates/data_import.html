@@ -58,6 +58,7 @@
 
 {% if state.status != 'running' %}
   <form class="surface import-form" method="post" action="{{ url_for('data_import_page') }}">
+    {{ csrf_field() }}
     <div class="row">
       <label><b>Directories containing new IRS XML files:</b></label>
       <div id="xml-directory-list">

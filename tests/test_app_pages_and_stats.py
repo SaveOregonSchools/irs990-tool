@@ -3,6 +3,7 @@ import os
 import sqlite3
 import tempfile
 import unittest
+import pytest
 import zipfile
 from io import BytesIO
 from pathlib import Path
@@ -128,6 +129,7 @@ def build_stats_fixture(path: Path) -> None:
     conn.close()
 
 
+@pytest.mark.usefixtures("signed_in_admin")
 class AppPagesAndStatsTests(unittest.TestCase):
     def setUp(self):
         # A developer's .env may select a multi-gigabyte grant workspace.

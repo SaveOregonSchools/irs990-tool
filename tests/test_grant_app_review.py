@@ -207,7 +207,7 @@ def test_pending_amount_is_identified_in_profile_rankings_and_sql_guidance(stage
     assert "pending payee review" not in ask_database._load_schema_guide()
 
 
-def test_preview_routes_are_read_only_and_report_corrected_stats(staged, monkeypatch):
+def test_preview_routes_are_read_only_and_report_corrected_stats(staged, monkeypatch, signed_in_admin):
     import app
 
     monkeypatch.setattr(app.DATA_IMPORT_MANAGER, "start", lambda *_: pytest.fail("unexpected import"))

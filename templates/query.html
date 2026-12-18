@@ -9,6 +9,7 @@
 <div class="query-title">
   {{ page_heading(module_icon, heading) }}
   <form class="switch-query" method="post" action="{{ url_for('select') }}">
+    {{ csrf_field() }}
     <label for="qkey">Switch module</label>
 
     <select name="qkey" id="qkey"
@@ -29,6 +30,7 @@
   <p class="query-intro">{{ registry[qkey].META.get("description","") }}</p>
 
   <form class="surface query-form" data-module="{{ qkey }}" method="post" action="{{ url_for('query_page', qkey=qkey) }}" onsubmit="return showRunningMessage(event, this);">
+    {{ csrf_field() }}
     <input type="hidden" name="qkey" value="{{ qkey }}">
     <div class="fields">
       {{ registry[qkey].render_fields(form or {}) | safe }}

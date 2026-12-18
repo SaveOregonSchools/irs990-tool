@@ -159,9 +159,13 @@ data was used.
 
 ## Run the web app
 
-For local use and development:
+Initialize the first Admin privately, once, before signing in. The command
+prompts in your terminal. Use your own login name in place of `YOUR_LOGIN`.
+See [Accounts and safe deployment](docs/accounts.md) for the account directory,
+recovery, shared identities and proxy requirements.
 
 ```powershell
+python -m access init YOUR_LOGIN
 python app.py
 ```
 
@@ -171,13 +175,14 @@ terminal, normally `http://127.0.0.1:5000`.
 Use the Modules page to filter by source or search module names and descriptions.
 Press `/` to focus search and Enter to open the first match. The grid and list
 buttons save the layout preference in this browser. All module links work without
-JavaScript. Deploy `templates/` and `static/` alongside `app.py`, including when
+JavaScript. Deploy `access/`, `templates/` and `static/` alongside the Python modules, including when
 the application is mounted under a URL prefix.
 
 `python app.py` starts Flask's development server. A shared Linux deployment
-should import `app:app` through a production WSGI server and place it behind the
-same private proxy, VPN, or authentication layer used for other internal tools.
-The application does not currently provide its own user authentication.
+should import `app:app` through a production WSGI server behind a dedicated
+HTTPS origin. Linux requires HTTPS by default. For private Linux development
+on loopback only, set `IRS_AUTH_SECURE=0` in the local process.
+All research and administration require an active account.
 
 ## Build or refresh the OLMS sidecar
 

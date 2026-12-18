@@ -2,6 +2,7 @@ import json
 import sqlite3
 import tempfile
 import unittest
+import pytest
 import urllib.error
 from pathlib import Path
 from unittest.mock import patch
@@ -305,6 +306,7 @@ class FederalLobbyingTests(unittest.TestCase):
         self.assertIn('class="lda-match-button"', rendered)
         self.assertIn("THE INSTITUTE FOR EDUCATIONAL LEADERSHIP", rendered)
 
+    @pytest.mark.usefixtures("signed_in_admin")
     def test_query_page_exposes_ein_or_name_and_renders_first_step(self):
         import app
 

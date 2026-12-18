@@ -16,6 +16,7 @@ from common import ReportRows, attach_grant_work_ro, connect_ro, grant_review_ca
 from grant_reported_ein import reported_ein_validity_reason, valid_ein
 import query_name_index
 from queries._links import query_url
+from access.web import csrf_field
 from queries._profile_fields import profile_fields
 from queries import _grant_review_query as review_query
 from queries._risk_external import fetch_external_checks
@@ -3309,6 +3310,7 @@ def _render_search_results(report: Dict) -> str:
               <td data-label="Filing Type">{_h(item.get("return_type"))}</td>
               <td>
                 <form method="post" action="{_h(query_url('fraud_risk_dashboard'))}" style="margin:0;">
+                  {csrf_field()}
                   <input type="hidden" name="qkey" value="fraud_risk_dashboard">
                   <input type="hidden" name="org_search" value="{_h(query)}">
                   <input type="hidden" name="ein" value="{_h(item.get("ein"))}">
@@ -3817,6 +3819,7 @@ def _network_rows(connections: List[Dict], subject_ein: str) -> str:
         if item.get("ein"):
             analyze = f"""
             <form method="post" action="{_h(query_url('fraud_risk_dashboard'))}" class="inline-analyze">
+              {csrf_field()}
               <input type="hidden" name="qkey" value="fraud_risk_dashboard">
               <input type="hidden" name="ein" value="{_h(item.get('ein'))}">
               <input type="hidden" name="external_mode" value="local">

@@ -1,13 +1,15 @@
 from flask import Flask, jsonify, request, render_template, Response, redirect, url_for
 import importlib
-import hashlib
+from flask import current_app
+from access import configured_store, web
+import research_access
 import pkgutil
 import io
 import csv
 from flask import stream_with_context
 import os
 import tempfile
-import traceback
+import logging
 import sys
 import zipfile
 from pathlib import Path
@@ -18,14 +20,9 @@ from data_import import ImportManager, ImportOptions, PROJECT_ROOT
 from datetime import datetime
 
 # --- Flask ---
-app = Flask(__name__)
-app.secret_key = os.urandom(32)
-app.config.update(SESSION_COOKIE_NAME="irs990_ask_" + hashlib.sha256(str(Path(__file__).parent).encode()).hexdigest()[:10],
-                  SESSION_COOKIE_SAMESITE="Lax")
 DATA_IMPORT_MANAGER = ImportManager()
 
 
-@app.after_request
 def _split_large_html(response):
     """Bound individual WSGI writes for large, buffered reports on loopback."""
     # A single multi-megabyte write can lose its tail on Windows at close.
@@ -76,8 +73,7 @@ def load_plugins():
             if all(hasattr(mod, name) for name in required):
                 loaded[mod.META["key"]] = mod
         except Exception as e:
-            print(f"Failed to load plugin {module_name}: {e}", file=sys.stderr)
-            traceback.print_exc()
+            logging.getLogger(__name__).error("Failed to load %s (%s)", module_name, type(e).__name__)
     return loaded
 
 
@@ -267,7 +263,7 @@ MODULE_LABELS = {
 def _template_context(**extra):
     ctx = {
         "grant_review_preview": common.GRANT_REVIEW_DB_PATH is not None,
-        "toolbox_home_url": os.environ.get("TOOLBOX_HOME_URL", "").strip() or None,
+        "toolbox_home_url": os.environ.get("TOOLBOX_HOME_URL", "").strip() if web.is_admin() else None,
         "year": datetime.now().year,
     }
     ctx.update(extra)
@@ -282,12 +278,14 @@ def _build_home_sections():
         for entry in entries:
             item_type, key, label = entry[:3]
             if item_type == "query":
-                if key not in REGISTRY:
+                if key not in REGISTRY or not research_access.allowed(key):
                     continue
                 seen_query_keys.add(key)
                 href = url_for("query_page", qkey=key)
-            else:
+            elif item_type == "stats" or web.is_admin():
                 href = url_for("stats_page" if item_type == "stats" else "data_import_page")
+            else:
+                continue
             items.append(
                 {
                     "icon": key,
@@ -308,7 +306,7 @@ def _build_home_sections():
 
     extra_items = []
     for key, mod in REGISTRY.items():
-        if key in seen_query_keys:
+        if key in seen_query_keys or not research_access.allowed(key):
             continue
         extra_items.append(
             {
@@ -339,7 +337,7 @@ def _build_home_sections():
 
 def _query_options():
     return sorted(
-        REGISTRY.items(),
+        ((key, mod) for key, mod in REGISTRY.items() if research_access.allowed(key)),
         key=lambda item: item[1].META.get("name", item[0]).casefold(),
     )
 
@@ -556,18 +554,16 @@ def _read_stats_cache():
     return summary, rows, updated_at, error
 
 
-@app.route("/", methods=["GET"])
 def home():
     return _render_home()
 
 
-@app.route("/query/<qkey>", methods=["GET", "POST"])
 def query_page(qkey):
     ensure_registry()
     if qkey not in REGISTRY:
         return redirect(url_for("home"))
     if request.method == "POST":
-        form = request.form.to_dict(flat=True)
+        form = _query_form()
         form["qkey"] = qkey
         return _run_query(qkey, form)
     return _render_query(
@@ -579,7 +575,6 @@ def query_page(qkey):
     )
 
 
-@app.route("/stats", methods=["GET"])
 def stats_page():
     summary, rows, updated_at, error = _read_stats_cache()
     overview = release_statistics.overview(release_statistics.configured(DB_PATH, OLMS_DB_PATH))
@@ -613,7 +608,6 @@ def _data_import_form(values=None):
     }
 
 
-@app.route("/data-import", methods=["GET", "POST"])
 def data_import_page():
     if common.GRANT_REVIEW_DB_PATH is not None:
         return render_template(
@@ -660,7 +654,6 @@ def _directory_browser_root():
     return root if root.is_dir() else PROJECT_ROOT
 
 
-@app.route("/data-import/directories", methods=["GET"])
 def data_import_directories():
     root = _directory_browser_root()
     requested = (request.args.get("path") or "").strip()
@@ -684,14 +677,12 @@ def data_import_directories():
     return jsonify({"path": str(candidate), "parent": parent, "directories": directories})
 
 
-@app.route("/refresh", methods=["POST"])
 def refresh():
     global REGISTRY
     REGISTRY = load_plugins()
     return redirect(url_for("home"))
 
 
-@app.route("/select", methods=["POST"])
 def select():
     ensure_registry()
     qkey = request.form.get("qkey")
@@ -700,7 +691,10 @@ def select():
     return redirect(url_for("query_page", qkey=qkey))
 
 
-@app.route("/run", methods=["GET", "POST"])
+def _query_form():
+    return {key: value for key, value in request.form.items() if key != "csrf_token"}
+
+
 def run():
     if request.method == "GET":
         return redirect(url_for("home"))
@@ -708,7 +702,7 @@ def run():
     qkey = request.form.get("qkey")
     if qkey not in REGISTRY:
         return redirect(url_for("home"))
-    form = request.form.to_dict(flat=True)
+    form = _query_form()
     return _run_query(qkey, form)
 
 
@@ -721,18 +715,18 @@ def _run_query(qkey, form):
         headers, rows = REGISTRY[qkey].run(form)
         if not _module_flag(qkey, "DISABLE_ROW_LIMIT"):
             rows = rows[:common.preview_limit(form)]
-    except Exception:
-        error = traceback.format_exc()
+    except Exception as exc:
+        logging.getLogger(__name__).warning("Research request failed (%s)", type(exc).__name__)
+        error = "The query could not be completed. Check the filters and available data."
     return _render_query(qkey, form=form, headers=headers, rows=rows, error=error)
 
 
-@app.route("/export", methods=["GET", "POST"])
 def export():
     if request.method == "GET":
         return redirect(url_for("home"))
     ensure_registry()
     qkey = request.form.get("qkey")
-    form = request.form.to_dict(flat=True)
+    form = _query_form()
     if qkey not in REGISTRY:
         return "Unknown query key.", 400
 
@@ -778,19 +772,17 @@ def export():
     )
 
 
-@app.post("/ask/status")
 def ask_status():
     ensure_registry()
     return jsonify(REGISTRY["ask_database"].job_status(request.form))
 
 
-@app.route("/export_pdf", methods=["GET", "POST"])
 def export_pdf():
     if request.method == "GET":
         return redirect(url_for("home"))
     ensure_registry()
     qkey = request.form.get("qkey")
-    form = request.form.to_dict(flat=True)
+    form = _query_form()
     if qkey not in REGISTRY:
         return "Unknown query key.", 400
     if not hasattr(REGISTRY[qkey], "render_pdf_export"):
@@ -815,7 +807,7 @@ def _flat_archive_name(filename, used_names):
 
 
 def _create_filings_zip(source_paths):
-    temp_dir = app.config.get("DOWNLOAD_TEMP_DIR")
+    temp_dir = current_app.config.get("DOWNLOAD_TEMP_DIR")
     fd, temp_name = tempfile.mkstemp(prefix="irs990_filings_", suffix=".zip", dir=temp_dir)
     os.close(fd)
     zip_path = Path(temp_name)
@@ -843,13 +835,12 @@ def _stream_file_then_delete(path, chunk_size=1024 * 1024):
         Path(path).unlink(missing_ok=True)
 
 
-@app.route("/download_filings", methods=["GET", "POST"])
 def download_filings():
     if request.method == "GET":
         return redirect(url_for("home"))
     ensure_registry()
     qkey = request.form.get("qkey")
-    form = request.form.to_dict(flat=True)
+    form = _query_form()
     if qkey not in REGISTRY:
         return "Unknown query key.", 400
     module = REGISTRY[qkey]
@@ -862,17 +853,50 @@ def download_filings():
             return "No displayed tax filings were available to download.", 404
         zip_path = _create_filings_zip(source_paths)
     except (FileNotFoundError, ValueError) as exc:
-        return str(exc), 404
+        return (str(exc) if web.is_admin() else "The requested filing is unavailable."), 404
 
     ein = "".join(ch for ch in (form.get("ein") or "") if ch.isdigit())
     ts = datetime.now().strftime("%m-%d-%Y")
     filename = f"nonprofit_deep_dive_{ein}_filings_{ts}.zip"
-    return Response(
+    response = Response(
         _stream_file_then_delete(zip_path),
         mimetype="application/zip",
         headers={"Content-Disposition": f'attachment; filename="{filename}"'},
     )
+    # Also cover revocation after the ZIP is built but before iteration starts.
+    response.call_on_close(lambda: zip_path.unlink(missing_ok=True))
+    return response
+
+
+def create_app(accounts=None):
+    instance = Flask(__name__)
+    web.install(instance, accounts or configured_store(), [
+        ("/", "GET", home, "User"),
+        ("/stats", "GET", stats_page, "User"),
+        ("/select", "POST", select, "User"),
+        ("/query/<qkey>", "GET POST", query_page, "User"),
+        ("/run", "GET POST", run, "User"),
+        ("/export", "GET POST", export, "User"),
+        ("/export_pdf", "GET POST", export_pdf, "User"),
+        ("/download_filings", "GET POST", download_filings, "User"),
+        ("/ask/status", "POST", ask_status, "User"),
+        ("/data-import", "GET POST", data_import_page, "Admin"),
+        ("/data-import/directories", "GET", data_import_directories, "Admin"),
+        ("/refresh", "POST", refresh, "Admin"),
+    ], research_access.validate)
+    instance.after_request(_split_large_html)
+    return instance
+
+
+app = create_app()
 
 
 if __name__ == "__main__":
-    app.run(debug=True)
+    from werkzeug.serving import WSGIRequestHandler
+
+    class PrivateRequestHandler(WSGIRequestHandler):
+        def log_request(self, code="-", size="-"):
+            # Never include URL parameters in the local access log.
+            self.log("info", "%s %s", self.command, code)
+
+    app.run(debug=False, use_reloader=False, request_handler=PrivateRequestHandler)

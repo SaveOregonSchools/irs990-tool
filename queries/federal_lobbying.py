@@ -23,6 +23,7 @@ from queries._org_names import NameLookup
 from queries._pending import PendingLookups
 from common import connect_ro, normalize_eins
 from queries._links import query_url
+from access.web import csrf_field
 
 
 META = {
@@ -663,6 +664,7 @@ def _render_match_results(form, rows) -> str:
         selection_form = (
             f'<form method="post" action="{_h(action_url)}" '
             'style="margin:0;" onsubmit="document.body.classList.add(\'is-running\')">'
+            + str(csrf_field())
             + _hidden("qkey", META["key"])
             + _hidden("action", "load_filings")
             + _hidden("selected_role", role)
@@ -762,6 +764,7 @@ def render_results(form, headers, rows) -> str:
     export_form = (
         f'<form method="post" action="{_h(_route_url("export", "/export"))}" '
         'style="margin:0 0 10px;">'
+        + str(csrf_field())
         + _hidden("qkey", META["key"])
         + _hidden("action", "load_filings")
         + _hidden("selected_role", (form or {}).get("selected_role", ""))

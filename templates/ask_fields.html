@@ -38,10 +38,14 @@
       <label>Mode<select name="sql_mode">{% for key,title in [('research','Research'),('generate','Generate SQL'),('manual','Run existing SQL')] %}
         <option value="{{ key }}" {% if key==mode %}selected{% endif %}>{{ title }}</option>
       {% endfor %}</select></label>
+      {% if can_configure %}
       <label>Ollama model<input name="model" maxlength="128" value="{{ form.get('model') or default_model }}"></label>
       <label>Complexity<select name="query_complexity">{% for key,cfg in options.items() %}
         <option value="{{ key }}" {% if key==form.get('query_complexity',default_complexity) %}selected{% endif %}>{{ cfg.label }}</option>
       {% endfor %}</select></label>
+      {% else %}
+      <span>Local AI only</span>
+      {% endif %}
       <label>Preview rows<input type="number" name="_limit" min="1" max="500" value="{{ form.get('_limit',50) }}"></label>
     </div>
     <label for="manual_sql">Existing SQL · select “Run existing SQL” to use this statement</label>
