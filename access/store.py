@@ -41,6 +41,10 @@ class AccountError(ValueError):
     """Safe to display."""
 
 
+class Throttled(AccountError):
+    """Temporary login rate limit."""
+
+
 def digest(value):
     return sha256(value.encode()).hexdigest()
 
@@ -179,7 +183,7 @@ class Store:
                 "SELECT count(*) FILTER(WHERE subject=?),count(*) FILTER(WHERE source=?) FROM attempts",
                 (subject, origin)).fetchone()
             if names >= 6 or sources >= 40:
-                raise AccountError("Too many attempts. Wait 15 minutes before trying again.")
+                raise Throttled("Too many attempts. Wait 15 minutes before trying again.")
             try:
                 row = self._member(db, normalize(name))
             except AccountError:

@@ -12,7 +12,9 @@ def configured_store(app_id="irs990", directory=None):
         raise AccountError("Use an absolute account directory.")
     store = Store(path, app_id)
     blocked = [Path(__file__).resolve().parents[1], Path("/opt/irs990-releases").resolve()]
-    for key in ("IRS_DB_PATH", "IRS_GRANT_REVIEW_DB_PATH", "IRS_XML_ROOT"):
+    for key in ("IRS_DB_PATH", "IRS_GRANT_REVIEW_DB_PATH", "IRS_GRANT_WORK_DB_PATH",
+                "IRS_RISK_NETWORK_DB_PATH", "IRS_BASE_GRAPH_DB_PATH", "IRS_SCREENING_DB_PATH",
+                "IRS_XML_INVENTORY_PATH", "OLMS_DB_PATH", "FAC_DB_PATH", "IRS_XML_ROOT"):
         raw = os.getenv(key)
         if raw:
             item = Path(raw).expanduser().resolve()

@@ -1,6 +1,6 @@
 """Only the local Ollama servers configured by the operator receive model requests."""
-from contextvars import copy_context
-from contextlib import closing
+from contextvars import ContextVar, copy_context
+from contextlib import closing, contextmanager
 import http.client
 from queue import Empty, Queue
 from threading import Thread
@@ -16,8 +16,21 @@ from queries import _ask_runs as runs
 # model upgrade. Pinning a name alone would also accept a retagged cloud model.
 USER_MODEL = "qwen3.5:9b"
 USER_DIGEST = "6488c96fa5faab64bb65cbd30d4289e20e6130ef535a93ef9a49f42eda893ea7"
+_benchmark = ContextVar("offline_benchmark", default=False)
 UNAVAILABLE = ("The approved local AI model is unavailable. Try a listed Research example, "
                "run existing SQL or use another report. No fallback was used.")
+
+
+@contextmanager
+def offline_benchmark():
+    """A lost web context must never implicitly select the operator transport."""
+    if has_request_context():
+        raise ValueError("Benchmarks are available from the terminal only.")
+    marker = _benchmark.set(True)
+    try:
+        yield
+    finally:
+        _benchmark.reset(marker)
 
 
 def user_options():
@@ -54,6 +67,8 @@ def _local_chat(body):
 
 
 def chat(endpoints, model, options, messages, *, topics=()):
+    if not has_request_context() and not _benchmark.get():
+        raise ValueError("An authenticated session is required for model requests.")
     local_only = restricted()
     if has_request_context() and not web.still_active():
         raise ValueError("Sign in again before using Ask Database.")

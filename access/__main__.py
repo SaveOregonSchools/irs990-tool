@@ -1,15 +1,18 @@
 """Private operator commands. Passphrases are never command-line arguments."""
 import argparse
 import getpass
+from pathlib import Path
 import sqlite3
 import sys
 import warnings
 
 from access import configured_store
 from access.store import AccountError, Store
+from dotenv import load_dotenv
 
 
 def main():
+    load_dotenv(Path(__file__).resolve().parents[1] / ".env")
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--app", default="irs990", help="Application ID for a shared store")
     commands = parser.add_subparsers(dest="command", required=True)

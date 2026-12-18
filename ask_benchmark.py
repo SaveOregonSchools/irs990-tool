@@ -119,7 +119,8 @@ def main():
     success = True
     # Fail closed on one server. Falling back to a second host would bypass the residency check.
     for tag in args.models:
-        with model_session(endpoint, tag), patch.object(ask, "OLLAMA_ENDPOINTS", [endpoint]):
+        with (model_session(endpoint, tag), patch.object(ask, "OLLAMA_ENDPOINTS", [endpoint]),
+              ask._ask_model.offline_benchmark()):
             infer = ask._infer(tag, ask.DEFAULT_COMPLEXITY)
             for cases in (CASES, EXTRA_CASES):
                 success &= benchmark(tag, infer, cases) == len(cases)

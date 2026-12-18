@@ -9,7 +9,7 @@ import csv
 from flask import stream_with_context
 import os
 import tempfile
-import traceback
+import logging
 import sys
 import zipfile
 from pathlib import Path
@@ -73,8 +73,7 @@ def load_plugins():
             if all(hasattr(mod, name) for name in required):
                 loaded[mod.META["key"]] = mod
         except Exception as e:
-            print(f"Failed to load plugin {module_name}: {e}", file=sys.stderr)
-            traceback.print_exc()
+            logging.getLogger(__name__).error("Failed to load %s (%s)", module_name, type(e).__name__)
     return loaded
 
 
@@ -716,7 +715,8 @@ def _run_query(qkey, form):
         headers, rows = REGISTRY[qkey].run(form)
         if not _module_flag(qkey, "DISABLE_ROW_LIMIT"):
             rows = rows[:common.preview_limit(form)]
-    except Exception:
+    except Exception as exc:
+        logging.getLogger(__name__).warning("Research request failed (%s)", type(exc).__name__)
         error = "The query could not be completed. Check the filters and available data."
     return _render_query(qkey, form=form, headers=headers, rows=rows, error=error)
 
@@ -858,11 +858,14 @@ def download_filings():
     ein = "".join(ch for ch in (form.get("ein") or "") if ch.isdigit())
     ts = datetime.now().strftime("%m-%d-%Y")
     filename = f"nonprofit_deep_dive_{ein}_filings_{ts}.zip"
-    return Response(
+    response = Response(
         _stream_file_then_delete(zip_path),
         mimetype="application/zip",
         headers={"Content-Disposition": f'attachment; filename="{filename}"'},
     )
+    # Also cover revocation after the ZIP is built but before iteration starts.
+    response.call_on_close(lambda: zip_path.unlink(missing_ok=True))
+    return response
 
 
 def create_app(accounts=None):
@@ -889,4 +892,11 @@ app = create_app()
 
 
 if __name__ == "__main__":
-    app.run(debug=False, use_reloader=False)
+    from werkzeug.serving import WSGIRequestHandler
+
+    class PrivateRequestHandler(WSGIRequestHandler):
+        def log_request(self, code="-", size="-"):
+            # Never include URL parameters in the local access log.
+            self.log("info", "%s %s", self.command, code)
+
+    app.run(debug=False, use_reloader=False, request_handler=PrivateRequestHandler)

@@ -254,3 +254,46 @@ def test_duplicates_wrong_method_and_expired_session(setup):
     with store.connect(write=True) as db:
         db.execute("UPDATE sessions SET expires=0 WHERE digest=?", (session_id,))
     assert client.post("/ask/status", data={"csrf_token": csrf}).status_code == 401
+
+
+def test_secure_transport_no_proxy_header_trust_and_closed_if_uninitialized(tmp_path, monkeypatch):
+    monkeypatch.setenv("IRS_AUTH_SECURE", "1")
+    store = Store(tmp_path / "auth", "irs990")
+    site = app.create_app(store)
+    client = site.test_client()
+    insecure = client.get("/login", base_url="http://localhost", headers={"X-Forwarded-Proto": "https"})
+    assert insecure.status_code == 403 and 'name="password"' not in insecure.text
+    login = client.get("/login", base_url="https://localhost/irs990/")
+    cookie = login.headers["Set-Cookie"]
+    assert all(x in cookie for x in ("Secure", "HttpOnly", "SameSite=Lax", "Path=/"))
+    response = client.post("/login", data=dict(username="owner", password=secret(), csrf_token=token(login)))
+    assert response.status_code == 503 and not store.path.exists()
+    assert "Traceback" not in response.text and str(store.path) not in response.text
+    monkeypatch.setenv("IRS_AUTH_SECURE", "0")
+    desktop = app.create_app(store).test_client()
+    assert desktop.get("/login", base_url="http://localhost").status_code == 200
+    assert desktop.get("/login", base_url="http://localhost",
+                       environ_overrides={"REMOTE_ADDR": "203.0.113.1"}).status_code == 403
+
+
+def test_revocation_interrupts_active_download_and_closes_iterator(setup, monkeypatch):
+    from access import web
+    _, store, actor, _, _ = setup
+    password = provision(store, actor, "download")
+    sid = store.login("download", password, "test")
+    reader = store.resolve(sid)
+    closed = []
+
+    def chunks():
+        try:
+            yield b"first"
+            yield b"next"
+        finally:
+            closed.append(True)
+
+    clock = iter((0, 0, 2))
+    monkeypatch.setattr(web, "monotonic", lambda: next(clock))
+    stream = web._guard_stream(chunks(), store, reader, sid)
+    assert next(stream) == b"first"
+    store.manage(actor, "disable", "download")
+    assert list(stream) == [] and closed == [True]

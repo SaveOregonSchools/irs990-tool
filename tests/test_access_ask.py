@@ -136,6 +136,20 @@ def test_forged_settings_rejected_before_even_local_lookup(users, wire):
     assert wire.calls == []
 
 
+def test_dropped_context_cannot_enter_operator_transport(users, wire):
+    with pytest.raises(ValueError, match="authenticated"):
+        model.chat(ask.OLLAMA_ENDPOINTS, ask.OLLAMA_MODEL, model.user_options(), [])
+    client, _, _ = users()
+    with client.application.test_request_context("/run"):
+        with pytest.raises(ValueError, match="terminal"):
+            with model.offline_benchmark():
+                pytest.fail("benchmark entered during a request")
+    assert wire.calls == []
+    with model.offline_benchmark(), pytest.raises(ValueError, match="Ollama"):
+        model.chat(["https://benchmark.invalid"], "fixture", model.user_options(), [])
+    assert wire.calls == ["unauthorized"]  # only the explicit offline benchmark used the mock
+
+
 def test_paid_operator_settings_cannot_cross_into_research_sql_or_repair(users, wire):
     owner, _, admin = users("owner")
     assert 'name="model"' in owner.get("/query/ask_database").text

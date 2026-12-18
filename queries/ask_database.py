@@ -203,15 +203,15 @@ def _load_complexity_config() -> tuple[dict, str]:
 
     try:
         data = json.loads(config_path.read_text(encoding="utf-8"))
-    except Exception as e:
-        print(f"Could not load Ollama complexity config at {config_path}; using defaults. Error: {e}")
+    except Exception:
+        logging.getLogger(__name__).warning("Could not load complexity settings. Using defaults.")
         return DEFAULT_COMPLEXITY_OPTIONS, "standard"
 
     options = data.get("options")
     default_key = str(data.get("default") or "standard").strip().lower()
 
     if not isinstance(options, dict) or not options:
-        print(f"Ollama complexity config at {config_path} has no valid options; using defaults.")
+        logging.getLogger(__name__).warning("No valid complexity options. Using defaults.")
         return DEFAULT_COMPLEXITY_OPTIONS, "standard"
 
     cleaned = {}
@@ -232,8 +232,8 @@ def _load_complexity_config() -> tuple[dict, str]:
                 "num_predict": int(cfg.get("num_predict")),
                 "timeout": int(cfg.get("timeout")),
             }
-        except Exception as e:
-            print(f"Skipping invalid complexity option '{key}' in {config_path}: {e}")
+        except Exception:
+            logging.getLogger(__name__).warning("Skipping an invalid complexity option.")
 
     if not cleaned:
         return DEFAULT_COMPLEXITY_OPTIONS, "standard"

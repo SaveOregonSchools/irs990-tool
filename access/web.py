@@ -3,13 +3,14 @@ from datetime import datetime
 import os
 import secrets
 import sqlite3
+from time import monotonic
 
 from flask import (abort, current_app, g, has_request_context, redirect, render_template,
                    request, session, url_for)
 from markupsafe import Markup
 from werkzeug.exceptions import HTTPException
 
-from access.store import AccountError, SESSION_SECONDS
+from access.store import AccountError, SESSION_SECONDS, Throttled
 
 
 def store():
@@ -48,7 +49,7 @@ def login():
         try:
             sid = store().login(request.form.get("username", ""), request.form.get("password", ""),
                                 request.remote_addr or "local", session.get("sid"))
-        except AccountError as exc:
+        except Throttled as exc:
             return _screen("login.html", "Sign in", error=str(exc)), 429
         if sid:
             session.clear()
@@ -109,14 +110,34 @@ def _validate_post():
     if request.files:
         abort(400)
     tokens = request.form.getlist("csrf_token")
-    if len(tokens) != 1 or not secrets.compare_digest(tokens[0].encode(), session.get("csrf", "").encode()) \
-            or not session.get("csrf"):
+    expected = session.get("csrf")
+    if len(tokens) != 1 or not expected or not secrets.compare_digest(tokens[0].encode(), expected.encode()):
         abort(403, "Form expired. Reload the page and try again.")
     for key in request.form:
         if key == "xml_dir" and request.endpoint == "data_import_page":
             continue
         if len(request.form.getlist(key)) != 1 or key in request.args:
             abort(400)
+
+
+def _guard_stream(chunks, accounts, actor, sid):
+    """Stop delivering a slow report if access changes after headers went out."""
+    check_at = monotonic() + 1
+    try:
+        for data in chunks:
+            if monotonic() >= check_at:
+                if accounts.resolve(sid) != actor:
+                    return
+                check_at = monotonic() + 1
+            yield data
+    except Exception as exc:
+        # Never log database paths, credentials or streaming query parameters.
+        import logging
+        logging.getLogger(__name__).error("Report stream interrupted (%s)", type(exc).__name__)
+        raise RuntimeError("Report interrupted. Sign in and retry.") from None
+    finally:
+        if hasattr(chunks, "close"):
+            chunks.close()
 
 
 def _headers(response):
@@ -128,6 +149,8 @@ def _headers(response):
                 response.close()
                 response = current_app.response_class("Sign in again.", status=401)
                 session.clear()
+            elif response.is_streamed:
+                response.response = _guard_stream(response.response, store(), principal(), session["sid"])
         except (AccountError, sqlite3.Error, OSError):
             response.close()
             response = current_app.response_class("Account service unavailable.", status=503)
@@ -144,11 +167,12 @@ def _headers(response):
 def install(app, accounts, routes, validate):
     """Register a closed set of URL, method, view and minimum-role tuples."""
     app.extensions["accounts"] = accounts
+    secure = os.getenv("IRS_AUTH_SECURE", "0" if os.name == "nt" else "1") != "0"
     app.config.update(
         SECRET_KEY=secrets.token_bytes(32),
         SESSION_COOKIE_NAME=accounts.app + "_session",
         SESSION_COOKIE_HTTPONLY=True, SESSION_COOKIE_SAMESITE="Lax",
-        SESSION_COOKIE_SECURE=os.getenv("IRS_AUTH_SECURE", "0" if os.name == "nt" else "1") != "0",
+        SESSION_COOKIE_SECURE=secure, PREFERRED_URL_SCHEME="https" if secure else "http",
         SESSION_COOKIE_PATH="/", PERMANENT_SESSION_LIFETIME=SESSION_SECONDS,
         MAX_CONTENT_LENGTH=4 * 1024 * 1024,
     )
@@ -169,6 +193,9 @@ def install(app, accounts, routes, validate):
     def authorize():
         if request.endpoint is None or request.endpoint == "static":
             return
+        if not request.is_secure and (app.config["SESSION_COOKIE_SECURE"] or
+                                      request.remote_addr not in ("127.0.0.1", "::1")):
+            abort(403, "Use the secure HTTPS address for this application.")
         method = "GET" if request.method == "HEAD" else request.method
         required = permissions.get((request.endpoint, method))
         if required not in ("public", "User", "Admin"):
