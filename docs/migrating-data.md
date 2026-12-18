@@ -26,7 +26,64 @@ the inventory must be rebuilt.
 Historical `returns.source_file` values in the main database are provenance.
 They do not need to be rewritten when the archive moves.
 
-## Safe migration procedure
+## Moving a sealed release with reviewed grants
+
+If the active release includes `IRS_GRANT_REVIEW_DB_PATH` and
+`IRS_BASE_GRAPH_DB_PATH`, follow this procedure for the databases. The
+reviewed payment index and compact network overlay also check physical file
+identities. The overlay stores absolute source paths. Changing environment
+variables alone leaves those checks unsatisfied.
+
+1. Record the trusted source manifest's `manifest_sha256` field separately.
+   Copy the sealed manifest, all receipts and eight checkpointed database
+   files to a private staging location. Preserve the exact file bytes and keep
+   them quiescent. Place the six unchanged databases in their final locations.
+   Keep the old installation running independently for rollback.
+2. Prepare two JSON objects mapping names to absolute destination paths.
+   The database keys are `main`, `grants`, `grant_review`, `base_graph`,
+   `graph`, `fac`, `olms` and `screening`. Map `graph` to the original compact
+   overlay copy. The other object must include every key in `receipts`.
+   The source must certify the review pair via `projection` and `network`,
+   `field-index` and `reviewed-graph`, or `field_projection` and `field_network`.
+3. Choose a new output directory under an existing private parent. Provide
+   room for another copy of both reviewed files plus a 3 GiB default margin
+   on the output and temporary filesystems. Use the destination environment.
+
+```bash
+python -B migrate_reviewed_release.py /srv/irs/incoming/candidate.json \
+  --manifest-sha256 "$TRUSTED_MANIFEST_SHA256" \
+  --paths /srv/irs/incoming/database-paths.json \
+  --receipt-paths /srv/irs/incoming/receipt-paths.json \
+  --output /srv/irs/releases/review-2026-12
+python -B release_bundle.py /srv/irs/releases/review-2026-12/candidate.json --show-settings
+```
+
+The utility verifies full file and receipt hashes, the original associations,
+and the portable source metadata for both graphs. It creates new copies of
+`grant-review.sqlite` and `risk_network.db`, changing only the physical
+bindings. It checks all pages outside the SQLite header and binding page
+against the received files. It validates the query readers, dashboard
+counts, payment totals, graph edges and scoring before publishing
+`candidate.json`. That manifest points to all eight local files, identifies
+the source release as its parent, and retains original build receipts and
+inputs as provenance. The source Windows paths in those receipts are historical.
+
+Use the eight settings together after verification. Keep these files in place,
+including their modification times. Use the original sealed build as the
+source for any subsequent move. If verification fails, keep the current
+deployment and diagnose the mismatched inputs. Never edit database stamps
+manually. A release without the required certifications needs a new verified
+review index and overlay through the regular staging workflow.
+
+The XML inventory and original filings are separate. Preserve the relative
+paths, case and hidden `.acquisition` receipts. Configure `IRS_XML_ROOT`,
+`IRS_XML_ACQUISITION_ROOT` and `IRS_XML_INVENTORY_PATH` locally. Check
+downloads from old and recent batches. Run `release_bundle.py` with the
+new manifest, `--app-probe`, representative `--grant` IDs and a new
+`--report` path. Compare the results with the source release before switching
+the service. Regenerate host-specific search caches for indexed speed.
+
+## Standard migration procedure for a single graph
 
 1. Stop database-writing jobs and make a consistent backup of the main database.
    If SQLite WAL mode is active, use SQLite's backup command or checkpoint the
