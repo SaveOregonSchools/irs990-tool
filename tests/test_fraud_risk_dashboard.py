@@ -945,7 +945,7 @@ class FraudRiskDashboardTests(unittest.TestCase):
             mod._fac_detail_text(
                 dict(current, findings_text_status="ok"), [], "narrative"
             ),
-            "No narrative was supplied in the FAC source.",
+            "No matching narrative in the loaded FAC records.",
         )
         historic = {
             "report_id": "historic:2014:1",

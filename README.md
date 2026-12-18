@@ -396,6 +396,10 @@ Credential setup, refresh commands, production-data repair ordering, and the
 first full network-build checklist are consolidated in the
 [fraud/risk operations runbook](docs/fraud-risk-operations.md).
 
+See [Investigating nonprofit filings and public payments](docs/investigating-nonprofits.md)
+for worked examples, the investigator queue checks, records to seek for a
+federal audit finding and the different evidence needed for tax and payment concerns.
+
 ## Ask Database and Ollama
 
 Research mode runs common questions directly against local, read-only sources.

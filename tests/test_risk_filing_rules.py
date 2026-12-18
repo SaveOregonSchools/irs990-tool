@@ -88,6 +88,62 @@ def test_schedule_o_preserves_filer_context_without_automatic_closure():
     assert "Other" not in policy["evidence"] + diversion["evidence"]
 
 
+def test_diversion_amendment_needs_two_explicit_answers_for_one_period():
+    prior = record(filing_id="original", governance={"material_diversion": False})
+    selected = record(amended=True, prior=[prior], governance={"material_diversion": True},
+                      narratives=[dict(reference="Part VIII, line 5", text="Other")])
+    lead, = run(selected)
+    assert "No → Yes" in lead["evidence"] and "Other" not in str(lead["tables"])
+    for changes in (dict(available=False), dict(period_start="2024-02-01"), dict(period_end=None),
+                    dict(governance={}), dict(governance=selected["governance"]), dict(return_type="990EZ")):
+        assert run(dict(selected, prior=[dict(prior, **changes)])) == []
+    assert run(dict(selected, amended=False)) == []
+    assert run(dict(selected, governance={})) == []
+
+
+def test_fundraising_reconciliation_distinguishes_blanks_zero_and_conflicting_totals():
+    row = record(is_501c3=True, fundraising_expenses=0)
+    core = dict(row, professional_fundraising_fees=4000, total_fundraising_expenses=0)
+
+    def checks(form=row, **changes):
+        items = []
+        rules.apply(items, [dict(core, **changes)], {row["filing_id"]: form})
+        return items
+
+    lead, = checks()
+    assert lead["track"] == "Research" and "$4,000" in lead["evidence"]
+    assert lead["tables"][0]["rows"][0]["cells"] == ["$4,000", "$0", "$0"]
+    conflict, = checks(total_fundraising_expenses=1)
+    assert conflict["track"] == "Data quality" and queue.score([conflict])[0] == 0
+    for missing in (None, "", "invalid", -1, float("inf"), float("nan")):
+        assert checks(professional_fundraising_fees=missing) == []
+        assert checks(total_fundraising_expenses=missing) == []
+    for invalid in (dict(fundraising_expenses=None), dict(is_501c3=None), dict(is_501c3=False),
+                    dict(filing_id="other"), dict(available=False), dict(return_type="990EZ")):
+        assert checks(dict(row, **invalid)) == []
+    assert checks(professional_fundraising_fees=0) == []
+
+
+def test_program_share_weights_dollars_checks_continuity_and_never_skips_latest_gap():
+    def annual(year, program, total):
+        return record(year, is_501c3=True, expenses=total, program_expenses=program,
+                      management_expenses=total - program, fundraising_expenses=0)
+
+    first = annual(2022, 80, 100)
+    second = annual(2023, 70, 100)
+    third = annual(2024, 100, 800)
+    lead, = run(third, first, second)
+    assert "25.00%" in lead["evidence"] and lead["event_key"] == "program-share"
+    assert queue.score([lead])[0] == 0
+    assert not run(first, second, annual(2024, 150, 800))
+    assert not run(first, second, third, record(2025, available=False))
+    for change in (dict(expenses=101), dict(fundraising_expenses=None), dict(is_501c3=None),
+                   dict(period_start="2023-01-02"), dict(return_type="990EZ"), dict(ein="987654321")):
+        assert not run(first, dict(second, **change), third)
+    assert not run(first, second)
+    assert not run(first, second, annual(2024, 0, 0))
+
+
 def test_funding_screen_is_specific_and_has_zero_weight():
     row = record(government_grants=1_000_000, revenue=2_000_000, lobbying=False, is_501c3=True, schedule_c=False)
     item, = run(row)

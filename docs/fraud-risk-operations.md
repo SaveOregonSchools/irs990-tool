@@ -9,7 +9,24 @@ PowerShell.
 > finding. Name matches, network links, and external records are investigative
 > leads. Verify identity, dates, source records, and context before escalation.
 
-## Investigator queue, rules version 2.1
+## Investigator queue, rules version 2.2
+
+The [investigation guide](investigating-nonprofits.md) describes the research,
+source limitations and an Oregon pilot. Version 2.2 adds unscored comparisons
+for changed diversion answers, fundraising totals and professional fees, and
+the latest three years of program expenses. The expense checks cover explicit
+501(c)(3) full 990s. The program comparison requires three consecutive
+350–380 day periods and complete allocations. Missing data can prevent a check.
+Review the selected returns and source coverage even when there are no leads.
+
+Federal Audit leads now show the loaded finding records alongside matching
+programs and records to request. Check the report and award references on
+each row. The highlight requires a repeat and either questioned costs or a
+material weakness on the same record. Inconsistent report IDs can exclude a
+finding from both display and scoring. The scoring weights, 28 CSV headers,
+filing selection and stored filing evidence format are unchanged. The rule
+version changes the evidence digest even for existing leads. No rebuild,
+new credential or additional live lookup is needed for these changes.
 
 This section describes the branch and its validation gates. The older deployment
 log below applies to a different release.
