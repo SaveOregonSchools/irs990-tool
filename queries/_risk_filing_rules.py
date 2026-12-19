@@ -6,6 +6,7 @@ No lookup, user data, API call or classification of misconduct belongs here.
 
 from collections import defaultdict
 from datetime import date
+import math
 import re
 
 
@@ -655,6 +656,17 @@ def _interested_groups(items, row):
                         i["evidence"] += " Reported parties include " + ", ".join(names[:4]) + "."
 
 
+def _part_vi_excerpt(row, line):
+    notes = []
+    for note in row.get("narratives") or []:
+        reference = note.get("reference") or ""
+        text = " ".join((note.get("text") or "").split())
+        if text and re.search(rf"\bPART\s+VI\b[^\d]*?\bLINE\s*{line}\b", reference, re.I):
+            notes.append(text)
+    excerpt = " ".join(notes)
+    return excerpt if len(excerpt) <= 300 else excerpt[:300].rsplit(" ", 1)[0] + "…"
+
+
 def _oversight_narratives(items, row):
     # Quote the filer in context without inferring approval, recovery or closure.
     for item in items:
@@ -665,17 +677,44 @@ def _oversight_narratives(items, row):
             follow_up = "Check executive pay approvals, comparisons, recusals and board minutes."
         elif item.get("title") == "Material diversion or misuse reported":
             line = "5"
-            follow_up = "Verify any reported recovery or corrective action against supporting records."
+            item["why"] = "Part VI line 5 concerns the discovery year. The filer may be the victim."
+            item["alternative"] = ("A later return may describe the same event or correct a checkbox. "
+                                   "Repeated answers alone cannot establish separate incidents.")
+            item["next_step"] = ("Check the full Schedule O, adjacent filings and amendments. Record the date "
+                                 "of discovery, gross amount, insurance or restitution and remediation separately.")
+            follow_up = "Check reported recoveries against supporting records."
         else:
             continue
-        for note in row.get("narratives") or []:
-            ref = (note.get("reference") or "").upper()
-            text = " ".join((note.get("text") or "").split())
-            if text and re.search(rf"\bPART\s+VI\b[^\d]*?\bLINE\s*{line}\b", ref):
-                excerpt = text if len(text) <= 300 else text[:300].rsplit(" ", 1)[0] + "…"
-                item["evidence"] += f' Schedule O, Part VI line {line}, filer statement — “{excerpt}”'
-                item["next_step"] += " " + follow_up
-                break
+        excerpt = _part_vi_excerpt(row, line)
+        if excerpt:
+            item["evidence"] += f' Schedule O, Part VI line {line}, filer statement — “{excerpt}”'
+            item["next_step"] += " " + follow_up
+        elif line == "5":
+            item["evidence"] += " No matching Schedule O line reference located in loaded text."
+
+
+def _diversion_amendment(items, row):
+    """Retain a changed disclosure even when the selected answer is now No."""
+    if not row.get("amended"):
+        return
+    versions = [*_versions(row), row]
+    answers = [(v.get("governance") or {}).get("material_diversion") for v in versions]
+    selected = answers[-1]
+    if not isinstance(selected, bool) or not any(isinstance(a, bool) and a != selected for a in answers[:-1]):
+        return
+    details = [_line(v, _answer(a), _part_vi_excerpt(v, "5") or "No matching line reference located")
+               for v, a in zip(versions, answers)]
+    _add(items, versions, "diversion-amendment", "Medium", "Governance",
+         "An amendment changed the diversion disclosure",
+         f"{row['tax_year']} Part VI line 5 · available versions, selected return last · "
+         + " → ".join(map(_answer, answers)) + ".",
+         "The answers differ within one reporting period. The question concerns discovery during that year.",
+         "Read all available versions and the full Schedule O amendment explanation. Check the discovery date, "
+         "gross amount, recoveries and corrective actions separately.",
+         "A corrected checkbox, a revised assessment or a change in the discovery year can explain the difference.",
+         "Document which answer the records support. Check other years for the same event before counting incidents.",
+         track="Research", guidance=[_FORM_GUIDE],
+         tables=[_table("Same period · Part VI line 5", ["Diversion discovered?", "Schedule O excerpt"], details)])
 
 
 def _amendment(items, row):
@@ -809,6 +848,90 @@ def _program_costs(items, rows):
                             ["Program", "Management", "Fundraising", "Program share"], amounts)])
 
 
+def _reported_cost(value):
+    return type(value) in (int, float) and math.isfinite(value) and value >= 0
+
+
+def _fundraising(items, row, core):
+    """Compare the selected return's summary with its own Part IX allocation."""
+    if row.get("is_501c3") is not True:
+        return
+    fees = core.get("professional_fundraising_fees")
+    summary = core.get("total_fundraising_expenses")
+    allocated = row.get("fundraising_expenses")
+    if not (_reported_cost(summary) and _reported_cost(allocated)):
+        return
+    if not _reported_cost(fees):
+        fees = None
+    mismatch = summary != allocated
+    if not mismatch and (fees is None or fees <= allocated):
+        return
+    table = _table("Fundraising · Parts I and IX",
+                   ["I 16a · Professional fees", "I 16b · Fundraising", "IX 25(D) · Fundraising"],
+                   [_line(row, _money(fees), _money(summary), _money(allocated))])
+    if mismatch:
+        _add(items, [row], "fundraising-total", "Low", "Data Quality",
+             "Two fundraising totals disagree",
+             f"Part I line 16b reports {_money(summary)} and Part IX line 25(D) reports {_money(allocated)}.",
+             "These lines should report the same total. The fee comparison is on hold.",
+             "Check both amounts in the filed return, the source XML and any amendment.",
+             "An extraction problem or a transcription error could explain the difference.",
+             "Verify the same version and reconcile the two totals before reviewing fee allocations.",
+             track="Data quality", tables=[table], guidance=[_FORM_GUIDE])
+        return
+    _add(items, [row], "fundraising-fees", "Low", "Financial",
+         "Professional fees exceed reported fundraising expenses",
+         f"Part I line 16a reports {_money(fees)} in professional fundraising fees. "
+         f"Lines I 16b and IX 25(D) both report {_money(allocated)}, a difference of {_money(fees - allocated)}.",
+         "Professional fundraising costs usually contribute to total fundraising expense.",
+         "Trace Part IX lines 5, 6 and 11e across columns. Compare the contracts, invoices and "
+         "Schedule G Part I if applicable with state campaign reports.",
+         "Joint costs, offsets, bundled services or differences in classification may explain the amounts.",
+         "Reconcile the professional services and expense allocations to the ledger. Check for corrections.",
+         track="Research", tables=[table], guidance=[_FORM_GUIDE, _guidance("G")])
+
+
+def _program_share(items, years, full):
+    """Use only the latest three selected returns. Never slide past a coverage gap."""
+    if len(full) < 3:
+        return
+    window = full[-3:]
+    latest = sorted(years, key=lambda y: y.get("tax_year") or 0)[-3:]
+    if ([r["filing_id"] for r in window] != [y.get("filing_id") for y in latest]
+            or len({r["ein"] for r in window}) != 1
+            or len({r["tax_year"] for r in window}) != 3
+            or not all(_adjacent(a, b) for a, b in zip(window, window[1:]))):
+        return
+    details = []
+    program = total = 0
+    for r in window:
+        amounts = [r.get(k) for k in ("program_expenses", "management_expenses", "fundraising_expenses")]
+        if (r.get("is_501c3") is not True or not all(map(_reported_cost, amounts))
+                or not sum(amounts) or sum(amounts) != r.get("expenses")):
+            return
+        program += amounts[0]
+        total += r["expenses"]
+        details.append(_line(r, *map(_money, amounts), _money(r["expenses"]), _share(amounts[0], r["expenses"])))
+    if 10 * program >= 3 * total:
+        return
+    share = f"{program / total:.2%}"
+    if share == "30.00%":
+        share = "just under 30%"
+    _add(items, window, "program-share", "Low", "Financial",
+         "Program services accounted for under 30% of three years of expenses",
+         f"Combined program expenses were {_money(program)} of {_money(total)} ({share}) in {_years(window)}.",
+         "The screen divides combined program expenses by combined expenses. Larger spending years carry more weight.",
+         "Compare service volumes, affiliate payments, fundraising agreements, allocation methods and audit notes.",
+         "Startup costs, shared programs, restricted funds or a campaign for a future project can affect the ratio.",
+         "Reconcile the three years to service records and audited statements. Check jurisdiction and exceptions separately.",
+         track="Research", guidance=[_FORM_GUIDE],
+         priority_reason=f"Program spending of {_money(program)} divided by {_money(total)} was {share}. "
+                         "The percentage alone cannot establish effectiveness, "
+                         "eligibility for tax deductions or legal compliance.",
+         tables=[_table("Part IX line 25 allocations reconciled to Part I line 18",
+                        ["Program", "Management", "Fundraising", "Expenses", "Program share"], details)])
+
+
 def _adjustments(items, rows):
     changes = [r for r in rows if abs(r.get("prior_adjustment") or 0) >= 50_000]
     if not changes:
@@ -855,10 +978,14 @@ def apply(indicators, years, evidence, *, grant_consistency=None):
         _amendment(indicators, r)
     _loans(indicators, records)
     full = [r for r in records if r.get("return_type") == "990"]
+    core = {y.get("filing_id"): y for y in years}
     for r in full:
         _grant_detail(indicators, r, grant_consistency or {})
         _business_links(indicators, r)
         _oversight_narratives(indicators, r)
+        _diversion_amendment(indicators, r)
+        _fundraising(indicators, r, core[r["filing_id"]])
+    _program_share(indicators, years, full)
     _aid_history(indicators, full)
     _ownership(indicators, full)
     _audit_and_board(indicators, full)

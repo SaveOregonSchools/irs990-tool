@@ -146,6 +146,57 @@ def lookup(db):
     return evidence.load(db, EIN, years)[years[0]["filing_id"]]
 
 
+def test_investigator_comparisons_from_import_to_queue_and_export(db, tmp_path):
+    from queries import _risk_evidence, _risk_filing_rules, _risk_queue
+
+    def form(answer, fees):
+        return f"""<Organization501c3Ind>X</Organization501c3Ind>
+        <MaterialDiversionOrMisuseInd>{answer}</MaterialDiversionOrMisuseInd>
+        <CYTotalProfFndrsngExpnsAmt>{fees}</CYTotalProfFndrsngExpnsAmt>
+        <CYTotalFundraisingExpenseAmt>0</CYTotalFundraisingExpenseAmt>
+        <CYTotalExpensesAmt>50000</CYTotalExpensesAmt>
+        <TotalFunctionalExpensesGrp><TotalAmt>50000</TotalAmt>
+          <ProgramServicesAmt>10000</ProgramServicesAmt><ManagementAndGeneralAmt>40000</ManagementAndGeneralAmt>
+          <FundraisingAmt>0</FundraisingAmt></TotalFunctionalExpensesGrp>"""
+
+    earlier = tmp_path / "202500000000000001_public.xml"
+    selected = tmp_path / "202500000000000002_public.xml"
+    note = """<IRS990ScheduleO><SupplementalInformationDetail>
+      <FormAndLineReferenceDesc>Form 990, Part VI, Section A, Line 5</FormAndLineReferenceDesc>
+      <ExplanationTxt>Recovery &lt;pending&gt;.</ExplanationTxt>
+      </SupplementalInformationDetail></IRS990ScheduleO>"""
+    ingest(db, {
+        earlier: xml(form(1, 99999), note),
+        selected: xml("<AmendedReturnInd>X</AmendedReturnInd>" + form(0, 4100), month=2),
+        tmp_path / "202400000000000001_public.xml": xml(form(0, 0), year=2023),
+        tmp_path / "202300000000000001_public.xml": xml(form(0, 0), year=2022),
+    })
+    db.execute("PRAGMA query_only=ON")
+    years = core.timeline(EIN)
+    records = evidence.load(db, EIN, years)
+    items = []
+    _risk_filing_rules.apply(items, years, records)
+    score, leads = _risk_queue.prepare(items, years, _risk_evidence.filing_index(db, records))
+    assert score == 0 and all(lead["track"] == "Research" for lead in leads)
+    by_rule = {lead["event_key"]: lead for lead in leads}
+    assert set(by_rule) == {"diversion-amendment", "fundraising-fees", "program-share"}
+    assert by_rule["diversion-amendment"]["filing_ids"] == [earlier.stem, selected.stem]
+    assert by_rule["fundraising-fees"]["filing_ids"] == [selected.stem]
+    assert by_rule["program-share"]["years"] == [2024, 2023, 2022]
+    report = dict(ein=EIN, org_name="Filer", leads=leads)
+    for printed in (False, True):
+        html = _risk_queue.render(report, print_mode=printed)
+        assert "Recovery &lt;pending&gt;." in html and "Recovery <pending>" not in html
+        assert "$4,100" in html and "$99,999" not in html and "20.00%" in html
+        assert "IRS referral guidance" in html and "31 USC § 3729" in html
+    exported = [dict(zip(_risk_queue.HEADERS, row, strict=True)) for row in _risk_queue.export(report)]
+    assert len(exported) == 3
+    change = next(row for row in exported if row["lead_id"] == by_rule["diversion-amendment"]["lead_id"])
+    assert "Yes → No" in change["evidence"] and "Recovery <pending>" in change["evidence_by_period"]
+    assert "No matching line reference located" in change["evidence_by_period"]
+    assert len(change["sources"].split()) == 2
+
+
 def test_full_import_preserves_source_lines_and_individual_aid_without_creating_recipient_matches(db, tmp_path):
     path = tmp_path / "001_public.xml"
     ingest(db, {path: xml(FULL, SCHEDULES)})

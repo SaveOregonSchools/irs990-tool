@@ -9,7 +9,7 @@ import re
 from queries import _risk_evidence, _risk_filing_rules
 
 
-VERSION = "2.1"
+VERSION = "2.2"
 TRACKS = ("Investigate", "Research", "Data quality", "Resolved")
 ROUTES = {"Data Quality": "Data quality", "Disclosure Context": "Research",
           "External Lead": "Research", "External Coverage": "Research"}
@@ -72,6 +72,8 @@ def _allocations(groups):
         note = f"{weight} base points"
         if bonus:
             note += f" plus {bonus} for recurrence"
+            if group[0]["title"] == "Material diversion or misuse reported":
+                note += " across disclosure years, which may describe the same incident"
         if value < weight + bonus:
             limit = "30-point category" if remaining <= 100 - total else "100-point overall"
             note += f", limited to {value} by the {limit} cap"
@@ -356,6 +358,34 @@ def render(report, print_mode=False):
       <p class="panel-footnote">Priority guides follow-up. Confidence describes the underlying observation.
       Neither measures the likelihood of wrongdoing. Signed dates come from filing headers when available.
       Points show each lead’s contribution after grouping and caps. A dash means no additional points.</p>
+      <details class="rq-original" {'open' if print_mode else ''}>
+        <summary>How to verify a lead before a referral or legal review</summary>
+        <div class="rq-detail">
+          <p>Save the filing ID, version, page or line and date. Separate what each source says from your
+          inference. Look for an amendment, a different entity, timing differences or an authorized exception.
+          Record contrary evidence and what you still need.</p>
+          <div class="rq-columns">
+            <div><b>Tax-exempt organization concern</b>
+              <p>Identify the specific tax issue, period, parties and amounts. Compare the applicable instructions,
+              original records and independent evidence. Keep the filer’s explanation with the discrepancy.</p>
+              <a href="https://www.irs.gov/charities-non-profits/irs-complaint-process-tax-exempt-organizations"
+                 target="_blank" rel="noopener noreferrer">IRS referral guidance</a>
+            </div>
+            <div><b>Federal payment concern</b>
+              <p>Trace the funding to a particular request for payment. Which statement was inaccurate?
+              What did the submitter know then? Why would it affect payment? Check invoices, service records,
+              corrections and the agency’s response. The federal False Claims Act excludes tax-code filings.</p>
+              <a href="https://www.law.cornell.edu/uscode/text/31/3729" target="_blank"
+                 rel="noopener noreferrer">31 USC § 3729</a> ·
+              <a href="https://www.law.cornell.edu/uscode/text/31/3730" target="_blank"
+                 rel="noopener noreferrer">§ 3730</a>
+            </div>
+          </div>
+          <p>If considering a private False Claims Act suit, seek confidential legal advice before publicizing
+          allegations. Public disclosures, prior suits and sealing rules may affect your options.
+          This report makes no referral.</p>
+        </div>
+      </details>
       {''.join(blocks)}
     </section>"""
 

@@ -2626,6 +2626,8 @@ def _single_audit_threshold(fiscal_year_start) -> Optional[int]:
 
 def _fac_report_issue_labels(report: Dict) -> Tuple[List[str], List[str]]:
     general = report.get("general") or {}
+    if report.get("report_id") and general.get("report_id") and not _fac_same_report(report, general):
+        return [], []
     high = []
     medium = []
     general_flags = [
@@ -2638,6 +2640,8 @@ def _fac_report_issue_labels(report: Dict) -> Tuple[List[str], List[str]]:
         if general.get(field) is True:
             (high if level == "high" else medium).append(label)
     for finding in report.get("findings") or []:
+        if not _fac_same_report(report, finding):
+            continue
         for field, label, level in [
             ("is_modified_opinion", "modified opinion", "high"),
             ("is_material_weakness", "finding with material weakness", "high"),
@@ -2666,13 +2670,7 @@ def _external_indicators(external: Dict, years: List[Dict]) -> List[Dict]:
             audit_year = general.get("audit_year") or _text(general.get("fy_end_date"))[:4]
             primary = report.get("ein_match") == "primary_ein"
             match_label = "primary EIN" if primary else "additional or unconfirmed EIN"
-            repeats = []
-            for finding in _fac_finding_groups([report]):
-                if "Repeat finding" not in finding["flags"]:
-                    continue
-                awards = ", ".join(finding["award_references"]) or "unidentified"
-                status = "plan on file" if any(finding["actions"]) else "plan not in loaded detail"
-                repeats.append(f"{finding['reference'] or 'unnumbered'} (award {awards}, {status})")
+            trace, repeats = _fac_finding_trace(report)
             repeat_text = " Repeat findings " + ", ".join(repeats) + "." if repeats else ""
             report_id = general.get("report_id") or report.get("report_id")
             indicators.append(_indicator(
@@ -2683,8 +2681,8 @@ def _external_indicators(external: Dict, years: List[Dict]) -> List[Dict]:
                 f"FAC report {report_id or 'ID unavailable'} matched the {match_label}. "
                 f"Federal awards expended were {_money(general.get('total_amount_expended')) or 'not stated'}. "
                 f"Reported issues include {', '.join(issues)}.{repeat_text}",
-                "FAC findings are direct audit evidence, but their scope, remediation status, and entity coverage require reading the report and corrective-action plan.",
-                "Review finding text, questioned-cost support, repeat-finding references, corrective actions, and the linked federal programs.",
+                "An audit can cover several entities. Confirm which entity and program each finding concerns.",
+                "Read the findings and corrective actions. Request the agency or pass-through entity’s management decision on each finding.",
             ))
             indicators[-1].update(
                 report_id=report_id or str(audit_year), track="Investigate" if primary else "Research",
@@ -2697,6 +2695,13 @@ def _external_indicators(external: Dict, years: List[Dict]) -> List[Dict]:
                 alternative="A consolidated report may cover other entities. A plan may have been completed since the audit.",
                 resolution="Match the program and finding to this entity. Check subsequent reports for implementation and closure.",
             )
+            if trace:
+                indicators[-1]["tables"].append(trace)
+                indicators[-1]["explanations"] = [
+                    ("Reading the audit", "This table may omit rows. Verify each award reference in the full report. "
+                     "The Assistance Listing Number (ALN) identifies a program. "
+                     "Questioned costs require review. Total expenditures do not measure loss."),
+                ]
     elif fac.get("status") == "no_match":
         for row in years:
             threshold = _single_audit_threshold(row.get("period_start"))
@@ -4303,6 +4308,32 @@ _FAC_REQUIREMENT_LABELS = {
 }
 _FAC_MIGRATION_SENTINEL = "GSA_MIGRATION"
 
+_FAC_RECORDS = {
+    "A": "Approved activities and delivery logs",
+    "B": "Invoices, payroll and cost allocations",
+    "C": "Draw requests, bank dates and disbursement records",
+    "E": "Eligibility criteria and redacted determinations",
+    "F": "Asset register and disposition approvals",
+    "G": "Matching contributions and supporting ledgers",
+    "H": "Award dates, extensions and service dates",
+    "I": "Bids, conflict disclosures and exclusion checks",
+    "J": "Program receipts and their allocation",
+    "L": "Submitted reports and ledger reconciliations",
+    "M": "Subaward agreements and monitoring reports",
+    "N": "Program-specific terms and compliance tests",
+}
+
+
+def _fac_value(value: object) -> str:
+    raw = _text(value).strip()
+    return "" if raw.upper().replace("_", "") in {"GSAMIGRATION", "N/A", "NA", "UNKNOWN", "NONE", "NULL", "-"} else raw
+
+
+def _fac_requirement_codes(value: object) -> List[str]:
+    compact = re.sub(r"\bAND\b", "", _fac_value(value).upper())
+    compact = re.sub(r"[\s,;/+&|\-]+", "", compact)
+    return list(dict.fromkeys(compact)) if all(code in _FAC_REQUIREMENT_LABELS for code in compact) else []
+
 
 def _fac_requirement_text(value: object) -> str:
     raw = _text(value).strip()
@@ -4311,10 +4342,8 @@ def _fac_requirement_text(value: object) -> str:
     upper = raw.upper()
     if upper.replace("_", "") == _FAC_MIGRATION_SENTINEL.replace("_", ""):
         return "Not available in the migrated FAC record"
-    compact = re.sub(r"\bAND\b", "", upper)
-    compact = re.sub(r"[\s,;/+&|\-]+", "", compact)
-    if compact and all(code in _FAC_REQUIREMENT_LABELS for code in compact):
-        codes = list(dict.fromkeys(compact))
+    codes = _fac_requirement_codes(raw)
+    if codes:
         return "; ".join(f"{code} — {_FAC_REQUIREMENT_LABELS[code]}" for code in codes)
     return raw
 
@@ -4356,7 +4385,68 @@ def _fac_detail_text(report: Dict, values: List[str], detail_kind: str) -> str:
     if status == "not_requested":
         return "Not loaded in this bounded dashboard summary."
     label = "narrative" if detail_kind == "narrative" else "corrective-action plan"
-    return f"No {label} was supplied in the FAC source."
+    return f"No matching {label} in the loaded FAC records."
+
+
+def _fac_same_report(report: Dict, item: Dict) -> bool:
+    general_id = _fac_value((report.get("general") or {}).get("report_id"))
+    report_id = _fac_value(report.get("report_id")) or general_id
+    return bool(report_id and (not general_id or general_id == report_id)
+                and _text(item.get("report_id") or report_id).strip() == report_id)
+
+
+def _fac_program(awards: Dict[str, List[Dict]], reference: str) -> str:
+    candidates = awards.get(reference) or []
+    if not candidates:
+        return "Program unresolved in loaded records"
+    if len(candidates) != 1:
+        return "Ambiguous award reference"
+    award = candidates[0]
+    listing = f"{_fac_value(award.get('federal_agency_prefix'))}.{_fac_value(award.get('federal_award_extension'))}"
+    name = _fac_value(award.get("federal_program_name"))
+    aln = f"ALN {listing}" if re.fullmatch(r"[0-9]{2}\.[0-9]{3}[A-Za-z]?", listing) else "ALN unavailable"
+    return f"{aln} · {name or 'Program name unavailable'}"
+
+
+def _fac_finding_trace(report: Dict) -> Tuple[Dict, List[str]]:
+    """Keep linked programs, flags and follow-up records on the original finding row."""
+    general = report.get("general") or {}
+    report_id = _text(general.get("report_id") or report.get("report_id"))
+    awards = defaultdict(list)
+    # Historic award rows can contain a finding number in place of an award reference.
+    year = _num(general.get("audit_year"))
+    historic = general.get("source_era") == "historic" or report_id.casefold().startswith("historic:") or 0 < year <= 2015
+    if not historic:
+        for award in report.get("federal_awards") or []:
+            reference = _fac_value(award.get("award_reference"))
+            if re.fullmatch(r"AWARD-[0-9]{4,5}", reference) and _fac_same_report(report, award):
+                awards[reference].append(award)
+
+    rows, repeats = [], []
+    for group in _fac_finding_groups([report]):
+        for finding, reference, flags in group["records"]:
+            requirement = finding.get("type_requirement")
+            documents = [_FAC_RECORDS[c] for c in _fac_requirement_codes(requirement) if c in _FAC_RECORDS]
+            program = "Historic award link unavailable" if historic else _fac_program(awards, reference)
+            flags_text = ", ".join(flags) or "No selected flags supplied"
+            marks = {}
+            if finding.get("is_repeat_finding") is True:
+                plan = "plan on file" if any(map(_fac_value, group["actions"])) else "plan not in loaded detail"
+                repeats.append(f"{group['reference']} (award {reference or 'unidentified'}, {plan})")
+                prior = _fac_value(finding.get("prior_finding_ref_numbers"))
+                if prior and prior.upper() not in {"Y", "N"}:
+                    flags_text += f" · Prior {prior}"
+                if finding.get("is_questioned_costs") is True or finding.get("is_material_weakness") is True:
+                    marks[1] = "check"
+            rows.append(dict(label=group["reference"], marks=marks, cells=[
+                f"{reference or 'Award reference unavailable'} · {program}", flags_text,
+                _fac_requirement_text(requirement), " · ".join(documents) or "Finding criteria and supporting records",
+            ]))
+    if not rows:
+        return {}, []
+    return dict(title="Findings by program · loaded FAC records", first_column="Finding",
+                columns=["Award reference and program", "Flags on this record", "Requirement", "Records to request"],
+                rows=rows), repeats
 
 
 def _fac_finding_groups(reports: List[Dict]) -> List[Dict]:
@@ -4364,41 +4454,32 @@ def _fac_finding_groups(reports: List[Dict]) -> List[Dict]:
     for report in reports:
         text_by_ref: Dict[str, List[str]] = defaultdict(list)
         action_by_ref: Dict[str, List[str]] = defaultdict(list)
-        for item in report.get("findings_text") or []:
-            text_by_ref[_text(item.get("finding_ref_number"))].append(_text(item.get("finding_text")))
-        for item in report.get("corrective_action_plans") or []:
-            action_by_ref[_text(item.get("finding_ref_number"))].append(_text(item.get("planned_action")))
+        for items, target, field in (
+            ("findings_text", text_by_ref, "finding_text"),
+            ("corrective_action_plans", action_by_ref, "planned_action"),
+        ):
+            for item in report.get(items) or []:
+                reference = _fac_value(item.get("finding_ref_number"))
+                if reference and _fac_same_report(report, item):
+                    target[reference].append(_text(item.get(field)))
 
         report_groups: Dict[object, Dict] = {}
-        for finding in report.get("findings") or []:
-            reference = _text(finding.get("reference_number")).strip()
-            award_reference = _text(finding.get("award_reference")).strip()
-            if reference:
-                key: object = ("reference", reference)
-            elif award_reference:
-                key = ("award", award_reference)
-            else:
-                key = (
-                    "content",
-                    _text(finding.get("type_requirement")),
-                    *(finding.get(field) for field in [
-                        "is_modified_opinion",
-                        "is_material_weakness",
-                        "is_significant_deficiency",
-                        "is_questioned_costs",
-                        "is_repeat_finding",
-                        "is_other_findings",
-                    ]),
-                )
+        for index, finding in enumerate(report.get("findings") or []):
+            if not _fac_same_report(report, finding):
+                continue
+            reference = _fac_value(finding.get("reference_number"))
+            award_reference = _fac_value(finding.get("award_reference"))
+            # A shared award or missing ID cannot establish that two findings are the same.
+            key = reference or index
             group = report_groups.setdefault(key, {
                 "report": report,
-                "reference": reference or award_reference,
+                "reference": reference or "Unnumbered",
                 "source_count": 0,
+                "records": [],
                 "award_references": [],
                 "requirements": [],
-                "flags": [],
-                "narratives": text_by_ref.get(reference) or [],
-                "actions": action_by_ref.get(reference) or [],
+                "narratives": text_by_ref.get(key) or [],
+                "actions": action_by_ref.get(key) or [],
             })
             group["source_count"] += 1
             if award_reference and award_reference not in group["award_references"]:
@@ -4406,16 +4487,16 @@ def _fac_finding_groups(reports: List[Dict]) -> List[Dict]:
             requirement = _fac_requirement_text(finding.get("type_requirement"))
             if requirement not in group["requirements"]:
                 group["requirements"].append(requirement)
-            for field, label in [
+            flags = [label for field, label in [
                 ("is_modified_opinion", "Modified opinion"),
                 ("is_material_weakness", "Material weakness"),
                 ("is_significant_deficiency", "Significant deficiency"),
                 ("is_questioned_costs", "Questioned costs"),
                 ("is_repeat_finding", "Repeat finding"),
+                ("is_other_matters", "Other matters"),
                 ("is_other_findings", "Other finding"),
-            ]:
-                if finding.get(field) is True and label not in group["flags"]:
-                    group["flags"].append(label)
+            ] if finding.get(field) is True]
+            group["records"].append((finding, award_reference, flags))
         groups.extend(report_groups.values())
     return groups
 
@@ -4434,12 +4515,17 @@ def _fac_finding_rows(reports: List[Dict]) -> str:
             linked_detail = f'<div class="muted">{source_count} source records consolidated</div>'
         else:
             linked_detail = ""
+        flags_by_record = [
+            (f"{_h(reference or 'Unknown award')} · " if source_count > 1 else "")
+            + _h(", ".join(flags) or "Finding reported")
+            for _, reference, flags in group["records"]
+        ]
         rows.append(f"""
         <tr>
           <td>{_h(general.get('audit_year'))}{_fac_report_pdf_detail(report)}</td>
           <td>{_h(group.get('reference'))}{linked_detail}</td>
           <td>{_h('; '.join(group['requirements']))}</td>
-          <td>{_h(', '.join(group['flags']) if group['flags'] else 'Finding reported')}</td>
+          <td>{'<br>'.join(flags_by_record)}</td>
           <td>{_h(_fac_detail_text(report, group['narratives'], 'narrative'))}</td>
           <td>{_h(_fac_detail_text(report, group['actions'], 'corrective_action'))}</td>
         </tr>
@@ -4650,7 +4736,15 @@ def _external_candidate_sections(external: Dict) -> str:
 def _external_panel(external: Dict, mode: str) -> str:
     fac = external.get("fac") or {}
     usaspending = external.get("usaspending") or {}
-    reports = fac.get("reports") or []
+    reports = []
+    omitted = 0
+    for report in fac.get("reports") or []:
+        awards = report.get("federal_awards") or []
+        # Preserve standalone award summaries when no identifiers are present.
+        visible = [a for a in awards if not a.get("report_id") or _fac_same_report(report, a)]
+        omitted += len(awards) - len(visible)
+        omitted += sum(not _fac_same_report(report, f) for f in report.get("findings") or [])
+        reports.append(dict(report, federal_awards=visible))
     audit_rows = _fac_audit_rows(reports)
     finding_count = len(_fac_finding_groups(reports))
     finding_rows = _fac_finding_rows(reports)
@@ -4659,6 +4753,7 @@ def _external_panel(external: Dict, mode: str) -> str:
     if reports:
         fac_details = f"""
         <h4>Federal Audit Clearinghouse</h4>
+        {f'<p class="panel-footnote">{omitted} rows omitted because audit report IDs were unavailable or inconsistent.</p>' if omitted else ''}
         <p class="panel-footnote">Single Audit applicability is based on federal awards <b>expended</b>, not grants received or Form 990 government-grant revenue. The threshold is $750,000 for fiscal years beginning before October 1, 2024, and $1,000,000 thereafter.</p>
         <div class="table-scroll"><table class="risk-table external-audit-table"><thead><tr><th>Audit year / period</th><th>Federal expenditures</th><th>Period threshold</th><th>Audit type</th><th>Selected issues</th><th>EIN match / report</th></tr></thead><tbody>{audit_rows}</tbody></table></div>
         {f'''<details open><summary><b>Audit findings ({finding_count})</b></summary>
@@ -4669,7 +4764,7 @@ def _external_panel(external: Dict, mode: str) -> str:
             </details>
           </div>
           <div class="table-scroll"><table class="risk-table external-findings-table"><thead><tr><th>Year</th><th>Reference / linked awards</th><th>Requirement</th><th>Flags</th><th>Finding narrative</th><th>Corrective action</th></tr></thead><tbody>{finding_rows}</tbody></table></div>
-        </details>''' if finding_rows else '<p class="empty-note">No FAC finding rows were returned for these reports.</p>'}
+        </details>''' if finding_rows else '<p class="empty-note">No matched findings in the loaded FAC records.</p>'}
         {f'<details open><summary><b>Largest federal programs ({sum(len(r.get("federal_awards") or []) for r in reports)})</b></summary>{_federal_program_note(usaspending)}<div class="table-scroll"><table class="risk-table"><thead><tr><th>Year</th><th>Assistance listing</th><th>Program</th><th>Expended</th><th>Major</th><th>Opinion</th><th>Findings</th></tr></thead><tbody>{award_rows}</tbody></table></div></details>' if award_rows else ''}
         """
     elif fac.get("status") == "no_match":
