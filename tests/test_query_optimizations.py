@@ -181,7 +181,8 @@ def test_state_year_index_preserves_selected_filings_and_chunk_limits():
                                   [], project=False, limit=2)) == [(2,), (5,)]
 
 
-def test_ask_sql_preview_preserves_complete_export_and_query_guard(tmp_path, monkeypatch):
+def test_ask_sql_preview_preserves_complete_export_and_query_guard(tmp_path, monkeypatch, signed_in_admin):
+    import app
     from queries import ask_database as ask
     db_path = tmp_path / "data.db"
     with closing(sqlite3.connect(db_path)) as db:
@@ -192,10 +193,10 @@ def test_ask_sql_preview_preserves_complete_export_and_query_guard(tmp_path, mon
     sql = "SELECT ein FROM returns ORDER BY ein LIMIT 3"
     monkeypatch.setattr(ask, "_call_ollama", lambda *a: (calls.append(a) or ("ok", sql)))
     form = dict(question="Example", model="fixture", _limit="1", sql_mode="generate")
-    app = Flask(__name__)
-    with app.test_request_context("/"):
+    with app.app.test_client() as client:
+        assert client.get("/").status_code == 200
         assert ask.run(form)[1] == [(sql, "1")]
-    with app.test_request_context("/export"):
+        assert client.get("/export").status_code == 302
         assert ask.export_headers(form) == ["ein"]
         assert list(ask.export_rows(form)) == [("1",), ("2",), ("3",)]
     assert len(calls) == 1

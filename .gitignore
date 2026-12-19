@@ -9,6 +9,10 @@ venv/
 
 # Environment variables / secrets
 .env
+.local/
+*.key
+*.whl
+*.private.json
 # Authentication belongs outside every checkout, including backup snapshots.
 accounts.sqlite3*
 

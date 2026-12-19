@@ -53,8 +53,8 @@ every IRS form and schedule.
 - Optional: the original XML collection for filing downloads and future updates
 - Optional: Ollama for Ask Database and AI-assisted grant matching
 
-Python dependencies are in `requirements.txt`. Development and test dependencies
-are in `requirements-dev.txt`.
+Python dependencies are in `requirements.txt`. Protected installations also
+need the [UserMgr client and proxy configuration](docs/accounts.md).
 
 ## Install
 
@@ -79,7 +79,7 @@ python -m pip install -r requirements.txt
 cp .env.example .env
 ```
 
-Edit `.env` for the machine. At minimum, identify the main database. Configure
+Edit `.env` for the machine. Choose an access mode and identify the main database. Configure
 the XML settings if you want source-file inventory or filing downloads:
 
 ```text
@@ -108,6 +108,10 @@ Place an existing database at `db/irs990.db`, or use any other location through
 
 | Setting | Purpose | Default |
 |---|---|---|
+| `IRS_ACCESS_MODE` | `standalone` for an unrestricted personal console or `usermgr` for protected access. | Access denied |
+| `IRS_USERMGR_ORIGIN` | UserMgr HTTPS origin for account links and revalidation. Required in protected mode. | None |
+| `IRS_APP_ORIGIN` | Exact browser-facing IRS990 HTTPS origin without a path. Required in protected mode. | None |
+| `IRS_USERMGR_RECHECK_KEY_FILE` | Absolute path of the private IRS990 recheck key. Required in protected mode. | None |
 | `IRS_DB_PATH` | Main application SQLite database. | `db/irs990.db` |
 | `IRS_XML_ROOT` | Machine-local root of the original XML tree. | None |
 | `IRS_XML_INVENTORY_PATH` | XML source inventory sidecar. | `db/irs990_sources.db` |
@@ -160,13 +164,19 @@ data was used.
 
 ## Run the web app
 
-Initialize the first Admin privately, once, before signing in. The command
-prompts in your terminal. Use your own login name in place of `YOUR_LOGIN`.
-See [Accounts and safe deployment](docs/accounts.md) for the account directory,
-recovery, shared identities and proxy requirements.
+Choose one mode. Missing or invalid settings block access.
+
+**Protected installations** use `IRS_ACCESS_MODE=usermgr`. Follow the
+[UserMgr setup, registration and verification guide](docs/accounts.md).
+Serve `/irs990/` through the authorizing HTTPS proxy and private Gunicorn
+socket. For upgrades, [reconcile identities and grants](docs/identity-migration.md)
+before cutover. IRS990 has no local login or recovery command.
+
+**Personal installations** can set `IRS_ACCESS_MODE=standalone` in their private
+`.env`. Anyone able to reach the local console gets all Admin functions.
+Use only on a trusted single-user machine. Start it with
 
 ```powershell
-python -m access init YOUR_LOGIN
 python app.py
 ```
 
@@ -179,11 +189,8 @@ buttons save the layout preference in this browser. All module links work withou
 JavaScript. Deploy `access/`, `templates/` and `static/` alongside the Python modules, including when
 the application is mounted under a URL prefix.
 
-`python app.py` starts Flask's development server. A shared Linux deployment
-should import `app:app` through a production WSGI server behind a dedicated
-HTTPS origin. Linux requires HTTPS by default. For private Linux development
-on loopback only, set `IRS_AUTH_SECURE=0` in the local process.
-All research and administration require an active account.
+Keep Flask's development server on loopback. Never forward the personal
+console through a tunnel, public listener or shared proxy.
 
 ## Build or refresh the OLMS sidecar
 
@@ -449,15 +456,18 @@ decision packets, logs, or `.env`. See [Database Folder Notes](db/README.md).
 
 ## Development and tests
 
-Install development dependencies and run the fixture-based suite:
+Choose the [reviewed UserMgr client wheel](docs/accounts.md#install-protected-mode)
+for the protected-mode tests. In PowerShell, replace the example path with the
+location of the verified wheel before installing the development dependencies.
 
 ```powershell
+$env:USERMGR_CLIENT_URL = ([uri](Resolve-Path 'C:\private\wheels\usermgr_client-1.0.0-py3-none-any.whl').Path).AbsoluteUri
 python -m pip install -r requirements-dev.txt
 python -m pytest
 ```
 
-Tests use small temporary or in-memory SQLite databases; they do not require the
-production database.
+Tests use temporary or in-memory SQLite databases. See [access verification](docs/accounts.md#verification)
+for the optional encrypted UserMgr server test and Linux proxy checks.
 
 ## Troubleshooting
 
@@ -478,6 +488,7 @@ production database.
 | Path | Purpose |
 |---|---|
 | `app.py` | Flask application, exports, statistics, and filing ZIP downloads. |
+| `access/`, `research_access.py` | Access modes, UserMgr integration, CSRF, release probes, role and module permissions. |
 | `templates/`, `static/` | Shared page layout, module directory, report controls, styles, scripts and artwork. |
 | `common.py` | Environment loading, data paths, read-only SQLite connections, and EIN normalization. |
 | `queries/` | Research modules and plugin documentation. |

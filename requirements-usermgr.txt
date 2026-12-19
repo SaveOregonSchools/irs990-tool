@@ -1,0 +1,5 @@
+-r requirements.txt
+# Point this at the reviewed UserMgr client wheel. See docs/accounts.md.
+# Never resolve an unverified namesake from the public package index.
+usermgr-client @ ${USERMGR_CLIENT_URL}
+gunicorn==27.0.1 ; sys_platform == "linux"

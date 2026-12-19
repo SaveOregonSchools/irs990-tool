@@ -1,20 +1,17 @@
-"""Reusable Flask login, CSRF and account management. No implicit route grants."""
-from datetime import datetime
-import os
+"""Closed route and method grants, login-bound form state and live authorization."""
+import hashlib
+import logging
 import secrets
 import sqlite3
 from time import monotonic
 
-from flask import (abort, current_app, g, has_request_context, redirect, render_template,
-                   request, session, url_for)
+from flask import abort, current_app, g, has_request_context, request, session
 from markupsafe import Markup
 from werkzeug.exceptions import HTTPException
+from werkzeug.middleware.proxy_fix import ProxyFix
 
-from access.store import AccountError, SESSION_SECONDS, Throttled
-
-
-def store():
-    return current_app.extensions["accounts"]
+from access import APP_ID, APP_PATH
+from access.policy import COOKIE, configured_access
 
 
 def principal():
@@ -23,12 +20,18 @@ def principal():
 
 def is_admin():
     user = principal()
-    return bool(user and user.admin)
+    return bool(user and user.role == "Admin")
 
 
 def still_active():
-    user = principal()
-    return bool(user and store().resolve(session.get("sid")) == user)
+    """A failed check ends this operation, even if the provider recovers."""
+    actor = principal()
+    if not actor or g.get("denied"):
+        return False
+    if not current_app.extensions["access"].is_active(actor):
+        g.denied = True
+        return False
+    return True
 
 
 def csrf_field():
@@ -39,69 +42,15 @@ def csrf_field():
     return Markup('<input type="hidden" name="csrf_token" value="{}">').format(session["csrf"])
 
 
-def _screen(template, title, **kwargs):
-    return render_template(template, title=title, year=datetime.now().year, qkey=None, **kwargs)
-
-
-def login():
-    error, status = "", 200
-    if request.method == "POST":
-        try:
-            sid = store().login(request.form.get("username", ""), request.form.get("password", ""),
-                                request.remote_addr or "local", session.get("sid"))
-        except Throttled as exc:
-            return _screen("login.html", "Sign in", error=str(exc)), 429
-        if sid:
-            session.clear()
-            session["sid"] = sid
-            session["csrf"] = secrets.token_urlsafe(32)
-            return redirect(url_for("home"), 303)
-        error, status = "Sign-in failed. Check your login name and password.", 401
-    return _screen("login.html", "Sign in", error=error), status
-
-
-def logout():
-    store().logout(g.principal)
-    session.clear()
-    return redirect(url_for("login"), 303)
-
-
-def _password():
-    password = request.form.get("new_password", "")
-    if password != request.form.get("confirm_password", ""):
-        raise AccountError("The passwords did not match.")
-    return password
-
-
-def password_page():
-    error = ""
-    if request.method == "POST":
-        try:
-            store().change_password(g.principal, request.form.get("current_password", ""), _password())
-        except AccountError as exc:
-            error = str(exc)
-        else:
-            session.clear()
-            return redirect(url_for("login"), 303)
-    return _screen("password.html", "Change password", error=error), 400 if error else 200
-
-
-def accounts_page():
-    error = ""
-    if request.method == "POST":
-        try:
-            action = request.form.get("action", "")
-            store().manage(g.principal, action, request.form.get("username", ""),
-                           request.form.get("role", ""), _password() if action in ("create", "reset") else "")
-        except AccountError as exc:
-            error = str(exc)
-        else:
-            if not still_active():
-                session.clear()
-                return redirect(url_for("login"), 303)
-            return redirect(url_for("accounts_page"), 303)
-    return _screen("accounts.html", "Accounts", error=error,
-                   accounts=store().accounts(g.principal)), 400 if error else 200
+def _bind_session(actor):
+    # No credentials, role, raw UUID or UserMgr session reference in the app cookie.
+    binding = "|".join((APP_ID, actor.user_id, actor.session_id, actor.role))
+    owner = hashlib.sha256(binding.encode()).hexdigest()
+    if session.get("owner") != owner:
+        session.clear()
+        if request.method == "POST":
+            abort(403)
+        session.update(owner=owner, csrf=secrets.token_urlsafe(32))
 
 
 def _validate_post():
@@ -120,19 +69,18 @@ def _validate_post():
             abort(400)
 
 
-def _guard_stream(chunks, accounts, actor, sid):
-    """Stop delivering a slow report if access changes after headers went out."""
+def _guard_stream(chunks, access, actor, *, download):
+    """Retain the verified identity after Flask unwinds, including for ZIPs."""
     check_at = monotonic() + 1
     try:
         for data in chunks:
-            if monotonic() >= check_at:
-                if accounts.resolve(sid) != actor:
-                    return
+            if download or monotonic() >= check_at:
+                if not access.is_active(actor):
+                    # A normal EOF would mark a truncated CSV as successful.
+                    raise PermissionError
                 check_at = monotonic() + 1
             yield data
     except Exception as exc:
-        # Never log database paths, credentials or streaming query parameters.
-        import logging
         logging.getLogger(__name__).error("Report stream interrupted (%s)", type(exc).__name__)
         raise RuntimeError("Report interrupted. Sign in and retry.") from None
     finally:
@@ -141,22 +89,19 @@ def _guard_stream(chunks, accounts, actor, sid):
 
 
 def _headers(response):
-    if request.endpoint == "static":
-        return response
-    if principal() and session.get("sid") and response.status_code < 400:
-        try:
-            if not still_active():
-                response.close()
-                response = current_app.response_class("Sign in again.", status=401)
-                session.clear()
-            elif response.is_streamed:
-                response.response = _guard_stream(response.response, store(), principal(), session["sid"])
-        except (AccountError, sqlite3.Error, OSError):
+    if principal() and response.status_code < 400:
+        if not still_active():
             response.close()
-            response = current_app.response_class("Account service unavailable.", status=503)
+            response = current_app.response_class("Access could not be confirmed.", status=403)
+            session.clear()
+        elif response.is_streamed and request.endpoint != "static":
+            response.response = _guard_stream(
+                response.response, current_app.extensions["access"], principal(),
+                download=request.endpoint in ("export", "download_filings"),
+            )
     response.headers.update({
         "Cache-Control": "private, no-store",
-        "Referrer-Policy": "no-referrer",
+        "Referrer-Policy": "same-origin",
         "X-Content-Type-Options": "nosniff",
         "X-Frame-Options": "DENY",
         "Content-Security-Policy": "frame-ancestors 'none'; base-uri 'none'; form-action 'self'; object-src 'none'",
@@ -164,60 +109,58 @@ def _headers(response):
     return response
 
 
-def install(app, accounts, routes, validate):
-    """Register a closed set of URL, method, view and minimum-role tuples."""
-    app.extensions["accounts"] = accounts
-    secure = os.getenv("IRS_AUTH_SECURE", "0" if os.name == "nt" else "1") != "0"
+def install(app, access, routes, validate):
+    """An unconfigured module can be imported for offline work, never served."""
+    if access is None:
+        try:
+            access = configured_access()
+        except (ImportError, KeyError, ValueError, OSError) as exc:
+            app.logger.error("Access configuration unavailable (%s). See docs/accounts.md.", type(exc).__name__)
+    app.extensions["access"] = access
+    mode = access.mode if access else None
+    if mode == "usermgr":
+        app.wsgi_app = ProxyFix(app.wsgi_app, x_for=0, x_proto=1, x_prefix=1)
     app.config.update(
+        IRS_ACCESS_MODE=mode,
         SECRET_KEY=secrets.token_bytes(32),
-        SESSION_COOKIE_NAME=accounts.app + "_session",
+        SESSION_COOKIE_NAME=COOKIE,
         SESSION_COOKIE_HTTPONLY=True, SESSION_COOKIE_SAMESITE="Lax",
-        SESSION_COOKIE_SECURE=secure, PREFERRED_URL_SCHEME="https" if secure else "http",
-        SESSION_COOKIE_PATH="/", PERMANENT_SESSION_LIFETIME=SESSION_SECONDS,
+        SESSION_COOKIE_SECURE=mode != "standalone",
+        PREFERRED_URL_SCHEME="http" if mode == "standalone" else "https",
+        SESSION_COOKIE_PATH="/" if mode == "standalone" else APP_PATH,
+        PERMANENT_SESSION_LIFETIME=12 * 3600,
         MAX_CONTENT_LENGTH=4 * 1024 * 1024,
     )
-    app.jinja_env.globals.update(csrf_field=csrf_field, current_user=principal, is_admin=is_admin)
-    permissions = {}
-    for path, methods, view, role in [
-        ("/login", "GET POST", login, "public"),
-        ("/logout", "POST", logout, "User"),
-        ("/password", "GET POST", password_page, "User"),
-        ("/accounts", "GET POST", accounts_page, "Admin"),
-        *routes,
-    ]:
+    app.jinja_env.globals.update(csrf_field=csrf_field, current_user=principal, is_admin=is_admin,
+                                 usermgr_origin=access.manager if access else None)
+    permissions = {("static", "GET"): "User"}
+    for path, methods, view, role in routes:
         app.add_url_rule(path, view_func=view, methods=methods.split(), provide_automatic_options=False)
         for method in methods.split():
             permissions[view.__name__, method] = role
 
     @app.before_request
     def authorize():
-        if request.endpoint is None or request.endpoint == "static":
-            return
-        if not request.is_secure and (app.config["SESSION_COOKIE_SECURE"] or
-                                      request.remote_addr not in ("127.0.0.1", "::1")):
-            abort(403, "Use the secure HTTPS address for this application.")
+        if mode not in ("standalone", "usermgr"):
+            abort(503)
+        actor = access.identify()
+        if actor.role not in ("User", "Admin") or not access.is_active(actor):
+            abort(403)
+        g.principal = actor
+        if request.endpoint is None:
+            return  # Flask's 404 or 405, after the access check.
         method = "GET" if request.method == "HEAD" else request.method
         required = permissions.get((request.endpoint, method))
-        if required not in ("public", "User", "Admin"):
+        if required not in ("User", "Admin") or (required == "Admin" and not is_admin()):
             abort(403)
-        if required != "public":
-            g.principal = accounts.resolve(session.get("sid"))
-            if not principal():
-                session.clear()
-                if method == "GET" and request.endpoint != "data_import_directories":
-                    return redirect(url_for("login"))
-                abort(401)
-            if principal().temporary and request.endpoint not in ("password_page", "logout"):
-                if method == "GET":
-                    return redirect(url_for("password_page"))
-                abort(403)
-            if required == "Admin" and not is_admin():
-                abort(403)
+        if request.endpoint == "static":
+            return
+        if mode == "usermgr":
+            _bind_session(actor)
         if method == "POST":
             _validate_post()
-        if request.args and (method == "POST" or request.endpoint in {
-                "login", "accounts_page", "password_page", "logout"}):
-            abort(400)
+            if request.args:
+                abort(400)
         if any(len(request.args.getlist(key)) > 1 for key in request.args):
             abort(400)
         validate()
@@ -226,9 +169,8 @@ def install(app, accounts, routes, validate):
     def safe_failure(error):
         if isinstance(error, HTTPException):
             return error
-        # No exception text, request targets, form data or session details in diagnostics.
         app.logger.error("Request failed (%s, %s)", request.endpoint, type(error).__name__)
-        if isinstance(error, (AccountError, sqlite3.Error)):
+        if isinstance(error, sqlite3.Error):
             return "Service unavailable. Contact the administrator.", 503
         return "Request could not be completed. Contact the administrator.", 500
 
