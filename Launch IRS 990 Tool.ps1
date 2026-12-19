@@ -10,6 +10,11 @@ $python = if (Test-Path $venvPython) { $venvPython } else { "py" }
 
 Set-Location $projectRoot
 
+$mode = & $python -c "import common, os; print(os.getenv('IRS_ACCESS_MODE', ''))"
+if ($LASTEXITCODE -ne 0 -or $mode -cne "standalone") {
+    throw "Desktop launch requires IRS_ACCESS_MODE=standalone for unrestricted personal use. See docs/accounts.md for UserMgr."
+}
+
 if (-not $env:IRS_DB_PATH) {
     $dbPath = if ($python -eq "py") {
         & py -c "from common import DB_PATH; print(DB_PATH)"

@@ -9,8 +9,8 @@ from threading import Event, Lock
 from time import monotonic
 import os
 
-from flask import current_app, has_request_context, session
-from access.web import principal
+from flask import has_request_context
+from access.web import principal, still_active
 
 import common
 from queries._ask_types import Answer
@@ -26,14 +26,12 @@ _active = ContextVar("ask_job", default=None)
 
 
 def owner():
-    user = principal()
-    if user:
-        return user.id, user.session_id
-    if not has_request_context() or not current_app.secret_key:
+    if not has_request_context():
         return "direct"
-    if "ask" not in session:
-        session["ask"] = token_urlsafe(24)
-    return session["ask"]
+    user = principal()
+    if not user:
+        raise ValueError("An active session is required for research.")
+    return user.user_id, user.session_id, user.role
 
 
 def release():
@@ -139,6 +137,8 @@ def freeze(result, stamp):
         raise ValueError("The result is too large. Narrow the question or reduce the SQL limit.")
     if stamp != release():
         raise ValueError("Data changed during this request. Please run it again.")
+    if has_request_context() and not still_active():
+        raise ValueError("Access expired. No result was saved.")
     check()
     result.token = token_urlsafe(24)
     entry = (monotonic(), owner(), stamp, size, tuple(answer.headers), rows,

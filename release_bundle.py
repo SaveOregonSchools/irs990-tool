@@ -189,6 +189,29 @@ def verify_dashboard_counts(conn):
     return raw
 
 
+def verify_probe_access(default_app, client):
+    """A rehearsal must exercise the User boundary without opening the deployed app."""
+    require(default_app.test_client().get("/").status_code == 503,
+            "Unconfigured web access was not closed")
+    mount = {"SCRIPT_NAME": "/irs990"}
+    home = client.get("/", environ_overrides=mount)
+    require(home.status_code == 200 and b'href="/irs990/query/ngo_grants_out"' in home.data,
+            "Missing mounted User research links")
+    for url in ("/data-import", "/data-import/directories"):
+        require(client.get(url).status_code == 403, "User could access import tools")
+    require(client.post("/refresh").status_code == 403, "User could refresh plugins")
+    page = client.get("/query/ngo_grants_out", environ_overrides=mount)
+    require(page.status_code == 200 and b'action="/irs990/select"' in page.data
+            and f'name="csrf_token" value="{client.csrf}"'.encode() in page.data,
+            "Mounted grant form missing or invalid")
+    form = {"qkey": "ngo_grants_out"}
+    require(client.post("/select", data={**form, "csrf_token": "invalid"}).status_code == 403,
+            "Bad CSRF token accepted")
+    selected = client.post("/select", data=form, environ_overrides=mount)
+    require(selected.status_code == 302 and selected.location == "/irs990/query/ngo_grants_out",
+            "User could not submit the mounted form")
+
+
 def probe(grant_ids):
     import app
     from access.probe import isolated_application
@@ -217,16 +240,14 @@ def probe(grant_ids):
         isolated_application(app.create_app) as verification,
         verification.test_client() as client,
     ):
+        verify_probe_access(app.app, client)
         require(common.attach_grant_work_ro(c), "Cannot attach grant workspace")
         require(graph.available(), "The app rejected the selected graph")
         import release_statistics
         sources = release_statistics.configured()
         # Run heavy counts once per new database, before the dashboard is requested.
         release_statistics.prepare({k: p for k, p in sources.items() if k in ENV or k in FIELD_ENV})
-        require(
-            client.get("/").status_code == 200 and client.get("/stats").status_code == 200,
-            "Dashboard routes failed",
-        )
+        require(client.get("/stats").status_code == 200, "Dashboard statistics route failed")
         _, stats, _, stats_error = app._read_stats_cache()
         require(stats and not stats_error, "Dashboard statistics unavailable")
         dashboard_counts = verify_dashboard_counts(c)
@@ -328,12 +349,24 @@ def isolated_probe(manifest, grant_ids):
     return probe_verified_paths(verify(manifest), grant_ids)
 
 
-def probe_verified_paths(paths, grant_ids):
-    env = dict(os.environ, PYTHON_DOTENV_DISABLED="1", PYTHONDONTWRITEBYTECODE="1")
-    for name in FIELD_ENV.values():
-        env.pop(name, None)
+def _probe_environment(paths):
+    # Do not inherit a web mode, identity service credentials, API tokens,
+    # PYTHONPATH or unrelated release paths. Keep the monthly XML inputs.
+    keep = {
+        "PATH", "SYSTEMROOT", "WINDIR", "COMSPEC", "HOME", "USERPROFILE", "APPDATA",
+        "LOCALAPPDATA", "LANG", "LC_ALL", "TMP", "TEMP", "TMPDIR", "SQLITE_TMPDIR",
+        "IRS_XML_ROOT", "IRS_XML_INVENTORY_PATH", "IRS_XML_ACQUISITION_ROOT", "OLMS_DATA_ROOT",
+    }
+    env = {k: v for k, v in os.environ.items() if k.upper() in keep}
+    env.update(PYTHON_DOTENV_DISABLED="1", PYTHONDONTWRITEBYTECODE="1")
     names = {**ENV, **FIELD_ENV}
+    require(set(paths) in (set(ENV), set(names)), "Incomplete release database set")
     env.update({names[k]: v["path"] for k, v in paths.items()})
+    return env
+
+
+def probe_verified_paths(paths, grant_ids):
+    env = _probe_environment(paths)
     cmd = [sys.executable, "-B", str(Path(__file__).resolve()), "_probe", *map(str, grant_ids)]
     run = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=900)
     require(not run.returncode, "Application rehearsal failed: " + run.stderr[-1400:])

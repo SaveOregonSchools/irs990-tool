@@ -4,6 +4,7 @@ from contextlib import closing, contextmanager
 import http.client
 from queue import Empty, Queue
 from threading import Thread
+from time import monotonic
 import json
 import urllib.request
 
@@ -96,6 +97,8 @@ def chat(endpoints, model, options, messages, *, topics=()):
     body = json.dumps(payload).encode()
     for endpoint in endpoints:
         runs.check()
+        if has_request_context() and not web.still_active():
+            raise ValueError(UNAVAILABLE)
         # The UI can cancel even during a blocking model call. The bounded
         # worker only receives the prompt and cannot save results or run SQL.
         responses = Queue(maxsize=1)
@@ -117,8 +120,13 @@ def chat(endpoints, model, options, messages, *, topics=()):
 
         worker = Thread(target=copy_context().run, args=(send,), daemon=True)
         worker.start()
+        check_at = monotonic() + 1
         while True:
             runs.check()
+            if has_request_context() and monotonic() >= check_at:
+                if not web.still_active():
+                    raise ValueError(UNAVAILABLE)
+                check_at = monotonic() + 1
             try:
                 content = responses.get(timeout=0.15)
                 break
@@ -126,6 +134,8 @@ def chat(endpoints, model, options, messages, *, topics=()):
                 if not worker.is_alive() and responses.empty():
                     content = ""
                     break
+        if has_request_context() and not web.still_active():
+            raise ValueError(UNAVAILABLE)
         if content:
             return content
     if local_only:

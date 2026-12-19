@@ -1,7 +1,7 @@
 from flask import Flask, jsonify, request, render_template, Response, redirect, url_for
 import importlib
 from flask import current_app
-from access import configured_store, web
+from access import web
 import research_access
 import pkgutil
 import io
@@ -871,12 +871,13 @@ def download_filings():
     )
     # Also cover revocation after the ZIP is built but before iteration starts.
     response.call_on_close(lambda: zip_path.unlink(missing_ok=True))
+    response.content_length = zip_path.stat().st_size
     return response
 
 
-def create_app(accounts=None):
+def create_app(*, access=None):
     instance = Flask(__name__)
-    web.install(instance, accounts or configured_store(), [
+    web.install(instance, access, [
         ("/", "GET", home, "User"),
         ("/stats", "GET", stats_page, "User"),
         ("/select", "POST", select, "User"),
@@ -898,6 +899,9 @@ app = create_app()
 
 
 if __name__ == "__main__":
+    if app.config["IRS_ACCESS_MODE"] != "standalone":
+        sys.exit("The desktop server requires IRS_ACCESS_MODE=standalone. "
+                 "For UserMgr use the private proxy deployment in docs/accounts.md.")
     from werkzeug.serving import WSGIRequestHandler
 
     class PrivateRequestHandler(WSGIRequestHandler):

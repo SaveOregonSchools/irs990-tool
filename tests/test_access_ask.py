@@ -2,7 +2,6 @@
 from contextlib import closing
 import json
 import re
-import secrets
 import sqlite3
 
 import pytest
@@ -10,8 +9,6 @@ from werkzeug.datastructures import MultiDict
 
 import app
 import common
-from access.probe import sign_in
-from access.store import Store
 from queries import _ask_model as model, _ask_runs as runs, ask_database as ask
 
 SQL = "SELECT ein FROM returns ORDER BY ein LIMIT 1"
@@ -19,22 +16,11 @@ MANUAL = {"sql_mode": "manual", "manual_sql": SQL}
 GENERATE = {"question": "Show a return", "sql_mode": "generate"}
 
 
-@pytest.fixture(scope="module")
-def users(tmp_path_factory):
-    directory = tmp_path_factory.mktemp("accounts")
-    store = Store(directory, "irs990")
-    admin = secrets.token_urlsafe(24)
-    store.initialize("owner", admin)
-    actor = store.resolve(store.login("owner", admin, "test"))
-    passwords = {"owner": admin}
-    for name in ("alice", "bob"):
-        store.manage(actor, "create", name, "User", secrets.token_urlsafe(24))
-        passwords[name] = secrets.token_urlsafe(24)
-        store.recover(name, passwords[name])
-    application = app.create_app(store)
+@pytest.fixture
+def users(protected):
     def login(name="alice"):
-        client = application.test_client()
-        csrf = sign_in(client, name, passwords[name])
+        client = protected.browser(name)
+        csrf = client.csrf()
         def post(data, path="/query/ask_database"):
             return client.post(path, data={"qkey": "ask_database", "csrf_token": csrf, **data}, buffered=True)
         return client, csrf, post
@@ -141,6 +127,8 @@ def test_dropped_context_cannot_enter_operator_transport(users, wire):
         model.chat(ask.OLLAMA_ENDPOINTS, ask.OLLAMA_MODEL, model.user_options(), [])
     client, _, _ = users()
     with client.application.test_request_context("/run"):
+        with pytest.raises(ValueError, match="active session"):
+            runs.owner()
         with pytest.raises(ValueError, match="terminal"):
             with model.offline_benchmark():
                 pytest.fail("benchmark entered during a request")
@@ -197,11 +185,8 @@ def test_own_result_history_status_cancel_only(users, wire):
     assert token and "272581852" in answer.text
     def status(browser, nonce, cancel):
         return browser.post("/ask/status", data=dict(csrf_token=nonce, job="same", cancel=cancel)).json
-    from access.store import digest
-    with client.session_transaction() as session:
-        actor = client.application.extensions["accounts"].resolve(session["sid"])
-        assert actor.session_id == digest(session["sid"])
-    ident = ((actor.id, actor.session_id), "same")
+    actor = client.actor
+    ident = ((actor.user_id, actor.session_id, actor.role), "same")
     job = runs.Job(float("inf"))
     runs._JOBS[ident] = job
     try:
@@ -218,7 +203,39 @@ def test_own_result_history_status_cancel_only(users, wire):
         runs._JOBS.pop(ident, None)
     assert post({"run_id": token}, "/export").status_code == 200
     assert run_id(post({"context": token, "continue": "1", "question": "What about 2023?"}))
+    client.login("alice")
+    assert post({"run_id": token}, "/export").status_code == 403
+    assert client.post("/export", data=dict(qkey="ask_database", csrf_token=client.csrf(),
+                                            run_id=token)).status_code == 409
     assert wire.calls == []
+
+
+@pytest.mark.parametrize("during", ["tags", "chat", "operator"])
+def test_model_revocation_stops_prompt_or_discards_reply(users, wire, monkeypatch, during):
+    client, _, post = users("owner" if during == "operator" else "alice")
+    before = set(runs._RUNS)
+    original = wire.read
+    wire.answers = [SQL]
+
+    def read(limit):
+        result = original(limit)
+        if wire.calls[-1][1] == "/api/" + during:
+            client.revoke()
+        return result
+
+    def operator(*args, **kwargs):
+        wire.calls.append("operator")
+        client.revoke()
+        raise OSError
+
+    monkeypatch.setattr(wire, "read", read)
+    monkeypatch.setattr(model.urllib.request, "urlopen", operator)
+    result = post(GENERATE)
+    assert result.status_code == 403 and set(runs._RUNS) == before
+    if during == "operator":
+        assert wire.calls == ["operator"]
+    else:
+        assert len(wire.calls) == (2 if during == "tags" else 4)
 
 
 def test_both_roles_sql_gates_and_separate_store(users, wire):
