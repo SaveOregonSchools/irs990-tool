@@ -117,6 +117,12 @@ HOME_MENU = [
             ),
             (
                 "query",
+                "investigative_discovery",
+                "Investigative Discovery",
+                "Find nonprofits by filing disclosures, financial patterns and federal audit findings.",
+            ),
+            (
+                "query",
                 "ngo_contractors_out",
                 "Contractors",
                 "Show top contractors paid by a nonprofit by tax year.",

@@ -213,7 +213,7 @@ button { border: 0; padding: 0; background: none; font-weight: 600; }
 }
 .tile-icon .icon { width: 23px; height: 23px; }
 .tile-icon:is([data-icon^=olms_], [data-icon=ngo_related_orgs_sched_r], [data-icon=ngo_contractors_out]) { color: #7347bf; background: #f1ebff; }
-.tile-icon:is([data-icon=ngo_ein_by_name], [data-icon=ask_database], [data-icon=stats], [data-icon=olms_counterparty_explorer]) { color: #037c82; background: #ddf6f5; }
+.tile-icon:is([data-icon=ngo_ein_by_name], [data-icon=investigative_discovery], [data-icon=ask_database], [data-icon=stats], [data-icon=olms_counterparty_explorer]) { color: #037c82; background: #ddf6f5; }
 .tile-icon:is([data-icon^=ngo_grants], [data-icon=olms_grants_paid]) { color: #0a805e; background: #e1f6ed; }
 .tile-icon:is([data-icon=fraud_risk_dashboard], [data-icon=olms_filing_compliance]) { color: #c04b39; background: #ffebe7; }
 .tile-icon:is([data-icon=lobbying_political_activity], [data-icon=data_import], [data-icon=olms_import_audit]) { color: #ab5c0e; background: #fff1da; }

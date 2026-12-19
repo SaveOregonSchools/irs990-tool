@@ -123,6 +123,7 @@ Place an existing database at `db/irs990.db`, or use any other location through
 | `IRS_SCREENING_DB_PATH` | Optional IRS Pub. 78/revocation, OFAC, and HHS-OIG sidecar. | `db/screening_data.db` |
 | `IRS_SCREENING_CACHE_DIR` | Ignored download cache for public screening snapshots. | `downloads/screening` |
 | `IRS_RISK_NETWORK_DB_PATH` | Optional precomputed relationship-edge sidecar. | `db/risk_network.db` |
+| `IRS_DISCOVERY_DB_PATH` | Optional [investigative discovery index](docs/investigative-discovery.md) built from the local IRS and optional FAC snapshots. | `db/investigative_discovery.db` |
 | `OLMS_DB_PATH` | OLMS application sidecar. | `db/olms.db` |
 | `OLMS_DATA_ROOT` | Unpacked OLMS annual folders. | None |
 | `TOOLBOX_HOME_URL` | Optional parent launcher URL shown as an **All tools** header link. | Hidden |
@@ -309,6 +310,7 @@ database.
 | Grants Paid / Received / Paid-Received | Research grantor and recipient relationships and export results. |
 | Nonprofit Deep Dive | Single-EIN trends, yearly summaries, top grantors, compensation, PDF output, and original filing downloads. |
 | Fraud & Risk Indicators | Explainable financial, governance, IRS BMF, Schedule C/L, grant-identity, relationship-network, and optional federal public-record indicators. |
+| [Investigative Discovery](docs/investigative-discovery.md) | Find filings across organizations by state, tax year and any or all of 19 explicit criteria. Review the source evidence, analyze an EIN or export all matches. |
 | Contractors | Contractor/vendor compensation reported by filers. |
 | Find Filings by Person Name | Search officers, employees, contractors, grant recipients, preparers, signers, and supported schedules. |
 | Lobbying & Political Activity | Schedule C, political campaign, 527, dues/proxy-tax, and 990-PF indicators. |

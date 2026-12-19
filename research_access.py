@@ -13,6 +13,12 @@ RESEARCH = {
     "federal_lobbying": "ein organization_name action selected_id selected_name selected_role",
     "filings_by_eins": "ein_list",
     "fraud_risk_dashboard": _PROFILE + "external_mode compare_peers",
+    "investigative_discovery": (
+        "state min_year max_year match discovery_snapshot rule_diversion rule_diversion_change rule_audit_incomplete "
+        "rule_no_independent rule_excess rule_loan_default rule_loan_approval rule_loan_written "
+        "rule_grant_records rule_fees rule_fundraising_total rule_program_share rule_lobbying_fees "
+        "rule_political rule_public_funding rule_fac_weakness rule_fac_questioned rule_fac_repeat rule_fac_combined"
+    ),
     "lobbying_political_activity": _YEARS + "min_amount activity_mode",
     "ngo_core_data_lookup": _YEARS,
     "ngo_contractors_out": _YEARS,

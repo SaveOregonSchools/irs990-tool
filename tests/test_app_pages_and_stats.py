@@ -304,6 +304,7 @@ class AppPagesAndStatsTests(unittest.TestCase):
                     "Find EINs by Organization Name",
                     "Grants Paid/Received",
                     "Fraud & Risk Indicators",
+                    "Investigative Discovery",
                     "Contractors",
                     "Lobbying & Political Activity",
                     "Federal Lobbyist Registrations & Reports",

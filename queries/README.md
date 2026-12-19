@@ -58,6 +58,7 @@ Use `export_headers()` when the CSV export should omit helper columns that are u
 | `ask_database.py` | [Research local records](../docs/ask-database.md), continue a question, export a specific answer, or validate and run advanced SQL. |
 | `filings_by_ein.py` | List canonical filings for one or more EINs. |
 | `fraud_risk_dashboard.py` | Single-EIN dashboard of explainable financial, governance, lobbying, grant, contractor, and related-organization indicators. |
+| [`investigative_discovery.py`](../docs/investigative-discovery.md) | Indexed search across filings with state, tax-year and any/all criteria filters. Includes filing evidence, local dashboard drilldown and CSV. |
 | `nonprofit_deep_dive.py` | Single-EIN profile with financial charts, yearly filing summaries, top grantors, compensation, PDF output, and ZIP downloads of inventoried source XML. |
 | `ngo_core_data.py` | Return core organization, filing, financial, address, mission, tax-status, and indicator fields. |
 | `ngo_ein_by_name.py` | Find EINs from pasted organization names using deterministic normalized matching and optional fuzzy fallback. |
