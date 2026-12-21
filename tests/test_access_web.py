@@ -79,7 +79,7 @@ def test_every_page_and_form(protected, monkeypatch, tmp_path):
                 assert client.post(path, json={"csrf_token": csrf}).status_code in (403, 415)
         for url in ("/data-import", "/data-import/directories"):
             assert client.get(url).status_code == (200 if admin else 403)
-        assert client.post("/refresh", data={"csrf_token": csrf}).status_code == (302 if admin else 403)
+        assert client.post("/refresh", data={"csrf_token": csrf}).status_code == (303 if admin else 403)
         assert client.post("/data-import", data={"csrf_token": csrf, "confirm": "on"}).status_code == 403
 
         for path in ("/run", "/export", "/export_pdf", "/download_filings"):
@@ -118,7 +118,9 @@ def test_user_downloads_and_filters(protected, monkeypatch, tmp_path):
     monkeypatch.setattr(app, "REGISTRY", {"nonprofit_deep_dive": plugin})
     data = {"qkey": "nonprofit_deep_dive", "ein": "27-2581852", "csrf_token": csrf}
     for route in ("/run", "/query/nonprofit_deep_dive"):
-        assert data["ein"] in client.post(route, data=data).text
+        response = client.post(route, data=data)
+        assert response.status_code == 303 and response.location.startswith("/irs990/query/nonprofit_deep_dive/results?")
+        assert data["ein"] in client.get(response.location.removeprefix("/irs990")).text
     assert client.post("/export", data=data).data == b"ein\r\n27-2581852\r\n"
     assert client.post("/export_pdf", data=data).text == "Print 27-2581852"
     with ZipFile(BytesIO(client.post("/download_filings", data=data).data)) as archive:
@@ -172,7 +174,7 @@ def test_csrf_bound_to_login_with_secure_cookie(protected):
         assert state["csrf"] == csrf
         assert client.actor.user_id not in repr(state) and client.actor.session_id not in repr(state)
     data = dict(csrf_token=csrf, qkey="ask_database")
-    assert client.post("/select", data=data).status_code == 302
+    assert client.post("/select", data=data).status_code == 303
     for origin in ("", "null", protected.manager):
         assert client.post("/select", data=data, headers={"Origin": origin}).status_code == 403
     for name in ("alice", "bob", "owner"):
@@ -191,7 +193,7 @@ def test_standalone_is_explicit_local_and_has_csrf(monkeypatch):
     assert "Import data" in page.text and "/usermgr/" not in page.text
     csrf = re.search(r'name="csrf_token" value="([^"]+)"', page.text)[1]
     assert client.post("/refresh", data={"csrf_token": ""}).status_code == 403
-    assert client.post("/refresh", data={"csrf_token": csrf}).status_code == 302
+    assert client.post("/refresh", data={"csrf_token": csrf}).status_code == 303
     for kwargs in ({"base_url": "http://attacker.example"}, {"headers": {"X-UserMgr-Role": "Admin"}},
                    {"headers": {"X-Forwarded-Proto": "https"}},
                    {"environ_overrides": {"REMOTE_ADDR": "203.0.113.1"}}):

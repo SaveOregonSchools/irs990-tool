@@ -183,10 +183,14 @@ def render_results(form, headers, rows):
                  "ngo_contractors_out": "Contractors", "people_lookup_v2": "People Lookup"}.get(
                      module, module.replace("_", " ").title().replace("Olms", "OLMS"))
         ein = eins[0] if len(eins) == 1 else ""
-        link = query_url(module, ein_list=",".join(eins), ein=ein, union_ein=ein, scope="all",
-                         person_name=plan.get("person", ""), activity_mode="all_rows",
-                         min_year=plan.get("start") or "", max_year=plan.get("end") or "",
-                         state=plan.get("state", ""), external_mode="local")
+        years = dict(min_year=str(plan.get("start") or ""), max_year=str(plan.get("end") or ""))
+        if module == "people_lookup_v2" and plan.get("person") and web.principal():
+            from navigation import private_prefill_url
+
+            link = private_prefill_url(module, person_name=plan["person"], state=plan.get("state", ""), **years)
+        else:
+            link = query_url(module, ein_list=",".join(eins), ein=ein, union_ein=ein, scope="all",
+                             activity_mode="all_rows", state=plan.get("state", ""), external_mode="local", **years)
     return _TEMPLATES.get_template("ask_results.html").render(
         link=link, link_title=title, suggestions=followups(result), secondary=_focus(result),
         root=request.script_root if has_request_context() else "",

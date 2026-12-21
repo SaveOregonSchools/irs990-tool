@@ -108,6 +108,9 @@ def prepare(items, years, filing_index=None):
     leads = []
     for key, group in groups.items():
         lead = dict(group[0])
+        if len(group) > 1:
+            # A single observation's layout cannot represent merged evidence.
+            lead.pop("display_tables", None)
         lane = key[0]
         dates = set()
         ids, history, links = [], [], []
@@ -245,7 +248,8 @@ def _lead(lead, opened, print_mode, source_labels, ein):
     tag = lead["severity"] if lead["track"] == "Investigate" else lead["track"]
     style = lead["severity"].lower() if lead["track"] == "Investigate" else "context"
     periods = ", ".join(map(str, lead["years"])) or "Coverage"
-    tables = "".join(_table(t, ein, lead["sources"]) for t in lead["tables"])
+    display = lead.get("display_tables", {})
+    tables = "".join(_table(display.get(t["title"], t), ein, lead["sources"]) for t in lead["tables"])
     detail = ""
     if lead["show_detail"]:
         values = "".join(f'<li><b>{_h(yr)} · </b>{_h(value)}</li>' if yr else f'<li>{_h(value)}</li>'

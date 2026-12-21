@@ -372,7 +372,10 @@ class AppPagesAndStatsTests(unittest.TestCase):
             data={"qkey": "fixture_query", "_limit": "5"},
         )
         run_body = run_response.get_data(as_text=True)
-        self.assertEqual(run_response.request.path, "/query/fixture_query")
+        self.assertEqual(run_response.history[0].request.path, "/query/fixture_query")
+        self.assertEqual(run_response.history[0].status_code, 303)
+        self.assertEqual(run_response.request.method, "GET")
+        self.assertTrue(run_response.request.path.startswith("/query/fixture_query/results/"))
         self.assertIn("value", run_body)
 
     def test_query_page_urls_honor_script_name_and_preserve_button_action(self):

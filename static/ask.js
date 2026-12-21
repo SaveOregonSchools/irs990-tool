@@ -50,6 +50,9 @@
   }
   let timer;
   form.addEventListener('submit', () => {
+    // Give duplicated tabs and restored forms independent cancellation handles.
+    field('job').value = Array.from(crypto.getRandomValues(new Uint8Array(20)),
+      byte => byte.toString(16).padStart(2, '0')).join('');
     cancelling = false;
     cancel.disabled = false;
     clearInterval(timer);
@@ -63,10 +66,8 @@
   window.addEventListener('pageshow', event => {
     if (!event.persisted) return;
     clearInterval(timer);
-    document.body.classList.remove('is-running');
-    form.querySelectorAll('button').forEach(button => button.disabled = false);
   });
-  if (document.getElementById('answer')) {
+  if (document.getElementById('answer') && performance.getEntriesByType('navigation')[0]?.type === 'navigate') {
     document.getElementById('answer').scrollIntoView({block: 'nearest'});
   }
 })();

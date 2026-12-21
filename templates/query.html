@@ -129,6 +129,20 @@
     }
   });
 
+  function resetQueryControls() {
+    document.body.classList.remove('is-running');
+    document.querySelectorAll('[data-submitted-action]').forEach(input => input.remove());
+    document.querySelectorAll('button[data-submit-disabled]').forEach(button => {
+      button.disabled = false;
+      delete button.dataset.submitDisabled;
+    });
+  }
+
+  // A history snapshot may include the loading state and a previous button's action.
+  window.addEventListener('pageshow', event => {
+    if (event.persisted) resetQueryControls();
+  });
+
   function showRunningMessage(event, form) {
     document.body.classList.add("is-running");
 
@@ -141,6 +155,7 @@
       submittedAction.type = "hidden";
       submittedAction.name = submitter.name;
       submittedAction.value = submitter.value;
+      submittedAction.dataset.submittedAction = '';
       form.appendChild(submittedAction);
     }
     const submitAction = submitter ? submitter.getAttribute("formaction") : "";
@@ -148,20 +163,16 @@
       submitAction === "{{ url_for('export_pdf') }}" ||
       submitAction === "{{ url_for('download_filings') }}";
 
-    const buttons = form.querySelectorAll("button");
+    const buttons = form.querySelectorAll("button:enabled");
     buttons.forEach(function(btn) {
+      btn.dataset.submitDisabled = '';
       btn.disabled = true;
     });
 
     // Export-style actions usually complete outside this page,
     // so re-enable the UI after a short delay.
     if (isExport) {
-      setTimeout(function() {
-        document.body.classList.remove("is-running");
-        buttons.forEach(function(btn) {
-          btn.disabled = false;
-        });
-      }, 1500);
+      setTimeout(resetQueryControls, 1500);
     }
 
     return true;

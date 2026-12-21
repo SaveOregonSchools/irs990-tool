@@ -204,15 +204,15 @@ class NonprofitDeepDiveTests(unittest.TestCase):
 
         html = mod.render_results({"org_search": "Deep Dive"}, headers, rows)
         self.assertIn("Organization Matches", html)
-        self.assertIn('action="/query/nonprofit_deep_dive"', html)
+        self.assertIn('href="/query/nonprofit_deep_dive/results?ein=111111111"', html)
         self.assertIn("Deep Dive Org", html)
         self.assertIn("111111111", html)
         self.assertIn("Portland, OR", html)
         self.assertIn("Deep Dive Foundation", html)
         self.assertIn("222222222", html)
         self.assertNotIn("Different Charity", html)
-        self.assertIn('name="ein" value="111111111"', html)
-        self.assertIn(">Open</button>", html)
+        self.assertIn('href="/query/nonprofit_deep_dive/results?ein=222222222"', html)
+        self.assertIn(">Open</a>", html)
         self.assertNotIn("Enter exactly one valid 9-digit EIN", html)
 
     def _add_split_names(self):
@@ -246,7 +246,7 @@ class NonprofitDeepDiveTests(unittest.TestCase):
             html = mod.render_results(form, headers, rows)
         self.conn.set_trace_callback(None)
         self.assertIn("Institute for Educational Leadership", html)
-        self.assertIn('name="ein" value="521198450"', html)
+        self.assertIn('href="/query/nonprofit_deep_dive/results?ein=521198450"', html)
         self.assertNotIn("Achievement", html)
         self.assertNotIn("Research", html)
         searches = [q for q in queries if "r.org_name LIKE" in q]
