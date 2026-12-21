@@ -6,7 +6,7 @@ import sqlite3
 import textwrap
 import urllib.parse
 import xml.etree.ElementTree as ET
-from collections import defaultdict
+from collections import Counter, defaultdict
 from contextlib import closing
 from datetime import date
 from pathlib import Path
@@ -2670,7 +2670,7 @@ def _external_indicators(external: Dict, years: List[Dict]) -> List[Dict]:
             audit_year = general.get("audit_year") or _text(general.get("fy_end_date"))[:4]
             primary = report.get("ein_match") == "primary_ein"
             match_label = "primary EIN" if primary else "additional or unconfirmed EIN"
-            trace, repeats = _fac_finding_trace(report)
+            trace, repeats, display_trace = _fac_finding_trace(report)
             repeat_text = " Repeat findings " + ", ".join(repeats) + "." if repeats else ""
             report_id = general.get("report_id") or report.get("report_id")
             indicators.append(_indicator(
@@ -2696,6 +2696,8 @@ def _external_indicators(external: Dict, years: List[Dict]) -> List[Dict]:
                 resolution="Match the program and finding to this entity. Check subsequent reports for implementation and closure.",
             )
             if trace:
+                if display_trace:
+                    indicators[-1]["display_tables"] = {trace["title"]: display_trace}
                 indicators[-1]["tables"].append(trace)
                 indicators[-1]["explanations"] = [
                     ("Reading the audit", "This table may omit rows. Verify each award reference in the full report. "
@@ -4395,21 +4397,23 @@ def _fac_same_report(report: Dict, item: Dict) -> bool:
                 and _text(item.get("report_id") or report_id).strip() == report_id)
 
 
-def _fac_program(awards: Dict[str, List[Dict]], reference: str) -> str:
+def _fac_program(awards: Dict[str, List[Dict]], reference: str) -> Tuple[str, bool]:
+    """Return the program label and whether both its ALN and name are resolved."""
     candidates = awards.get(reference) or []
     if not candidates:
-        return "Program unresolved in loaded records"
+        return "Program unresolved in loaded records", False
     if len(candidates) != 1:
-        return "Ambiguous award reference"
+        return "Ambiguous award reference", False
     award = candidates[0]
     listing = f"{_fac_value(award.get('federal_agency_prefix'))}.{_fac_value(award.get('federal_award_extension'))}"
     name = _fac_value(award.get("federal_program_name"))
-    aln = f"ALN {listing}" if re.fullmatch(r"[0-9]{2}\.[0-9]{3}[A-Za-z]?", listing) else "ALN unavailable"
-    return f"{aln} · {name or 'Program name unavailable'}"
+    valid = bool(re.fullmatch(r"[0-9]{2}\.[0-9]{3}[A-Za-z]?", listing))
+    aln = f"ALN {listing}" if valid else "ALN unavailable"
+    return f"{aln} · {name or 'Program name unavailable'}", valid and bool(name)
 
 
-def _fac_finding_trace(report: Dict) -> Tuple[Dict, List[str]]:
-    """Keep linked programs, flags and follow-up records on the original finding row."""
+def _fac_finding_trace(report: Dict) -> Tuple[Dict, List[str], Dict]:
+    """Keep every source row for export and evidence versioning. Group only the display."""
     general = report.get("general") or {}
     report_id = _text(general.get("report_id") or report.get("report_id"))
     awards = defaultdict(list)
@@ -4423,11 +4427,13 @@ def _fac_finding_trace(report: Dict) -> Tuple[Dict, List[str]]:
                 awards[reference].append(award)
 
     rows, repeats = [], []
+    display = {}
     for group in _fac_finding_groups([report]):
         for finding, reference, flags in group["records"]:
             requirement = finding.get("type_requirement")
             documents = [_FAC_RECORDS[c] for c in _fac_requirement_codes(requirement) if c in _FAC_RECORDS]
-            program = "Historic award link unavailable" if historic else _fac_program(awards, reference)
+            program, resolved = (("Historic award link unavailable", False) if historic
+                                 else _fac_program(awards, reference))
             flags_text = ", ".join(flags) or "No selected flags supplied"
             marks = {}
             if finding.get("is_repeat_finding") is True:
@@ -4442,11 +4448,32 @@ def _fac_finding_trace(report: Dict) -> Tuple[Dict, List[str]]:
                 f"{reference or 'Award reference unavailable'} · {program}", flags_text,
                 _fac_requirement_text(requirement), " · ".join(documents) or "Finding criteria and supporting records",
             ]))
+            # Group only within this report. All finding fields except the award ID
+            # must agree, including prior references and false vs. unknown flags.
+            key = len(rows)
+            if resolved and _fac_value(finding.get("reference_number")):
+                fields = {k: v for k, v in finding.items() if k != "award_reference"}
+                key = (program, json.dumps(fields, sort_keys=True, default=str))
+            _, _, references = display.setdefault(key, (rows[-1], program, []))
+            references.append(reference or "Award reference unavailable")
     if not rows:
-        return {}, []
-    return dict(title="Findings by program · loaded FAC records", first_column="Finding",
-                columns=["Award reference and program", "Flags on this record", "Requirement", "Records to request"],
-                rows=rows), repeats
+        return {}, [], {}
+    trace = dict(title="Findings by program · loaded FAC records", first_column="Finding",
+                 columns=["Award reference and program", "Flags on this record", "Requirement", "Records to request"],
+                 rows=rows)
+    if len(display) == len(rows):
+        return trace, repeats, {}
+
+    compact = []
+    for row, program, references in display.values():
+        counts = Counter(references)
+        awards_text = ", ".join(ref if n == 1 else f"{ref} ({n} records)" for ref, n in counts.items())
+        if len(counts) > 1:
+            awards_text = f"{len(counts)} awards\n{awards_text}"
+        compact.append(dict(label=row["label"], marks={i + 1: mark for i, mark in row["marks"].items()},
+                            cells=[program, awards_text, *row["cells"][1:]]))
+    return trace, repeats, dict(trace, rows=compact,
+                                columns=["Program", "Linked awards", "Flags", "Requirement", "Records to request"])
 
 
 def _fac_finding_groups(reports: List[Dict]) -> List[Dict]:
@@ -4883,6 +4910,10 @@ def _render_report(report: Dict, print_mode: bool = False) -> str:
       .external-panel details {{ margin:12px 0; }}
       .external-panel summary {{ cursor:pointer; }}
       .external-findings-table td {{ min-width:115px; vertical-align:top; }}
+      .risk-dashboard .rq-evidence td[data-caption="Linked awards"] span {{ white-space:pre-line; }}
+      @media print, screen and (min-width:961px) {{
+        .risk-dashboard .rq-evidence td[data-caption="Linked awards"] {{ width:16em; }}
+      }}
       .screening-note {{ background:#eef6fb; border:1px solid #a8ccdf; padding:10px 12px; margin:12px 0 0; line-height:1.4; }}
       .risk-metric.compact strong {{ font-size:17px; }}
       .network-metrics {{ grid-template-columns:repeat(auto-fit,minmax(135px,1fr)); }}
