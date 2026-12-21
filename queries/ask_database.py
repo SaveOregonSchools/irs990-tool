@@ -746,6 +746,7 @@ def _research(form, model, complexity, question):
 
 
 def _run(form):
+    started = monotonic()
     question = form.get("question", "").strip()
     mode = form.get("sql_mode", "research")
     if _ask_model.restricted():
@@ -770,13 +771,13 @@ def _run(form):
             job.check()
             raise
         job.check()
+        result.elapsed = monotonic() - started
         if not result.draft:
             runs.freeze(result, stamp)
         return result
 
 
 def run(form):
-    started = monotonic()
     form.pop("run_id", None)
     try:
         result = _run(form)
@@ -785,7 +786,15 @@ def run(form):
     except Exception:
         logging.getLogger(__name__).warning("Ask Database could not complete the request")
         result = runs.Result(Answer("", [], [], ""), {}, error="This lookup could not be completed. Check the local data or narrow the question.")
-    result.elapsed = monotonic() - started
+    return _preview(form, result)
+
+
+def restore(form):
+    """Only display completed evidence. Never execute a question on navigation."""
+    return _preview(form, runs.restore(form.get("run_id", "")))
+
+
+def _preview(form, result):
     # Only server-produced results are passed to the renderer. Keep the posted
     # context unchanged on a clarification so the researcher can retry it.
     if result.token:

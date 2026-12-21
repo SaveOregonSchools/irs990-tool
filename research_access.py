@@ -59,11 +59,17 @@ def validate():
         if set(fields) - {"csrf_token", "job", "cancel"} or fields.get("cancel", "0") not in ("0", "1"):
             abort(403)
         return
-    if endpoint not in {"query_page", "select", "run", "export", "export_pdf", "download_filings"}:
+    if endpoint not in {"query_page", "query_results", "private_results", "private_prefill",
+                        "select", "run", "export", "export_pdf", "download_filings"}:
         return
     key = request.view_args.get("qkey") or fields.get("qkey")
     if not key and request.method != "POST":
         return
+    validate_fields(key, fields, prefill=endpoint == "query_page" and request.method != "POST")
+
+
+def validate_fields(key, fields, *, prefill=False):
+    """Also check server-restored filters using the current actor's permissions."""
     if not allowed(key) or fields.get("qkey", key) != key:
         abort(403)
     # Older controls interpolate numbers and JS EIN lists into HTML.
@@ -75,7 +81,7 @@ def validate():
         permitted = {"qkey", "csrf_token", "_limit"}
         if key in RESEARCH:
             permitted.update(RESEARCH[key].split())
-        if request.method != "POST" and key != "ask_database":
+        if prefill and key != "ask_database":
             permitted.update(_LINKS)
         if is_admin():
             permitted.update(("model", "query_complexity"))

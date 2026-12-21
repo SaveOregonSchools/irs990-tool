@@ -5,7 +5,7 @@ from typing import Dict, Iterable, List, Optional, Tuple
 
 from common import connect_olms_ro, request_result
 from queries._olms_payments import scoped_payees
-from queries._links import query_url
+from queries._links import results_url
 from queries._profile_fields import profile_fields
 from queries._olms_common import clean_ein, fnums, h
 
@@ -223,7 +223,7 @@ def _render_search(report: Dict) -> str:
     if not rows:
         return f'<div class="err">No OLMS organizations matched <b>{h(report.get("search_query"))}</b>.</div>'
     body = "".join(
-        f"<tr><td><a href='{h(query_url('olms_union_deep_dive', f_num=row[0]))}'>{h(row[0])}</a></td>"
+        f"<tr><td><a href='{h(results_url('olms_union_deep_dive', f_num=row[0]))}'>{h(row[0])}</a></td>"
         f"<td>{h(row[1])}</td><td>{h(row[2])}</td><td>{h(row[3])}, {h(row[4])}</td>"
         f"<td>{h(row[5])}</td><td>{h(row[6])}</td></tr>"
         for row in rows
@@ -240,7 +240,7 @@ def render_results(form, headers, rows) -> str:
     org = report["org"]
     ein = org.get("candidate_ein")
     ein_link = (
-        f"<a href='{h(query_url('nonprofit_deep_dive', ein=ein))}'>{h(ein)}</a>"
+        f"<a href='{h(results_url('nonprofit_deep_dive', ein=ein))}'>{h(ein)}</a>"
         if ein else "Unmatched"
     )
     summary = f"""

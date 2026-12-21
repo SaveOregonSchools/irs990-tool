@@ -2,7 +2,8 @@
 from collections import OrderedDict
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass, field
+from copy import deepcopy
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from secrets import token_urlsafe
 from threading import Event, Lock
@@ -39,7 +40,7 @@ def release():
     # reject in-place replacements too, including when no review overlay exists.
     from fac_bulk import DEFAULT_FAC_DB_PATH
     from queries import _filing_sources, _risk_screening, _risk_network
-    paths = [common.DB_PATH, common.GRANT_REVIEW_DB_PATH, common.OLMS_DB_PATH,
+    paths = [common.DB_PATH, common.GRANT_WORK_DB_PATH, common.GRANT_REVIEW_DB_PATH, common.OLMS_DB_PATH,
              Path(str(common.DB_PATH) + ".schedule-r.db"), DEFAULT_FAC_DB_PATH,
              _risk_screening.default_screening_db_path(), _filing_sources.SOURCE_INVENTORY_DB_PATH,
              _risk_network.risk_network_path(common.current_db_path()), os.getenv("IRS_BASE_GRAPH_DB_PATH")]
@@ -125,13 +126,26 @@ class Result:
     elapsed: float = 0
 
 
+@dataclass(frozen=True)
+class _Snapshot:
+    created: float
+    owner: str | tuple
+    stamp: tuple
+    size: int
+    rows: tuple
+    details: Result
+
+
 def freeze(result, stamp):
     check("Preparing evidence and export")
     answer = result.answer
     rows = tuple(tuple(row) for row in answer.rows)
     if any(len(row) != len(answer.headers) for row in rows):
         raise ValueError("Record columns did not match the evidence headings.")
-    size = len(repr((result.plan, result.sql, result.history, answer.headers)).encode())
+    # Keep one immutable row set for previews and exports. Count the entire
+    # presentation (including SQL, summary, history and notes) in the same cap.
+    details = deepcopy(replace(result, answer=replace(answer, rows=[])))
+    size = len(repr(details).encode())
     size += sum(len(repr(row).encode()) + 64 + 24 * len(row) for row in rows)
     if size > MAX_BYTES or len(rows) > MAX_ROWS:
         raise ValueError("The result is too large. Narrow the question or reduce the SQL limit.")
@@ -141,19 +155,34 @@ def freeze(result, stamp):
         raise ValueError("Access expired. No result was saved.")
     check()
     result.token = token_urlsafe(24)
-    entry = (monotonic(), owner(), stamp, size, tuple(answer.headers), rows,
-             {**result.plan, "cohort": list(answer.cohort)}, result.history)
+    entry = _Snapshot(monotonic(), owner(), stamp, size, rows, details)
     with _LOCK:
         _RUNS[result.token] = entry
-        while (len(_RUNS) > 64 or sum(x[3] for x in _RUNS.values()) > CACHE_BYTES
-               or next(iter(_RUNS.values()))[0] < monotonic() - TTL):
+        while (len(_RUNS) > 64 or sum(x.size for x in _RUNS.values()) > CACHE_BYTES
+               or next(iter(_RUNS.values())).created < monotonic() - TTL):
             _RUNS.popitem(last=False)
 
 
-def lookup(token):
+def _snapshot(token):
     with _LOCK:
         snapshot = _RUNS.get(token)
-    if (not snapshot or snapshot[1] != owner() or snapshot[0] <= monotonic() - TTL
-            or snapshot[2] != release()):
+    if (not snapshot or snapshot.owner != owner() or snapshot.created <= monotonic() - TTL
+            or snapshot.stamp != release()):
         raise ValueError("This result expired or the data changed. Run the question again.")
-    return snapshot[4:]
+    return snapshot
+
+
+def lookup(token):
+    snapshot = _snapshot(token)
+    result = snapshot.details
+    plan = {**deepcopy(result.plan), "cohort": list(result.answer.cohort)}
+    return tuple(result.answer.headers), snapshot.rows, plan, result.history
+
+
+def restore(token):
+    """Rebuild a display result without extending its life or sharing mutable state."""
+    snapshot = _snapshot(token)
+    result = deepcopy(snapshot.details)
+    result.token = token
+    result.answer.rows = list(snapshot.rows)
+    return result

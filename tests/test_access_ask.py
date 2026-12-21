@@ -22,7 +22,11 @@ def users(protected):
         client = protected.browser(name)
         csrf = client.csrf()
         def post(data, path="/query/ask_database"):
-            return client.post(path, data={"qkey": "ask_database", "csrf_token": csrf, **data}, buffered=True)
+            response = client.post(path, data={"qkey": "ask_database", "csrf_token": csrf, **data}, buffered=True)
+            if response.status_code == 303:
+                assert response.location.startswith("/irs990/query/ask_database/results/")
+                return client.get(response.location.removeprefix("/irs990"))
+            return response
         return client, csrf, post
     return login
 

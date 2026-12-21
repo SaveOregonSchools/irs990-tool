@@ -10,8 +10,7 @@ from common import ReportRows, request_result
 from queries import _filing_sources as sources, _org_names, _org_search
 from queries._org_names import _object_exists
 from queries import ngo_core_data, ngo_grants_in, ngo_grants_out
-from queries._links import query_url
-from access.web import csrf_field
+from queries._links import results_url
 from queries._profile_fields import profile_fields
 
 
@@ -844,13 +843,8 @@ def _render_search_results(report: Dict) -> str:
               <td data-label="Latest Year">{_h(item.get("tax_year"))}</td>
               <td data-label="Filing Type">{_h(item.get("return_type"))}</td>
               <td>
-                <form method="post" action="{_h(query_url('nonprofit_deep_dive'))}" style="margin:0;">
-                  {csrf_field()}
-                  <input type="hidden" name="qkey" value="nonprofit_deep_dive">
-                  <input type="hidden" name="org_search" value="{_h(query)}">
-                  <input type="hidden" name="ein" value="{ein}">
-                  <button type="submit">Open</button>
-                </form>
+                <a class="open-report" href="{_h(results_url('nonprofit_deep_dive', ein=item['ein']))}"
+                   aria-label="Open {_h(item.get('org_name'))}, EIN {ein}">Open</a>
               </td>
             </tr>
             """)
@@ -864,7 +858,9 @@ def _render_search_results(report: Dict) -> str:
       .deep-search-results th, .deep-search-results td {{ padding: 7px 6px; border-bottom: 1px solid #eee; text-align: left; }}
       .deep-search-results td {{ white-space: normal; overflow: visible; text-overflow: clip; max-width: none; }}
       .deep-search-results tbody tr:nth-child(odd) {{ background: #f7f7f7; }}
-      .deep-search-results button {{ min-height: 30px; padding: 5px 10px; }}
+      .deep-search-results .open-report {{ display: inline-block; padding: 5px 10px; background: var(--primary, #126477);
+        color: white; text-decoration: none; font-weight: 600; border-radius: 6px; }}
+      .deep-search-results .open-report:hover {{ background: var(--primary-dark, #114857); }}
       .muted {{ color: #777; }}
     </style>
     <div class="deep-search-results">

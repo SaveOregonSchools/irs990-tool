@@ -335,6 +335,18 @@ database.
 Query modules are discovered from `queries/` and reloaded when their files
 change. See [Query Module Guide](queries/README.md) for the plugin contract.
 
+### Returning to a search
+
+Use **Back** to return to a list after opening a report. You can also open
+the **Open** link in a new tab. Short local searches can be bookmarked.
+Revisiting them reads the current data, so results can change after an update.
+Organization names, EINs and other public filters may appear in browser history.
+
+Ask Database, Fraud & Risk Indicators and Federal Lobbying restore the last
+result without repeating SQL, model calls or live lookups. These pages and
+private searches use [temporary links](docs/accounts.md#revisiting-research)
+that expire. Export any results you need to keep.
+
 ### Organization names
 
 Form 990 reports and CSV exports resolve each name against its own filing ID
@@ -395,6 +407,11 @@ awards *expended* from Form 990 government-grant revenue and apply the
 $750,000 threshold to fiscal years beginning before October 1, 2024 and the
 $1,000,000 threshold thereafter. Candidate-only name matches are displayed as
 unscored review leads.
+
+When one FAC finding applies to several awards in the same program, the
+dashboard and print view group matching records and list each linked award.
+Different flags, requirements or programs stay separate. The CSV retains
+the individual records. Grouping does not affect risk scores.
 
 No-key local integrations are documented in
 [Public screening data](docs/screening-data.md),
@@ -488,6 +505,7 @@ for the optional encrypted UserMgr server test and Linux proxy checks.
 | Path | Purpose |
 |---|---|
 | `app.py` | Flask application, exports, statistics, and filing ZIP downloads. |
+| `navigation.py` | Approved local result links and temporary, session-specific research history. |
 | `access/`, `research_access.py` | Access modes, UserMgr integration, CSRF, release probes, role and module permissions. |
 | `templates/`, `static/` | Shared page layout, module directory, report controls, styles, scripts and artwork. |
 | `common.py` | Environment loading, data paths, read-only SQLite connections, and EIN normalization. |

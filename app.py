@@ -1,8 +1,9 @@
-from flask import Flask, jsonify, request, render_template, Response, redirect, url_for
+from flask import Flask, abort, jsonify, request, render_template, Response, redirect, url_for
 import importlib
 from flask import current_app
 from access import web
 import research_access
+import navigation
 import pkgutil
 import io
 import csv
@@ -571,7 +572,7 @@ def query_page(qkey):
     if request.method == "POST":
         form = _query_form()
         form["qkey"] = qkey
-        return _run_query(qkey, form)
+        return _submit_query(qkey, form)
     return _render_query(
         qkey,
         form=request.args.to_dict(flat=True),
@@ -579,6 +580,52 @@ def query_page(qkey):
         rows=None,
         error=None,
     )
+
+
+def query_results(qkey):
+    """A GET here may repeat an explicitly approved local read only."""
+    ensure_registry()
+    filters = request.args.to_dict(flat=True)
+    if qkey not in REGISTRY or not navigation.linkable(qkey, filters):
+        abort(403)
+    return _run_query(qkey, dict(filters, qkey=qkey))
+
+
+def _expired(qkey):
+    return _render_query(qkey, error="This result is no longer available. Please run a new search."), 410
+
+
+def _saved_query(qkey, token, kind):
+    ensure_registry()
+    if request.args or qkey not in REGISTRY:
+        abort(403)
+    entry = navigation.history().read(qkey, kind, token)
+    if entry:
+        research_access.validate_fields(qkey, entry[0])
+    return entry
+
+
+def private_prefill(qkey, token):
+    entry = _saved_query(qkey, token, "prefill")
+    return _render_query(qkey, form=entry[0]) if entry else _expired(qkey)
+
+
+def private_results(qkey, token):
+    entry = _saved_query(qkey, token, "results")
+    if not entry:
+        return _expired(qkey)
+    form, html = entry
+    if html:
+        return html
+    if qkey == "ask_database":
+        try:
+            headers, rows = REGISTRY[qkey].restore(form)
+        except ValueError:
+            return _expired(qkey)
+        return _render_query(qkey, form, headers, rows)
+    if qkey not in navigation.LOCAL:
+        return _expired(qkey)
+    return _run_query(qkey, form)
 
 
 def stats_page():
@@ -614,7 +661,7 @@ def _data_import_form(values=None):
     }
 
 
-def data_import_page():
+def data_import_page(token=None):
     if common.GRANT_REVIEW_DB_PATH is not None:
         return render_template(
             "data_import.html",
@@ -638,9 +685,17 @@ def data_import_page():
                 project_dir=PROJECT_ROOT,
             )
             DATA_IMPORT_MANAGER.start(options)
-            return redirect(url_for("data_import_page"))
+            return redirect(url_for("data_import_page"), code=303)
         except Exception as exc:
-            error = str(exc)
+            saved = navigation.history().save("import", "error", [form, str(exc)])
+            if not saved:
+                abort(413)
+            return redirect(url_for("data_import_error", token=saved), code=303)
+    if token:
+        entry = navigation.history().read("import", "error", token)
+        if not entry:
+            abort(410, "This form expired. Open Import New Data to start again.")
+        form, error = entry[0]
     return render_template(
         "data_import.html",
         **_template_context(
@@ -652,6 +707,10 @@ def data_import_page():
             directory_browser_start=str(_directory_browser_root()),
         ),
     )
+
+
+def data_import_error(token):
+    return data_import_page(token)
 
 
 def _directory_browser_root():
@@ -686,7 +745,8 @@ def data_import_directories():
 def refresh():
     global REGISTRY
     REGISTRY = load_plugins()
-    return redirect(url_for("home"))
+    current_app.extensions["research_history"] = navigation.History()
+    return redirect(url_for("home"), code=303)
 
 
 def select():
@@ -694,7 +754,7 @@ def select():
     qkey = request.form.get("qkey")
     if qkey not in REGISTRY:
         return redirect(url_for("home"))
-    return redirect(url_for("query_page", qkey=qkey))
+    return redirect(url_for("query_page", qkey=qkey), code=303)
 
 
 def _query_form():
@@ -709,16 +769,36 @@ def run():
     if qkey not in REGISTRY:
         return redirect(url_for("home"))
     form = _query_form()
-    return _run_query(qkey, form)
+    return _submit_query(qkey, form)
 
 
-def _run_query(qkey, form):
+def _submit_query(qkey, form):
+    """Finish every research submission with an independently authorized GET."""
+    filters = {k: v for k, v in form.items() if k != "qkey"}
+    if navigation.linkable(qkey, filters):
+        return redirect(url_for("query_results", qkey=qkey, **filters), code=303)
+
+    html = ""
+    if qkey not in navigation.LOCAL:
+        # Run online, AI and unclassified plugins once. Ask's completed runs
+        # already have an immutable result store shared with CSV and follow-ups.
+        form.pop("run_id", None)
+        html = _run_query(qkey, form, submitting=True)
+    token = navigation.history().save(qkey, "results", form, html)
+    if not token:
+        abort(413, "This preview is too large. Please narrow your search.")
+    return redirect(url_for("private_results", qkey=qkey, token=token), code=303)
+
+
+def _run_query(qkey, form, *, submitting=False):
     error = None
     headers, rows = None, None
     try:
         if not _module_flag(qkey, "DISABLE_ROW_LIMIT"):
             form.setdefault("_limit", "500")
         headers, rows = REGISTRY[qkey].run(form)
+        if submitting and qkey == "ask_database" and form.get("run_id"):
+            return ""
         if not _module_flag(qkey, "DISABLE_ROW_LIMIT"):
             rows = rows[:common.preview_limit(form)]
     except Exception as exc:
@@ -877,17 +957,22 @@ def download_filings():
 
 def create_app(*, access=None):
     instance = Flask(__name__)
+    instance.extensions["research_history"] = navigation.History()
     web.install(instance, access, [
         ("/", "GET", home, "User"),
         ("/stats", "GET", stats_page, "User"),
         ("/select", "POST", select, "User"),
         ("/query/<qkey>", "GET POST", query_page, "User"),
+        ("/query/<qkey>/results", "GET", query_results, "User"),
+        ("/query/<qkey>/results/<token>", "GET", private_results, "User"),
+        ("/query/<qkey>/prefill/<token>", "GET", private_prefill, "User"),
         ("/run", "GET POST", run, "User"),
         ("/export", "GET POST", export, "User"),
         ("/export_pdf", "GET POST", export_pdf, "User"),
         ("/download_filings", "GET POST", download_filings, "User"),
         ("/ask/status", "POST", ask_status, "User"),
         ("/data-import", "GET POST", data_import_page, "Admin"),
+        ("/data-import/error/<token>", "GET", data_import_error, "Admin"),
         ("/data-import/directories", "GET", data_import_directories, "Admin"),
         ("/refresh", "POST", refresh, "Admin"),
     ], research_access.validate)

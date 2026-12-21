@@ -19,6 +19,9 @@ class _ProbeClient(FlaskClient):
 
     def post(self, *args, **kwargs):
         kwargs["data"] = {"csrf_token": self.csrf, **kwargs.get("data", {})}
+        path = args[0] if args else kwargs.get("path", "")
+        if path == "/run" or path.startswith("/query/"):
+            kwargs.setdefault("follow_redirects", True)
         return super().post(*args, **kwargs)
 
 

@@ -11,6 +11,17 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>{{ title }}</title>
   <link rel="stylesheet" href="{{ url_for('static', filename='console.css') }}">
+  {% if usermgr_origin %}
+  <script>
+    // A browser history snapshot can otherwise bypass a fresh proxy check.
+    window.addEventListener('pagehide', event => {
+      if (event.persisted) document.documentElement.hidden = true;
+    });
+    window.addEventListener('pageshow', event => {
+      if (event.persisted) location.reload();
+    });
+  </script>
+  {% endif %}
   {% block head %}{% endblock %}
 </head>
 <body{% if qkey in ['ask_database', 'ask_database_v1', 'ask_database_v2'] %} class="ask-db"{% endif %}>

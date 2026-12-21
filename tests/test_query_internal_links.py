@@ -35,7 +35,7 @@ class QueryInternalLinkTests(unittest.TestCase):
         ):
             search_html = union._render_search(search_report)
 
-        self.assertIn("/irs990/query/olms_union_deep_dive?f_num=545574", search_html)
+        self.assertIn("/irs990/query/olms_union_deep_dive/results?f_num=545574", search_html)
 
         with app_module.app.test_request_context(
             "/query/olms_union_deep_dive",
@@ -43,7 +43,7 @@ class QueryInternalLinkTests(unittest.TestCase):
         ), patch.object(union, "_build_report", return_value=detail_report):
             detail_html = union.render_results({}, union.HEADERS, [])
 
-        self.assertIn("/irs990/query/nonprofit_deep_dive?ein=530115269", detail_html)
+        self.assertIn("/irs990/query/nonprofit_deep_dive/results?ein=530115269", detail_html)
 
     def test_counterparty_candidate_link_honors_script_name(self):
         report = {
@@ -58,11 +58,11 @@ class QueryInternalLinkTests(unittest.TestCase):
             html = counterparty.render_results({}, counterparty.HEADERS, [])
 
         self.assertIn(
-            "/irs990/query/olms_counterparty_explorer?counterparty_id=cp/id",
+            "/irs990/query/olms_counterparty_explorer/results?counterparty_id=cp/id",
             html,
         )
 
-    def test_nonprofit_candidate_form_honors_script_name(self):
+    def test_nonprofit_candidate_link_honors_script_name(self):
         report = {
             "search_query": "Education",
             "search_results": [{
@@ -80,7 +80,7 @@ class QueryInternalLinkTests(unittest.TestCase):
         ):
             html = nonprofit._render_search_results(report)
 
-        self.assertIn('action="/irs990/query/nonprofit_deep_dive"', html)
+        self.assertIn('href="/irs990/query/nonprofit_deep_dive/results?ein=123456789"', html)
 
     def test_typed_union_name_overrides_existing_file_number(self):
         matches = [

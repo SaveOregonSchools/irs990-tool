@@ -208,7 +208,7 @@ def verify_probe_access(default_app, client):
     require(client.post("/select", data={**form, "csrf_token": "invalid"}).status_code == 403,
             "Bad CSRF token accepted")
     selected = client.post("/select", data=form, environ_overrides=mount)
-    require(selected.status_code == 302 and selected.location == "/irs990/query/ngo_grants_out",
+    require(selected.status_code == 303 and selected.location == "/irs990/query/ngo_grants_out",
             "User could not submit the mounted form")
 
 
@@ -271,7 +271,8 @@ def probe(grant_ids):
             page = client.post("/query/ngo_grants_out", data=form)
             export = client.post("/export", data=form)
             require(
-                page.status_code == export.status_code == 200 and f">{gid}<".encode() in page.data,
+                page.status_code == export.status_code == 200 and f">{gid}<".encode() in page.data
+                and page.request.method == "GET" and [r.status_code for r in page.history] == [303],
                 f"Grant {gid} missing from dashboard",
             )
             data = export.get_data()

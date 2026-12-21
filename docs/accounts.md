@@ -5,7 +5,7 @@ Choose one exact value for `IRS_ACCESS_MODE` in the service environment or a pri
 | Mode | Intended installation | Access |
 | --- | --- | --- |
 | `standalone` | Private single-user desktop on loopback | Unrestricted Admin functionality. No authentication. Anyone with local access can operate the app. |
-| `usermgr` | Protected Linux service behind a trusted HTTPS proxy | UserMgr sign-in, MFA, approval and explicit IRS990 grant required. No local credentials or fallback. |
+| `usermgr` | Protected Linux service behind a trusted HTTPS proxy | UserMgr sign-in, applicable MFA policy, approval and explicit IRS990 grant required. No local credentials or fallback. |
 
 For standalone, set the mode and data paths, then run `python app.py`. Keep the listener on loopback. The app checks the local host and peer and rejects forwarded requests. Use a separate browser profile on a trusted machine. The personal HTTP cookie has HttpOnly and SameSite=Lax. Each browser has isolated Ask state. Never expose this mode through a port forward or shared host.
 
@@ -23,6 +23,27 @@ For standalone, set the mode and data paths, then run `python app.py`. Keep the 
 IRS990 Admin and UserMgr administration are independent. **My account** and **Sign out** open UserMgr. Confirm sign-out there to end this login across assigned apps. UserMgr handles credentials, recovery, grants, revocations and account disablement. No anonymous routes serve application content, including static files.
 
 The [route list](../app.py) specifies allowed methods and minimum roles. New plugins are Admin-only until explicitly allowed in [research_access.py](../research_access.py). Preserve the module, field and action checks on every route. Both roles use the same read-only SQL validator. Ordinary users can only call the approved local GGUF at loopback through [the Ask transport](../queries/_ask_model.py). It verifies the model tag and pinned digest before sending prompts. A failed check stops inference. Keep Ollama private and cloud features disabled for this instance. Independently review the model before changing the pin.
+
+## Revisiting research
+
+Research forms submit with CSRF protection and redirect with HTTP 303 to a GET page.
+The original `/query/<module>` links still prefill forms. Only reviewed local
+queries in [navigation.py](../navigation.py) can run on a results GET. Compact
+public filters such as an EIN or organization search can appear in URLs, browser
+history and logs. Treat URLs as sensitive. Recheck any new plugin's inputs,
+side effects and data sources before adding it to the local list.
+
+People and payee searches, bulk EINs and long filters use an opaque link.
+Returning to one reruns the local read with the saved inputs. Ask Database
+restores a saved run. Fraud & Risk and Federal Lobbying restore a saved page.
+Back and Refresh never resubmit a question or repeat an external lookup.
+
+Temporary links are bound to the browser session, login, role and data release.
+The application keeps at most 128 entries and 48 MiB in memory for up to
+30 minutes. Eviction, a restart, plugin refresh or loss of the underlying Ask
+run can expire a link sooner. An unavailable result returns HTTP 410. Start a
+new search to continue. Protected requests still require current UserMgr
+authorization, including when returning to a result. Responses use `no-store`.
 
 ## Install protected mode
 
